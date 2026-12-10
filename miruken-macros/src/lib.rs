@@ -346,6 +346,9 @@ struct MethodInfo {
     params: Vec<ParamInfo>,
     output: ReturnType,
     is_async: bool,
+    /// Whether the method takes `&self`. Handles, provides and policy methods may omit it
+    /// (an associated function): the handler instance is then not resolved for the call.
+    has_receiver: bool,
     span: Span,
 }
 
@@ -592,9 +595,10 @@ fn collect_method(f: &mut ImplItemFn) -> syn::Result<Option<MethodInfo>> {
             sig.ident.span(),
             "#[constructor] must be an associated function without `self`",
         )),
-        Role::Handles | Role::Provides | Role::Policy | Role::Init if !has_receiver => errors.push(
-            syn::Error::new(sig.ident.span(), "this method needs a `&self` receiver"),
-        ),
+        Role::Init if !has_receiver => errors.push(syn::Error::new(
+            sig.ident.span(),
+            "#[init] needs a `&self` or `&mut self` receiver",
+        )),
         Role::Handles | Role::Provides | Role::Policy if receiver_mut => errors.push(syn::Error::new(
             sig.ident.span(),
             "handlers are shared (`Arc<Self>`): use `&self` with interior mutability; only #[init] may take `&mut self`",
@@ -620,6 +624,7 @@ fn collect_method(f: &mut ImplItemFn) -> syn::Result<Option<MethodInfo>> {
         params,
         output: sig.output.clone(),
         is_async: sig.asyncness.is_some(),
+        has_receiver,
         span: sig.ident.span(),
     }))
 }
@@ -1190,13 +1195,22 @@ fn finish_method(
     let call = &args.call;
     let await_ = m.await_();
     let mods = binding_modifiers(m);
-    let call = if unit {
-        quote!(__this.#ident(#(#call),*) #await_;)
+    // A method without `self` is an associated function: it needs no handler instance.
+    let (this, callee) = if m.has_receiver {
+        (
+            quote!(let __this = __inv.handler::<Self>().await?;),
+            quote!(__this.#ident),
+        )
     } else {
-        quote!(let __out = __this.#ident(#(#call),*) #await_;)
+        (quote!(), quote!(Self::#ident))
+    };
+    let call = if unit {
+        quote!(#callee(#(#call),*) #await_;)
+    } else {
+        quote!(let __out = #callee(#(#call),*) #await_;)
     };
     let body = quote! {
-        let __this = __inv.handler::<Self>().await?;
+        #this
         #input
         #(#resolve)*
         #call

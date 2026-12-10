@@ -63,7 +63,7 @@ assert_eq!(reply, "Hello World");
 | `api`: mime parts, multipart | Not started (belongs with `http`) |
 | Outer packages: `api/http`, `security`, `config`, `logs` | Not started |
 
-There are 139 integration tests and 6 doctests. Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 145 integration tests and 6 doctests. Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -127,8 +127,8 @@ annotated methods become bindings.
 
 | Attribute | Go equivalent | Method shape |
 |---|---|---|
-| `#[handles]` | `_ *handles.It, cmd Cmd` | first parameter `&Msg` (or `&dyn Any` to handle everything) |
-| `#[provides]` | `_ *provides.It` | returns the provided value; key = return type |
+| `#[handles]` | `_ *handles.It, cmd Cmd` | first parameter `&Msg` (or `&dyn Any` to handle everything); `&self` optional |
+| `#[provides]` | `_ *provides.It` | returns the provided value; key = return type; `&self` optional |
 | `#[maps]`, `#[maps(key = "fmt")]` | `_ *maps.It` / `maps.Format` | `&Src` → target value |
 | `#[creates]` | `_ *creates.It` | returns a new instance |
 | `#[validates(group = "..")]` | `it *validates.It, src *Src` | `&Src`, optional `it: &Validation` |
@@ -138,6 +138,25 @@ annotated methods become bindings.
 | `#[filter(F, required, order = N)]`, `#[filter(instance = expr, ..)]`, `#[skip_filters]` | filter specs in the spec struct | on handles/provides/policy methods |
 
 Options on the impl block are `#[handler(single | scoped, no_constructor, implements(dyn Trait, ..), filter(F, ..))]`.
+
+**The `&self` receiver is optional** for `#[handles]`, `#[provides]` and the policy attributes
+(`#[maps]`, `#[creates]`, `#[validates]`, `#[policy]`). Take `&self` when the method needs the handler's
+state. Leave it out when the method needs nothing from the handler:
+
+```rust
+#[handler]
+impl Greeter {
+    #[handles]
+    fn greet(cmd: &Greet, prefix: Arc<Prefix>) -> String {   // no self: an associated function
+        format!("{} {}", prefix.0, cmd.0)
+    }
+}
+```
+
+A method without `self` doesn't resolve the handler instance at all, so it doesn't construct the handler
+or run its `#[constructor]`. That also lets a `#[handler(no_constructor)]` type that has no `Default`
+register and handle messages. `&mut self` and `self` by value are still rejected, and `#[init]` still
+needs a receiver, because it runs on a built instance.
 
 - If there is no `#[constructor]`, the handler is built with `Default`. `no_constructor` means the handler
   can only be registered as an instance.
@@ -514,6 +533,7 @@ let late: Instance = Json::new(&ctx).decode_slice_any(bytes).await?;  // type fr
 | `tests/api.rs` (25) | port of Go's api tests: post/send/publish (panics, publish to all), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes) |
 | `tests/json.rs` (21) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding) and the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes) |
 | `tests/tokio.rs` (5) | tokio multi-threaded runtime: handlers awaiting tokio timers, a `single` built once across 32 spawned tasks, batch `Deferred`s awaited after the batch, the await-inside-batch guard after the task may have moved threads, overlapping `concurrent` requests |
+| `tests/stateless.rs` (5) | methods without `&self`: handles, provides and `#[maps]`, async, the handler is built only for methods that take `&self`, a handler with no constructor |
 | `tests/discover.rs` (1) | link-time discovery |
 
 ---
@@ -675,6 +695,8 @@ The macro is in `miruken-macros/src/lib.rs`:
      `gen_inits`.
    - `binding_modifiers` emits builder calls such as `.single()`, `.named(..)`, `.group(..)` and
      `.filter(..)`.
+   - `MethodInfo::has_receiver` records whether the method takes `&self`. `finish_method` then calls
+     `__this.method(..)` after resolving the handler, or `Self::method(..)` with no resolve.
 3. **The binding closure.** `gen_binding` emits `Binding::new(policy, key, name, move |__inv| { ..
    __private::boxed(async move { body; conv }) })`.
    - Per-parameter state is created **once per `describe()`** and cloned into each call: an
@@ -759,7 +781,7 @@ The macro is in `miruken-macros/src/lib.rs`:
 
 | Go | Rust |
 |---|---|
-| `_ *handles.It, cmd Cmd` | `#[handles] fn f(&self, cmd: &Cmd)` |
+| `_ *handles.It, cmd Cmd` | `#[handles] fn f(&self, cmd: &Cmd)`, or `fn f(cmd: &Cmd)` when it needs no handler state |
 | `_ *struct{ provides.It; provides.Single }` | `#[provides(single)]` |
 | `Constructor(...)` / `Init(...)` / `NoConstructor()` | `#[constructor]` / `#[init]` / `#[handler(no_constructor)]` |
 | `*struct{ args.Optional }`, `args.Strict` | `Option<Arc<T>>`, `#[strict]` |
@@ -1149,6 +1171,26 @@ polymorphic types could be supported, then to add that capability to the end of 
 - **Verification:** `cargo fmt --all --check`, clippy `--workspace --all-features --all-targets
   -D warnings`, `cargo test --workspace` with all features and with no default features, and
   `cargo doc --no-deps -p miruken` (no warnings) all pass.
+
+### 20. Optional `&self` on handler methods
+
+**Request:** make the `&self` receiver optional, so stateless handlers are plain associated functions.
+
+- `miruken-macros/src/lib.rs`: `MethodInfo` gained `has_receiver`. `#[handles]`, `#[provides]` and the
+  policy attributes no longer require `&self`. `#[init]` still does, with the clearer message
+  "#[init] needs a `&self` or `&mut self` receiver". `&mut self` and `self` by value are still errors.
+- `finish_method` emits `Self::method(..)` without resolving the handler instance when there is no
+  receiver, so the handler isn't constructed for that call.
+- New `miruken/tests/stateless.rs` (5 tests): handles and provides without `self` and with a dependency;
+  an async method; a handler whose `#[constructor]` counts calls (built only when a `&self` method runs);
+  a `#[handler(no_constructor)]` type with no `Default`; a `#[maps]` method without `self`.
+- README: the Guide explains the optional receiver, the attribute table and the cheat sheet mention it,
+  and the Tests table and the test count are updated. TASKS.md's ground rules note it.
+- **Verification:** `cargo fmt --all --check`, clippy `--workspace --all-features --all-targets
+  -D warnings`, `cargo test --workspace` with all features and with no default features, and
+  `cargo doc --no-deps -p miruken` (no warnings) all pass.
+- Free functions with `#[handles]` are not supported yet; this change only makes `self` optional inside
+  an `impl` block.
 
 ### Possible next steps
 
