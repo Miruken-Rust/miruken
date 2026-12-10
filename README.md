@@ -64,7 +64,7 @@ assert_eq!(reply, "Hello World");
 | `api`: mime parts, multipart | Not started (belongs with `http`) |
 | Outer packages: `api/http`, `security`, `config`, `logs` | Not started |
 
-There are 155 integration tests (one of them runs the compile-fail cases) and 7 doctests. Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 155 integration tests (one of them runs the compile-fail cases) and 10 doctests (2 more are `ignore`d illustrations). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -1297,6 +1297,21 @@ other role attributes.
 - **Verification:** `cargo fmt --all --check`, clippy `--workspace --all-features --all-targets
   -D warnings`, `cargo test --workspace` with all features (159 tests including doctests) and with no
   default features, and `cargo doc --no-deps -p miruken` (no warnings) all pass.
+
+### 23. Doctests for `Handler`, `Filter` and `Composer::batch`
+
+**Request:** turn three `ignore`d doc examples into real doctests.
+
+- `Handler` (`composer.rs`): a complete `Echo` raw handler that answers a `Ping`, registered with
+  `Setup::raw` and called with `request`.
+- `Filter` (`filter.rs`): a `LogFilter` attached with `#[filter(LogFilter)]` to a free-function handler.
+- `Composer::batch` (`batch.rs`): the batch call from the docs, with the batcher and handler hidden by
+  `# ` lines. It asserts that the deferred result settles when the batch completes.
+- Left `ignore`d on purpose: the `Effects` example (needs a reservation, a stateful handler and an `Effect`
+  type), the `api::route` example (a fragment inside a larger setup) and the macro's expansion sketch.
+  They show a shape, not a runnable program.
+- **Verification:** `cargo test --doc` passes with 10 tests (2 ignored in `miruken`, 1 in the macros crate).
+  fmt, clippy `-D warnings`, the full suite and `cargo doc` also pass.
 
 ### Possible next steps
 

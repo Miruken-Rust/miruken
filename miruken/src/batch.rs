@@ -132,11 +132,40 @@ impl Composer {
     /// them from the closure and await them afterwards; awaiting one inside the
     /// closure fails instead of waiting forever.
     ///
-    /// ```ignore
+    /// ```
+    /// # use std::sync::{Mutex, PoisonError};
+    /// # use miruken::{block_on, handles, Batcher, Composer, Deferred, Error, Fulfill, Setup};
+    /// # struct ConfirmSend(&'static str);
+    /// # #[derive(Default)]
+    /// # struct EmailBatcher(Mutex<Vec<Fulfill<String>>>);
+    /// # impl Batcher for EmailBatcher {
+    /// #     async fn complete(&self, _composer: &Composer) -> Result<(), Error> {
+    /// #         let pending = std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
+    /// #         pending.into_iter().for_each(|fulfill| fulfill.resolve("sent".into()));
+    /// #         Ok(())
+    /// #     }
+    /// # }
+    /// # #[handles]
+    /// # fn confirm(_cmd: &ConfirmSend, composer: Composer) -> Deferred<String> {
+    /// #     match composer.batcher::<EmailBatcher>() {
+    /// #         Some(batcher) => {
+    /// #             let (fulfill, deferred) = Deferred::new();
+    /// #             batcher.0.lock().unwrap_or_else(PoisonError::into_inner).push(fulfill);
+    /// #             deferred
+    /// #         }
+    /// #         None => Deferred::ready("sent now".into()),
+    /// #     }
+    /// # }
+    /// # let ctx = Setup::new().handler::<confirm>().build();
+    /// # block_on(async {
     /// let pending = ctx.batch(|batch| async move {
     ///     batch.request::<Deferred<String>>(&ConfirmSend("hi")).await
     /// }).await??;
     /// let confirmation = pending.await?;
+    /// assert_eq!(confirmation, "sent");
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// # })?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub async fn batch<F, Fut, R>(&self, configure: F) -> Result<R, Error>
     where

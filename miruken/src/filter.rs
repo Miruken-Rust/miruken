@@ -9,7 +9,12 @@ use crate::{Binding, BoxFuture, Callback, Composer, Error, Outcome};
 /// Filters are themselves resolved through the composer, so they get constructor
 /// injection like any other handler.
 ///
-/// ```ignore
+/// ```
+/// use miruken::{block_on, handler, handles, Error, Filter, HandleContext, Next, Outcome, Setup};
+///
+/// #[derive(Default)]
+/// struct LogFilter;
+///
 /// impl Filter for LogFilter {
 ///     async fn next(&self, ctx: &HandleContext<'_>, next: Next<'_>) -> Result<Outcome, Error> {
 ///         println!("before {}", ctx.binding.name());
@@ -18,6 +23,22 @@ use crate::{Binding, BoxFuture, Callback, Composer, Error, Outcome};
 ///         out
 ///     }
 /// }
+///
+/// #[handler]
+/// impl LogFilter {}
+///
+/// struct Ping;
+///
+/// #[handles]
+/// #[filter(LogFilter)]
+/// fn ping(_ping: &Ping) -> &'static str {
+///     "pong"
+/// }
+///
+/// let ctx = Setup::new().handler::<ping>().handler::<LogFilter>().build();
+/// let reply: &str = block_on(ctx.request(&Ping))?;
+/// assert_eq!(reply, "pong");
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub trait Filter: Send + Sync + 'static {
     /// Lower runs first (outermost). Overridden by `order = N` on the attribute.

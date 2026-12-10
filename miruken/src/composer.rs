@@ -19,13 +19,28 @@ use crate::{
 ///
 /// Register one with [`Setup::raw`](crate::Setup::raw).
 ///
-/// ```ignore
+/// ```
+/// use miruken::{block_on, Callback, Composer, HandleResult, Handler, Instance, Setup};
+///
+/// struct Ping;
+///
+/// struct Echo;
+///
 /// impl Handler for Echo {
 ///     async fn handle(&self, cb: &mut Callback<'_>, _greedy: bool, _composer: &Composer) -> HandleResult {
-///         // inspect cb, cb.respond(..)
-///         HandleResult::Handled
+///         if cb.input::<Ping>().is_some() {
+///             cb.respond(Instance::new("pong"));
+///             HandleResult::Handled
+///         } else {
+///             HandleResult::NotHandled
+///         }
 ///     }
 /// }
+///
+/// let ctx = Setup::new().raw(Echo).build();
+/// let reply: &str = block_on(ctx.request(&Ping))?;
+/// assert_eq!(reply, "pong");
+/// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub trait Handler: Send + Sync + 'static {
     fn handle(
