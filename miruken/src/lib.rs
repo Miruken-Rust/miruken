@@ -116,6 +116,9 @@
 //! Return shapes are recognized from how the type is written, so a type alias such
 //! as `type Response = Result<..>` is treated as a plain value: spell the wrapper out.
 
+// Library code reports failures with `?` / pattern matching; `unwrap`/`expect` are for tests.
+#![warn(clippy::unwrap_used, clippy::expect_used)]
+
 // Lets the crate use its own `#[handler]` macro (which emits `::miruken::..` paths).
 extern crate self as miruken;
 
@@ -177,6 +180,16 @@ pub mod __private {
     }
 
     pub use crate::policy::check_shape;
+
+    /// The binding key for a `#[policy(P)]` method. `check_shape` guarantees at compile
+    /// time that the parts `P`'s variance uses are real; the others are ignored.
+    pub fn policy_key<P: crate::Policy>(input: crate::Key, output: crate::Key) -> crate::Key {
+        match P::VARIANCE {
+            crate::Variance::Contravariant => input,
+            crate::Variance::Covariant => output,
+            crate::Variance::Bivariant => crate::Key::pair(input, output),
+        }
+    }
 
     /// Applies a handler's returned effects (generated code, after a handled result).
     pub async fn apply_effects(

@@ -347,7 +347,10 @@ Setup::new()....filter_spec(validates::filter()).build();            // or filte
 ```
 
 - `validates::Outcome` keeps errors by path, such as `Company.Name`, `Players[0]` or `Players.0`. Its
-  display format matches Go: `Company: (Name: ...); Name: ...`.
+  display format matches Go: `Company: (Name: ...); Name: ...`. When a field has both its own messages
+  and nested errors, its own messages print first.
+- A malformed path with an empty indexer, such as `Players[]`, panics, as in Go. Paths are written by
+  validators, so this is a programming error.
 - The filter validates each command's input before the handler runs, and with `filter_output()` the result
   as well. If validation fails, the request fails with `Error::Validation(outcome)`.
 
@@ -509,12 +512,28 @@ git config core.hooksPath .githooks
 
 Fix formatting with `cargo fmt --all`. `git commit --no-verify` skips the hook.
 
+### Conventions
+
+- **No `unwrap`/`expect` in library code.** Propagate failures with `?`, or handle them with `match`,
+  `if let` or `let … else`. When a value is "always present", encode that in the types (for example a
+  struct with a guaranteed last segment rather than a non-empty `Vec`), or return an error. Both crates
+  set `#![warn(clippy::unwrap_used, clippy::expect_used)]`, so CI's `-D warnings` rejects new ones.
+  Tests and doctests compile as separate crates and may unwrap; doctests should still prefer `?`.
+- **No `unreachable!()` in the proc-macro.** Match exhaustively and return a `syn::Error`, so a bug shows
+  up as a compile error at the user's code instead of a panic inside the macro.
+- **Panics are only for programming errors**, such as an empty route or `Routes` with no schemes, and
+  are documented in a `# Panics` doc section. The `check_shape` panics run during const evaluation and
+  are how a bad `#[policy]` method becomes a compile error.
+- **Keep this README current.** Every change that adds or alters behaviour, public API or conventions
+  updates the relevant guide section, the status, differences, limitations and tests tables, and gets a
+  numbered entry in the development log below.
+
 ---
 
 ## Development log
 
-This port was built in one conversation. The notes below record what was asked, what was decided, and
-what went wrong along the way.
+The port was built in a series of requests. Each entry records what was asked, what was decided, and
+what went wrong along the way. Changes made directly in the repository are in the git history.
 
 ### 1. Initial port: annotations and injection
 
@@ -674,6 +693,40 @@ key, at the cost of weaker typing.
 - Go's prefix and indent output is reproduced byte for byte by post-processing serde's pretty printer.
 - `Message::from_instance` and `Message::instance` were added to the api.
 - All 21 json tests passed on the first run. The only fixes were a clippy and a rustdoc nit.
+
+### 12. No `unwrap`/`expect` in library code
+
+**Request:** avoid `unwrap` and use `?` or pattern matching instead, except in tests, following idiomatic
+Rust. Then: keep this and future updates documented here.
+
+Before this entry, the code moved to the `miruken-rust` repository. CI, rustfmt, a pre-commit hook and
+clippy fixes were added there; see the git history.
+
+The library's remaining `expect`s each guarded an invariant. Where possible the invariant is now in the
+types or control flow, not just behind a `?`:
+
+- **`validates::Outcome`:**
+  - Each field now holds `{ messages, nested: Option<Box<Outcome>> }` instead of a mixed list of
+    entries. That removed an `unreachable!()` and simplified `merge`.
+  - Path parsing returns a `Path { parents, last }` with a guaranteed last segment, replacing
+    `split_last().expect(..)`.
+  - Behaviour change: a field with both its own messages and nested errors now prints its messages first.
+- **json registry:** a `downcast` helper returns an error instead of `expect`. A value without a type key
+  is an error rather than `unreachable!()`.
+- **`api::Message`:** the internal value accessor returns `Option`. `get` uses `?`, and dispatch uses
+  `let … else` with an error.
+- **`rt::join_all`:** collects the finished results as `Option<Vec<T>>` and matches on it.
+- **The proc-macro:**
+  - Its five `unreachable!()` arms now return `syn::Error`s, and `let … else` replaces an `expect`.
+  - Generated `#[policy]` keys come from a new `__private::policy_key::<P>(input, output)` helper instead
+    of `PolicyRef::key(..).expect(..)`. `check_shape` still guarantees at compile time that the used
+    parts are real.
+- **Enforcement:** `#![warn(clippy::unwrap_used, clippy::expect_used)]` in both crates. CI's `-D warnings`
+  makes violations errors.
+- **Left deliberately:** the panicking `assert!`s for programming errors (empty route, `Routes` with no
+  schemes, `Players[]`), documented with `# Panics`, and the compile-time `check_shape` panics.
+- The CI checks pass: `cargo fmt --check`, clippy with `-D warnings`, and 140 tests and doctests. The build
+  without default features passes too.
 
 ### Possible next steps
 

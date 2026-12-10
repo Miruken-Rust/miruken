@@ -106,45 +106,73 @@ impl Validation {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-enum Entry {
-    Message(String),
-    Nested(Outcome),
+/// The errors recorded for one field: its own messages and, for paths such as
+/// `Coach.License`, the outcome of the nested fields.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Field {
+    messages: Vec<String>,
+    nested: Option<Box<Outcome>>,
 }
 
 /// Structured validation errors keyed by field path (Go's `validates.Outcome`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Outcome {
-    errors: BTreeMap<String, Vec<Entry>>,
+    errors: BTreeMap<String, Field>,
 }
 
-/// Splits `Company.Name`, `Players[0]`, `Players.0` into segments.
-fn segments(path: &str) -> Vec<String> {
-    let mut segs = Vec::new();
-    let mut current = String::new();
-    let mut chars = path.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '.' => {
-                if !current.is_empty() {
-                    segs.push(std::mem::take(&mut current));
+/// A parsed field path: `Company.Name` → parents `[Company]`, last `Name`;
+/// `Players[0]` and `Players.0` → parents `[Players]`, last `0`; `""` → last `""`.
+struct Path {
+    parents: Vec<String>,
+    last: String,
+}
+
+impl Path {
+    /// # Panics
+    ///
+    /// On an empty indexer such as `Players[]` (Go panics too): paths are written by
+    /// validators, so this is a programming error.
+    fn parse(path: &str) -> Path {
+        let mut segments = Vec::new();
+        let mut current = String::new();
+        let mut chars = path.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '.' => {
+                    if !current.is_empty() {
+                        segments.push(std::mem::take(&mut current));
+                    }
+                }
+                '[' => {
+                    if !current.is_empty() {
+                        segments.push(std::mem::take(&mut current));
+                    }
+                    let index: String = chars.by_ref().take_while(|&c| c != ']').collect();
+                    assert!(!index.is_empty(), "missing property index in {path:?}");
+                    segments.push(index);
+                }
+                _ => current.push(c),
+            }
+        }
+        match (current.is_empty(), segments.pop()) {
+            // A trailing indexer (`Players[0]`) is the last segment.
+            (true, Some(last)) => Path {
+                parents: segments,
+                last,
+            },
+            (_, popped) => {
+                segments.extend(popped);
+                Path {
+                    parents: segments,
+                    last: current,
                 }
             }
-            '[' => {
-                if !current.is_empty() {
-                    segs.push(std::mem::take(&mut current));
-                }
-                let index: String = chars.by_ref().take_while(|&c| c != ']').collect();
-                assert!(!index.is_empty(), "missing property index in {path:?}");
-                segs.push(index);
-            }
-            _ => current.push(c),
         }
     }
-    if !current.is_empty() || segs.is_empty() {
-        segs.push(current);
+
+    fn all(self) -> impl Iterator<Item = String> {
+        self.parents.into_iter().chain(std::iter::once(self.last))
     }
-    segs
 }
 
 impl Outcome {
@@ -158,48 +186,45 @@ impl Outcome {
     }
 
     /// Adds an error at `path`, creating nested outcomes for `a.b` / `a[0]`.
+    ///
+    /// # Panics
+    ///
+    /// On a malformed path such as `Players[]`.
     pub fn add_error(&mut self, path: &str, message: impl fmt::Display) {
-        let segs = segments(path);
-        let (last, parents) = segs.split_last().expect("at least one segment");
+        let Path { parents, last } = Path::parse(path);
         let mut target = self;
-        for seg in parents {
-            target = target.require_child(seg);
+        for segment in &parents {
+            target = target.require_child(segment);
         }
         target
             .errors
-            .entry(last.clone())
+            .entry(last)
             .or_default()
-            .push(Entry::Message(message.to_string()));
+            .messages
+            .push(message.to_string());
     }
 
     /// The error messages at `path` (not including nested ones).
     pub fn field_errors(&self, path: &str) -> Vec<&str> {
-        let segs = segments(path);
-        let (last, parents) = segs.split_last().expect("at least one segment");
+        let Path { parents, last } = Path::parse(path);
         let mut target = self;
-        for seg in parents {
-            match target.child(seg) {
+        for segment in &parents {
+            match target.child(segment) {
                 Some(child) => target = child,
                 None => return Vec::new(),
             }
         }
-        target
-            .errors
-            .get(last)
-            .into_iter()
-            .flatten()
-            .filter_map(|e| match e {
-                Entry::Message(m) => Some(m.as_str()),
-                Entry::Nested(_) => None,
-            })
-            .collect()
+        match target.errors.get(&last) {
+            Some(field) => field.messages.iter().map(String::as_str).collect(),
+            None => Vec::new(),
+        }
     }
 
     /// The nested outcome at `path`, if it has errors.
     pub fn path(&self, path: &str) -> Option<&Outcome> {
         let mut target = self;
-        for seg in segments(path) {
-            target = target.child(&seg)?;
+        for segment in Path::parse(path).all() {
+            target = target.child(&segment)?;
         }
         Some(target)
     }
@@ -207,66 +232,55 @@ impl Outcome {
     /// The nested outcome at `path`, created if needed.
     pub fn require_path(&mut self, path: &str) -> &mut Outcome {
         let mut target = self;
-        for seg in segments(path) {
-            target = target.require_child(&seg);
+        for segment in Path::parse(path).all() {
+            target = target.require_child(&segment);
         }
         target
     }
 
     /// Adds every error of `other` to this outcome.
     pub fn merge(&mut self, other: Outcome) {
-        for (key, entries) in other.errors {
-            for entry in entries {
-                match entry {
-                    Entry::Message(m) => self
-                        .errors
-                        .entry(key.clone())
-                        .or_default()
-                        .push(Entry::Message(m)),
-                    Entry::Nested(nested) => self.require_child(&key).merge(nested),
-                }
+        for (key, field) in other.errors {
+            let target = self.errors.entry(key).or_default();
+            target.messages.extend(field.messages);
+            if let Some(nested) = field.nested {
+                target
+                    .nested
+                    .get_or_insert_with(Box::default)
+                    .merge(*nested);
             }
         }
     }
 
     fn child(&self, key: &str) -> Option<&Outcome> {
-        self.errors.get(key)?.iter().find_map(|e| match e {
-            Entry::Nested(o) => Some(o),
-            Entry::Message(_) => None,
-        })
+        self.errors.get(key)?.nested.as_deref()
     }
 
     fn require_child(&mut self, key: &str) -> &mut Outcome {
-        let entries = self.errors.entry(key.to_string()).or_default();
-        let index = if let Some(i) = entries.iter().position(|e| matches!(e, Entry::Nested(_))) {
-            i
-        } else {
-            entries.push(Entry::Nested(Outcome::default()));
-            entries.len() - 1
-        };
-        match &mut entries[index] {
-            Entry::Nested(o) => o,
-            Entry::Message(_) => unreachable!(),
-        }
+        self.errors
+            .entry(key.to_string())
+            .or_default()
+            .nested
+            .get_or_insert_with(Box::default)
     }
 }
 
-/// Formats like Go: `Company: (Name: "Name" can't be empty); Name: ...`.
+/// Formats like Go: `Company: (Name: "Name" can't be empty); Name: ...`. A field's
+/// own messages come before its nested ones.
 impl fmt::Display for Outcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (i, (key, entries)) in self.errors.iter().enumerate() {
+        for (i, (key, field)) in self.errors.iter().enumerate() {
             if i > 0 {
                 f.write_str("; ")?;
             }
             write!(f, "{key}: ")?;
-            for (j, entry) in entries.iter().enumerate() {
+            let nested = field.nested.as_deref().map(|o| format!("({o})"));
+            let parts = field.messages.iter().cloned().chain(nested);
+            for (j, part) in parts.enumerate() {
                 if j > 0 {
                     f.write_str(", ")?;
                 }
-                match entry {
-                    Entry::Message(m) => f.write_str(m)?,
-                    Entry::Nested(o) => write!(f, "({o})")?,
-                }
+                f.write_str(&part)?;
             }
         }
         Ok(())

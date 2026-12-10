@@ -141,14 +141,16 @@ pub(crate) async fn join_all<'a, T>(futures: Vec<BoxFuture<'a, T>>) -> Vec<T> {
             }
         }
         if pending {
-            Poll::Pending
-        } else {
-            Poll::Ready(
-                results
-                    .iter_mut()
-                    .map(|r| r.take().expect("completed"))
-                    .collect(),
-            )
+            return Poll::Pending;
+        }
+        // Every future has completed, so every slot holds a result.
+        match results
+            .iter_mut()
+            .map(Option::take)
+            .collect::<Option<Vec<T>>>()
+        {
+            Some(all) => Poll::Ready(all),
+            None => Poll::Pending,
         }
     })
     .await

@@ -81,6 +81,13 @@ impl TypeFieldInfo {
     }
 }
 
+/// The registered value as a `T` (entries are looked up by the value's `TypeId`).
+fn downcast<T: Any>(value: &(dyn Any + Send + Sync)) -> Result<&T, Error> {
+    (value as &dyn Any)
+        .downcast_ref::<T>()
+        .ok_or_else(|| invalid(format!("value is not a {}", type_name::<T>())))
+}
+
 /// A json failure (bad input, unknown type id, unregistered type).
 fn invalid(message: impl fmt::Display) -> Error {
     Error::Invalid(format!("json: {message}"))
@@ -123,10 +130,7 @@ impl TypeRegistry {
             Entry {
                 id: id.into(),
                 serialize: Box::new(|value, _| {
-                    let value = (value as &dyn Any)
-                        .downcast_ref::<T>()
-                        .expect("registered type");
-                    serde_json::to_value(value).map_err(serde_err)
+                    serde_json::to_value(downcast::<T>(value)?).map_err(serde_err)
                 }),
                 deserialize: Box::new(|value, _| {
                     serde_json::from_value::<T>(value)
@@ -147,14 +151,7 @@ impl TypeRegistry {
             TypeId::of::<T>(),
             Entry {
                 id: id.into(),
-                serialize: Box::new(move |value, codec| {
-                    serialize(
-                        (value as &dyn Any)
-                            .downcast_ref::<T>()
-                            .expect("registered type"),
-                        codec,
-                    )
-                }),
+                serialize: Box::new(move |value, codec| serialize(downcast::<T>(value)?, codec)),
                 deserialize: Box::new(deserialize),
             },
         );
@@ -356,7 +353,7 @@ struct Codec<'r> {
 impl Codec<'_> {
     fn entry_for(&self, instance: &Instance) -> Result<&Entry, Error> {
         let crate::Key::Type { id, .. } = instance.key() else {
-            unreachable!("instances are keyed by type")
+            return Err(invalid(format!("{} has no type key", instance.type_name())));
         };
         self.registry
             .by_type

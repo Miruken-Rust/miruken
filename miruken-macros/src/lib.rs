@@ -1,6 +1,9 @@
 //! `#[handler]`: the compile-time replacement for miruken-go's reflection over
 //! spec-struct parameters and struct tags.
 
+// Library code reports failures with `?` / pattern matching; `unwrap`/`expect` are for tests.
+#![warn(clippy::unwrap_used, clippy::expect_used)]
+
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote, quote_spanned, ToTokens};
@@ -264,7 +267,7 @@ fn parse_binding_opts(attr: &Attribute, allowed: &[&str]) -> syn::Result<Binding
             "skip_filters" => opts.skip_filters = true,
             "any" => opts.open = true,
             "group" => opts.groups.push(meta.value()?.parse()?),
-            _ => unreachable!(),
+            other => return Err(meta.error(format!("unsupported option `{other}`"))),
         }
         Ok(())
     })?;
@@ -487,7 +490,10 @@ fn collect_method(f: &mut ImplItemFn) -> syn::Result<Option<MethodInfo>> {
                 skip_filters = true;
                 Ok(())
             }
-            _ => unreachable!(),
+            other => Err(syn::Error::new(
+                attr.span(),
+                format!("unknown method attribute #[{other}]"),
+            )),
         };
         if let Err(e) = result {
             errors.push(e);
@@ -567,7 +573,10 @@ fn collect_method(f: &mut ImplItemFn) -> syn::Result<Option<MethodInfo>> {
                         "strict" => attr.meta.require_path_only().map(|_| param.strict = true),
                         "resolver" => attr.parse_args().map(|t| param.resolver = Some(t)),
                         "meta" => attr.parse_args().map(|m| param.meta.push(m)),
-                        _ => unreachable!(),
+                        other => Err(syn::Error::new(
+                            attr.span(),
+                            format!("unknown parameter attribute #[{other}]"),
+                        )),
                     };
                     if let Err(e) = r {
                         errors.push(e);
@@ -885,7 +894,10 @@ fn convert(ty: &Type, value: TokenStream2, cx: &mut ConvCtx<'_>) -> syn::Result<
                 key: Some(quote!(Self)),
             })
         }
-        Role::Init | Role::Policy => unreachable!(),
+        Role::Init | Role::Policy => Err(syn::Error::new(
+            ty.span(),
+            "internal error: #[init] and policy methods are converted elsewhere",
+        )),
     }
 }
 
@@ -993,7 +1005,12 @@ fn gen_method_binding(m: &MethodInfo) -> syn::Result<TokenStream2> {
             input = TokenStream2::new();
             gen_dependencies(&m.params, "m", &mut args);
         }
-        _ => unreachable!(),
+        Role::Constructor | Role::Init | Role::Policy => {
+            return Err(syn::Error::new(
+                m.span,
+                "internal error: only #[handles] and #[provides] methods are generated here",
+            ))
+        }
     }
 
     let ReturnType::Type(_, out_ty) = &m.output else {
@@ -1043,7 +1060,12 @@ fn gen_method_binding(m: &MethodInfo) -> syn::Result<TokenStream2> {
 /// policies key by the provided type (like `#[provides]`), the others by the whole
 /// return type (like `#[handles]` requests).
 fn gen_policy_binding(m: &MethodInfo) -> syn::Result<TokenStream2> {
-    let p = m.policy.as_ref().expect("policy role has a policy");
+    let Some(p) = m.policy.as_ref() else {
+        return Err(syn::Error::new(
+            m.span,
+            "internal error: a policy method without a policy",
+        ));
+    };
     let mut args = Args::default();
     let first_ref = m.params.first().and_then(|p| match &p.ty {
         Type::Reference(r) if r.mutability.is_none() => Some(&*r.elem),
@@ -1129,7 +1151,6 @@ fn gen_policy_binding(m: &MethodInfo) -> syn::Result<TokenStream2> {
         }
     };
     let policy = quote_spanned!(p.span()=> ::miruken::PolicyRef::of::<#p>());
-    let name = m.ident.to_string();
     let key = quote! {{
         const _: () = ::miruken::__private::check_shape::<#p>(#has_input, #has_output);
         let __output = if <#p as ::miruken::Policy>::VARIANCE == ::miruken::Variance::Covariant {
@@ -1137,9 +1158,11 @@ fn gen_policy_binding(m: &MethodInfo) -> syn::Result<TokenStream2> {
         } else {
             #out_req
         };
-        ::miruken::PolicyRef::of::<#p>()
-            .key(#in_key, __output)
-            .expect(concat!("policy shape of ", #name, " is checked at compile time"))
+        // `check_shape` guarantees the parts this policy's variance uses are present.
+        ::miruken::__private::policy_key::<#p>(
+            ::core::option::Option::unwrap_or(#in_key, ::miruken::Key::Any),
+            ::core::option::Option::unwrap_or(__output, ::miruken::Key::Any),
+        )
     }};
     Ok(finish_method(
         m,

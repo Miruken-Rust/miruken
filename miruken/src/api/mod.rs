@@ -74,7 +74,7 @@ impl Message {
 
     /// The message if it is a `T`.
     pub fn get<T: Any>(&self) -> Option<&T> {
-        (self.value() as &dyn Any).downcast_ref()
+        (self.value()? as &dyn Any).downcast_ref()
     }
 
     pub fn is<T: Any>(&self) -> bool {
@@ -100,10 +100,10 @@ impl Message {
         &self.0
     }
 
-    pub(crate) fn value(&self) -> &(dyn Any + Send + Sync) {
-        self.0
-            .value_any()
-            .expect("messages are created from owned values")
+    /// The message value. Always present: messages are only built from owned values
+    /// ([`Message::new`], or [`Message::from_instance`], which checks).
+    pub(crate) fn value(&self) -> Option<&(dyn Any + Send + Sync)> {
+        self.0.value_any()
     }
 }
 
@@ -182,7 +182,13 @@ pub async fn publish_message(composer: &Composer, message: &Message) -> Result<(
 
 async fn dispatch(composer: &Composer, message: &Message, greedy: bool) -> Response {
     let composer = composer.with_stash();
-    let cb = Callback::with_input_any(PolicyRef::of::<Handles>(), message.key(), message.value());
+    let Some(value) = message.value() else {
+        return Err(Error::Invalid(format!(
+            "{} cannot be sent: it was not created from an owned value",
+            message.type_name()
+        )));
+    };
+    let cb = Callback::with_input_any(PolicyRef::of::<Handles>(), message.key(), value);
     let results = composer.send(cb, greedy).await?;
     Ok(results
         .into_iter()
