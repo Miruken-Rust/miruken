@@ -19,3 +19,6 @@ futures = { version = "0.3", default-features = false, features = ["std", "execu
 inventory = { version = "0.3", optional = true }
 serde = { version = "1.0.197", features = ["derive"], optional = true }
 serde_json = { version = "1.0.114", features = ["preserve_order"], optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

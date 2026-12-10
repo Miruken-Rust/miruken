@@ -84,7 +84,7 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 
 | ID | Task | Depends on |
 |---|---|---|
-| [ ] C1 | Run the core under tokio | — |
+| [x] C1 | Run the core under tokio | — |
 | [ ] C2 | `Cascade::with_handler` | — |
 | [ ] C3 | Batch tags | — |
 | [ ] C4 | Batchers that are also handlers | — |
@@ -123,6 +123,8 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [ ] O1 | OpenAPI: schema registry for message types | H2 |
 | [ ] O2 | OpenAPI: document `/process` and `/publish` | O1 |
 | [ ] O3 | OpenAPI: serve the document and Swagger UI | O2 |
+| [ ] J1 | Nested polymorphic json: `json::Any` and `Poly<T>` fields | — |
+| [ ] J2 | Nested polymorphic json: trait-object fields (`Poly<dyn Trait>`) | J1 |
 
 ---
 
@@ -855,6 +857,124 @@ axum 0.8 (server), reqwest 0.13 (client) and tokio 1.
 - **Design:** `pub fn docs_router(ctx) -> axum::Router`, to be merged with H2's router.
 - **Tests:** both endpoints return 200 with the right content type, and the HTML references
   `/openapi.json`.
+
+---
+
+## J — Nested polymorphic json
+
+Today polymorphism (`@type`/`$type` discriminators, `@values` arrays) is handled only for the top-level
+value, for array elements, and for the slots inside the api surrogates (message payloads, batch
+requests, `ScheduledResult` values, errors). A field of a user struct can't hold "any registered type"
+the way a Go `any` field can: a nested discriminator reaches serde unchanged and is ignored, or is
+rejected by `deny_unknown_fields`. These tasks add field types that encode and decode through the
+`json::Feature` type registry.
+
+**The shared idea.** A serde `Serialize`/`Deserialize` impl gets no context, so it can't reach the
+registry, which is provided through the composer. Serde's traversal is synchronous, though: nothing
+awaits between the start and end of a `serde_json::to_value`/`from_value` call. So the codec puts the
+registry (and the options it needs) in a **thread-local** for exactly that span, with a drop guard that
+restores the previous value, so nested and panicking calls are safe. The new field types read it.
+This is safe under multi-threaded runtimes for the same reason the batch guard in
+`miruken/src/batch.rs` (`Configuring`) is: the value is set and cleared within one synchronous stretch.
+
+**Limitation to document:** per-type `#[maps(key = "application/json")]` and `type:info` overrides are
+async handler calls and can't run inside serde's traversal, so nested values use the registry's serde
+encoding and the default `@type`/`@values` field names. The top-level value keeps its overrides.
+
+### J1. Nested polymorphic json: `json::Any` and `Poly<T>` fields
+
+- **Goal:** field types that carry their own discriminator, so
+  `struct Envelope { id: u32, body: json::Any, items: Vec<json::Any>, team: Poly<TeamData> }`
+  round-trips as `{"id":1,"body":{"@type":"test.TeamData",..},"items":[..],"team":{"@type":..,..}}`.
+- **Read first:**
+  - `miruken/src/api/json.rs`: `TypeRegistry` and its `Entry` (`serialize`/`deserialize` closures),
+    `add_serde`, `Codec` (`encode_poly`, `decode_poly`), `with_type_info`, `split_type_info`,
+    `strip_types`, `Json::to_vec`, `Json::decode_slice`, `Json::decode_slice_any` and
+    `Json::require_registry`/`registry`;
+  - `miruken/tests/json.rs` (`TeamData`, the `poly_*` and `from_json_*` tests).
+  - Go: `api/json/stdjson/mapper.go` (`typeContainer`), for how Go writes nested `any` values.
+- **Steps:**
+  1. Add a private thread-local `CURRENT: RefCell<Option<Arc<TypeRegistry>>>` and a guard type,
+     `fn with_registry<R>(registry: &Arc<TypeRegistry>, f: impl FnOnce() -> R) -> R`, that sets it and
+     restores the previous value on drop.
+  2. Wrap every synchronous serde call that may meet these fields in `with_registry`: the
+     `serde_json::to_value`/`from_value` calls in `Json::to_vec`, `Json::decode_slice`, `Codec` and
+     `add_serde`'s closures. `Json::to_vec` and `decode_slice` currently fetch the registry only in
+     polymorphic mode; fetch it with `self.registry()` (an `Option`) in every mode and install it
+     when present.
+  3. Add `pub struct Any(pub Instance)` in `api::json` (name it `AnyValue` if `Any` clashes too much
+     with `std::any::Any` in the module), with `Debug`, `Clone`, `From<Instance>`, `Deref<Target =
+     Instance>`:
+     - `Serialize`: look up the entry by the instance's `TypeId` in the current registry, serialize
+       through it, and add type info with `with_type_info`. `()` encodes as `null`. A missing registry
+       or an unregistered type is a serde error (`serde::ser::Error::custom`) whose text names the
+       type; the codec turns it into `Error::Json(..)`.
+     - `Deserialize`: deserialize a `serde_json::Value` first, then reuse `Codec::decode_poly` (it
+       already handles `@type`/`$type`, `@values`/`$values`, `null` and untyped values, which become an
+       `Instance` of `serde_json::Value`). An unknown id is a serde error mentioning it.
+  4. Add `pub struct Poly<T>(pub T)` for a concrete `T: Serialize + DeserializeOwned + Any + Send +
+     Sync`, with `Deref`/`DerefMut`, `Debug` when `T: Debug`, and `Clone` when `T: Clone`:
+     - `Serialize`: write `T` with its registered id (`TypeRegistry::id_of::<T>()`); an unregistered
+       `T` is an error.
+     - `Deserialize`: require a discriminator, and require that it names `T`'s registered id (this
+       check is what plain typed decoding lacks today). A missing or different id is an error that
+       names both. Then deserialize the remaining value as `T`.
+  5. Make sure the encoded output keeps declaration order (`preserve_order` is on) and that
+     `Json::camel_case()` does not rewrite the `@type`/`@values` keys inside nested values; check what
+     `camel_case` does with keys starting with `@`/`$` and adjust if needed.
+- **Tests** (in `miruken/tests/json.rs`):
+  - a struct with a `json::Any` field holding a registered `TeamData` round-trips through
+    `json::to_string` and `Json::new(&ctx).decode_slice::<Envelope>()`, and the JSON text matches
+    exactly;
+  - `Vec<json::Any>` holding a `TeamData`, a `String` and an `i32` (built-in ids `string`, `int`)
+    round-trips, and the decoded elements have the right types;
+  - decoding accepts `$type`/`$values` in nested values;
+  - a nested unknown type id fails with an error that names the id;
+  - a `json::Any` holding an unregistered type fails to encode with an error that names the type;
+  - `Poly<TeamData>` rejects a nested value whose `@type` is another registered type;
+  - a `json::Any` inside a message payload survives `encode_message`/`decode_message`;
+  - plain `serde_json::to_string` (outside the codec) on a struct with a `json::Any` field fails
+    with a clear "no type registry" error instead of panicking.
+- **README:** add the field types to Guide → JSON, a row for nested `any` fields in Differences
+  (registry-driven, no `#[maps]` overrides for nested values), the limitation in Known limitations, and
+  update the Tests table. If C8 is not done yet, note in the log entry that `Vec<json::Any>` covers its
+  use case; C8's text names `Json::from_slice_any`, which is now `Json::decode_slice_any`.
+
+### J2. Nested polymorphic json: trait-object fields (`Poly<dyn Trait>`)
+
+- **Depends on:** J1.
+- **Goal:** fields typed by a trait, such as `shapes: Vec<Poly<dyn Shape>>`, whose concrete types are
+  registered: `{"@type":"geo.Circle","r":1.0}` decodes to an `Arc<dyn Shape>` holding a `Circle`.
+- **Background:** the registry deserializes an id into an `Instance` of the concrete type. Rust can't
+  turn an `Arc<Circle>` into an `Arc<dyn Shape>` at runtime without being told how, so registration
+  supplies the cast, the same way `#[handler(implements(dyn Trait))]` declares trait objects for
+  handlers.
+- **Read first:** J1's code; `miruken/src/instance.rs` (`Instance::of`, `get`, `type_id`);
+  `miruken/src/api/json.rs` (`Feature::register`, `TypeRegistry::add`).
+- **Steps:**
+  1. Add a registration builder: `json::Feature::new().register::<Circle>("geo.Circle")
+     .implements::<dyn Shape>(|c: Arc<Circle>| c as Arc<dyn Shape>)`. Keep `register` returning
+     `Feature` for existing callers; a separate `register_with::<T>(id, |r| r.implements::<dyn
+     Shape>(..))` is fine if chaining on `Feature` is awkward. Store the casts in the registry, keyed
+     by `(TypeId of the concrete type, TypeId of the trait object)`, as type-erased closures
+     `Fn(Instance) -> Option<Instance>` whose result holds an `Arc<dyn Trait>`.
+  2. Add `pub struct Poly<T: ?Sized>(pub Arc<T>)`, generalizing J1's `Poly<T>`, or a separate
+     `PolyDyn<T: ?Sized>` if that keeps J1's `Poly<T>` simpler; decide and document. For a trait
+     object `T`:
+     - `Deserialize`: decode with `decode_poly`, then apply the registered cast for
+       `(concrete, dyn T)`. A type registered without the cast is an error naming the type and the
+       trait.
+     - `Serialize`: the concrete type is only reachable through the trait object, so the trait needs a
+       way to name it. Require `T: AsAny` (a small helper trait in `api::json` with
+       `fn as_any(&self) -> &(dyn std::any::Any + Send + Sync)`, with a blanket impl for sized types)
+       as a supertrait, look up the entry by the concrete `TypeId`, and encode as in J1. Document
+       that the user's trait must have `AsAny` as a supertrait.
+  3. `Vec<Poly<dyn Shape>>` and `Option<Poly<dyn Shape>>` then work through serde's own impls.
+- **Tests:** two shapes behind `dyn Shape` in a `Vec<Poly<dyn Shape>>` round-trip and call a trait
+  method after decoding; decoding a registered type without the `dyn Shape` cast fails with a clear
+  error; an unregistered concrete type fails to encode.
+- **README:** document trait-object fields in Guide → JSON, and update Differences (Go decodes into
+  interfaces through reflection; Rust needs the `implements` cast at registration).
 
 ---
 

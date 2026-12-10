@@ -63,7 +63,7 @@ assert_eq!(reply, "Hello World");
 | `api`: mime parts, multipart | Not started (belongs with `http`) |
 | Outer packages: `api/http`, `security`, `config`, `logs` | Not started |
 
-There are 134 integration tests and 6 doctests. Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 139 integration tests and 6 doctests. Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -104,7 +104,8 @@ Dependencies:
 - `futures` (without default features; `std` and `executor`), for `BoxFuture`, `block_on`, `join_all`,
   panic catching, an async mutex and one-shot channels;
 - `inventory` (optional, default `discover` feature);
-- `serde` and `serde_json` with `preserve_order` (optional, default `json` feature).
+- `serde` and `serde_json` with `preserve_order` (optional, default `json` feature);
+- `tokio` as a dev-dependency only, for the tests in `tests/tokio.rs`.
 
 There is no dependency on a particular async runtime.
 
@@ -224,7 +225,8 @@ The core is async and doesn't depend on any particular runtime. Any handler, pro
 `#[init]` can be an `async fn`; plain `fn`s still work.
 
 - **Using the results:** every `Composer` operation returns a `Send` future. Await it from tokio,
-  async-std, smol and so on, or call `miruken::block_on` from synchronous code.
+  async-std, smol and so on, or call `miruken::block_on` from synchronous code. `tests/tokio.rs` runs the
+  core on tokio's multi-threaded runtime, including tasks that move between worker threads.
 - **Extension points:** `Filter`, `Dependency`, `Resolver`, `Effect`, `Batcher` and raw `Handler` are
   implemented with plain `async fn`s. The library boxes them internally, through private object-safe
   twins, where it needs trait objects.
@@ -491,8 +493,6 @@ let late: Instance = Json::new(&ctx).decode_slice_any(bytes).await?;  // type fr
 - The macro recognizes return shapes (`Option`, `Result`, `Effects`, ..) from how the type is written, so a
   type alias over one of them is treated as a plain value. A trait-based approach would need
   specialization, which stable Rust does not have. Spell the wrapper out.
-- Not tested under tokio, because it wasn't available offline. The core only requires `Send` futures and
-  was tested with `block_on`, real threads and manual polling.
 
 ## Tests
 
@@ -510,6 +510,7 @@ let late: Instance = Json::new(&ctx).decode_slice_any(bytes).await?;  // type fr
 | `tests/validates.rs` (14) | port of Go's validates test: `Outcome` paths and formatting, groups, the filter, output validation |
 | `tests/api.rs` (25) | port of Go's api tests: post/send/publish (panics, publish to all), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes) |
 | `tests/json.rs` (21) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding) and the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes) |
+| `tests/tokio.rs` (5) | tokio multi-threaded runtime: handlers awaiting tokio timers, a `single` built once across 32 spawned tasks, batch `Deferred`s awaited after the batch, the await-inside-batch guard after the task may have moved threads, overlapping `concurrent` requests |
 | `tests/discover.rs` (1) | link-time discovery |
 
 ---
@@ -1084,6 +1085,50 @@ model.
 - Each claim was checked against the current source: the invoke order, the composer's `handle`, the
   macro's function names, the filter orders, when `describe()` runs, and `tests/common`.
 - TASKS.md's ground rules now tell workers to read this section before their first task.
+- No code changes.
+
+### 17. C1: run the core under tokio
+
+**Request:** TASKS.md C1, "Run the core under tokio".
+
+- Added `tokio` 1 (`rt-multi-thread`, `macros`, `time`) as a dev-dependency only, so the library stays
+  runtime-agnostic.
+- New `miruken/tests/tokio.rs`, every test on `#[tokio::test(flavor = "multi_thread", worker_threads = 4)]`:
+  - an async `#[handles]` method awaiting `tokio::time::sleep`;
+  - 32 `tokio::spawn`ed tasks, each with a cloned `Composer`, resolving a `#[handler(single)]` whose async
+    constructor sleeps: exactly one construction, all `Arc`s `ptr_eq`;
+  - a batch whose closure returns two `Deferred`s, awaited after the batch; the batcher's `complete`
+    also sleeps;
+  - **added beyond the task:** awaiting a `Deferred` inside its batch after tokio sleeps, which let the
+    task resume on another worker thread. The batch guard is a thread-local, so this was the one real
+    risk. It still fails with `Error::AwaitedInBatch`, because `Configuring` sets the marker on every
+    poll rather than once;
+  - `ctx.concurrent(..)` with handlers sleeping 150, 100 and 50 ms: responses keep request order, the
+    handlers finish shortest first, and the whole call takes well under the 300 ms a sequential run needs.
+- Removed the "Not tested under tokio" known limitation; the Async guide now points at the tests.
+- No library changes were needed: all five tests passed on the first run.
+- **Verification:** the tokio tests passed 5 runs in a row. `cargo fmt --all --check`, clippy
+  `--workspace --all-features --all-targets -D warnings`, `cargo test --workspace` with all features and
+  with no default features, and `cargo doc --no-deps -p miruken` (no warnings) all pass.
+
+### 18. Tasks for nested polymorphic json
+
+**Request:** asked whether json decoding handles `@type` discriminators, then whether nested
+polymorphic types could be supported, then to add that capability to the end of TASKS.md.
+
+- **Current state:** discriminators are handled for the top-level value, array elements and the slots
+  inside the api surrogates. Fields of user structs can't hold "any registered type": a nested
+  `@type` reaches serde unchanged. Typed decoding also checks only that the id is registered, not that
+  it names the requested type.
+- **Design chosen:** serde impls get no context, but serde's traversal is synchronous, so the codec
+  installs the type registry in a thread-local for the span of each `to_value`/`from_value` call, and
+  new field types read it. `typetag` was rejected (separate link-time registry, no `@values`/`$type`),
+  and so was `DeserializeSeed` (a hand-written impl in every containing type).
+- **Added to TASKS.md** a new group, J:
+  - J1: the thread-local, `json::Any` and `Poly<T>` fields;
+  - J2: trait-object fields, with casts declared at registration (`implements::<dyn Trait>`).
+- **Limitation recorded in the tasks:** nested values can't use the async `#[maps]` serialization or
+  `type:info` overrides.
 - No code changes.
 
 ### Possible next steps
