@@ -1,0 +1,5 @@
+error: handler methods take `&self` or no receiver
+  --> tests/ui/handles_self_by_value.rs:11:12
+   |
+11 |     fn run(self, _cmd: &Cmd) {}
+   |            ^^^^

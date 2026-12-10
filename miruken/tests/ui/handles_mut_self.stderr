@@ -1,0 +1,5 @@
+error: handlers are shared (`Arc<Self>`): use `&self` with interior mutability, or no receiver; only #[init] may take `&mut self`
+  --> tests/ui/handles_mut_self.rs:11:8
+   |
+11 |     fn run(&mut self, _cmd: &Cmd) {}
+   |        ^^^

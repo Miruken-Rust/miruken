@@ -539,7 +539,7 @@ fn collect_method(f: &mut ImplItemFn) -> syn::Result<Option<MethodInfo>> {
                 if r.reference.is_none() {
                     errors.push(syn::Error::new(
                         r.span(),
-                        "handler methods must take `&self`",
+                        "handler methods take `&self` or no receiver",
                     ));
                 }
             }
@@ -602,7 +602,7 @@ fn collect_method(f: &mut ImplItemFn) -> syn::Result<Option<MethodInfo>> {
         )),
         Role::Handles | Role::Provides | Role::Policy if receiver_mut => errors.push(syn::Error::new(
             sig.ident.span(),
-            "handlers are shared (`Arc<Self>`): use `&self` with interior mutability; only #[init] may take `&mut self`",
+            "handlers are shared (`Arc<Self>`): use `&self` with interior mutability, or no receiver; only #[init] may take `&mut self`",
         )),
         _ => {}
     }
@@ -1196,10 +1196,7 @@ fn finish_method(
     let call = &args.call;
     let await_ = m.await_();
     let mods = binding_modifiers(m);
-    // The handler is resolved for every method, so omitting `&self` changes nothing but the
-    // call: `Self::method(..)` instead of `__this.method(..)`. `__this` lives to the end of
-    // the call either way.
-    let this = quote!(let __this = __inv.handler::<Self>().await?;);
+    // The handler is resolved even without `&self` (see `MethodInfo::has_receiver`).
     let callee = if m.has_receiver {
         quote!(__this.#ident)
     } else {
@@ -1211,7 +1208,7 @@ fn finish_method(
         quote!(let __out = #callee(#(#call),*) #await_;)
     };
     let body = quote! {
-        #this
+        let __this = __inv.handler::<Self>().await?;
         #input
         #(#resolve)*
         #call

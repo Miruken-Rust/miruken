@@ -22,3 +22,4 @@ serde_json = { version = "1.0.114", features = ["preserve_order"], optional = tr
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+trybuild = "1"

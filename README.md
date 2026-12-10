@@ -63,7 +63,7 @@ assert_eq!(reply, "Hello World");
 | `api`: mime parts, multipart | Not started (belongs with `http`) |
 | Outer packages: `api/http`, `security`, `config`, `logs` | Not started |
 
-There are 145 integration tests and 6 doctests. Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 147 integration tests (one of them runs the compile-fail cases) and 6 doctests. Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -322,7 +322,7 @@ ctx.policy::<Validates>().command_all(&order).await?;
 
 ```rust
 #[handles]
-fn reserve(cmd: &ReserveSeats) -> Effects<Reservation> {
+fn reserve(&self, cmd: &ReserveSeats) -> Effects<Reservation> {
     Effects::new(reservation)
         .commands(seats)              // cascade to the first handler (Go's cascade.Post)
         .publish(ReservationMade{..}) // cascade to every handler (Go's cascade.Publish)
@@ -533,8 +533,9 @@ let late: Instance = Json::new(&ctx).decode_slice_any(bytes).await?;  // type fr
 | `tests/api.rs` (25) | port of Go's api tests: post/send/publish (panics, publish to all), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes) |
 | `tests/json.rs` (21) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding) and the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes) |
 | `tests/tokio.rs` (5) | tokio multi-threaded runtime: handlers awaiting tokio timers, a `single` built once across 32 spawned tasks, batch `Deferred`s awaited after the batch, the await-inside-batch guard after the task may have moved threads, overlapping `concurrent` requests |
-| `tests/stateless.rs` (5) | methods without `&self`: handles, provides and `#[maps]`, async, and the same construction and `single` lifestyle behaviour as with `&self` |
+| `tests/stateless.rs` (6) | methods without `&self`: handles, provides, `#[maps]` and `#[creates]`, async, and the same construction and `single` lifestyle behaviour as with `&self` |
 | `tests/discover.rs` (1) | link-time discovery |
+| `tests/ui.rs` (1) | `trybuild` compile-fail cases in `tests/ui/`: `#[init]` without a receiver, `&mut self` and `self` by value on `#[handles]` |
 
 ---
 
@@ -1195,6 +1196,28 @@ polymorphic types could be supported, then to add that capability to the end of 
   `cargo doc --no-deps -p miruken` (no warnings) all pass.
 - Free functions with `#[handles]` are not supported yet; this change only makes `self` optional inside
   an `impl` block.
+- **Decision:** the first version skipped resolving the handler for a method without `&self`. That was
+  reverted so a method's signature can't change construction, lifestyle or cycle checks: a method
+  without `&self` is a style choice, not an optimization.
+
+### 21. Review of the optional `&self` change
+
+**Request:** review entry 20's refactor and apply the improvements.
+
+- The macro's receiver errors now mention the no-receiver option: `self` by value (or a typed `self`)
+  gets "handler methods take `&self` or no receiver", and the `&mut self` message says "or no receiver".
+- `finish_method` lost a leftover `let this = quote!(..)` binding from the first version; the handler
+  resolution line is inline again.
+- New `miruken/tests/ui.rs` runs `trybuild` (a new dev-dependency) over `tests/ui/*.rs`, pinning the
+  three receiver errors. The expected `.stderr` files depend on rustc's diagnostic format; regenerate
+  them with `TRYBUILD=overwrite cargo test -p miruken --test ui` after a toolchain upgrade if needed.
+- `tests/stateless.rs` gained `#[creates]` without `self`. Validators, filters, `#[policy(P)]` and
+  `&dyn Any` handlers without `self` were already covered by the converted tests.
+- The `reserve` examples in the Effects guide and in `effect.rs` take `&self` again: the real method
+  stores the reservation in handler state.
+- **Verification:** `cargo fmt --all --check`, clippy `--workspace --all-features --all-targets
+  -D warnings`, `cargo test --workspace` with all features and with no default features, and
+  `cargo doc --no-deps -p miruken` (no warnings) all pass.
 
 ### Possible next steps
 

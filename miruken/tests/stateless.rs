@@ -160,3 +160,25 @@ fn policy_method_without_self() {
         assert_eq!(out, Fahrenheit(212.0));
     })
 }
+
+#[derive(Debug, PartialEq)]
+struct Ticket(u32);
+
+#[derive(Default)]
+struct TicketFactory;
+
+#[handler]
+impl TicketFactory {
+    #[creates]
+    fn ticket() -> Ticket {
+        Ticket(42)
+    }
+}
+
+#[test]
+fn creates_without_self() {
+    block_on(async {
+        let ctx = Setup::new().handler::<TicketFactory>().build();
+        assert_eq!(*ctx.create::<Ticket>().await.unwrap(), Ticket(42));
+    })
+}

@@ -1,0 +1,5 @@
+error: #[init] needs a `&self` or `&mut self` receiver
+ --> tests/ui/init_without_receiver.rs:9:8
+  |
+9 |     fn init() {}
+  |        ^^^^
