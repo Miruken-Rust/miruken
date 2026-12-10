@@ -316,6 +316,9 @@ fn reserve(&self, cmd: &ReserveSeats) -> Effects<Reservation> {
 - An `Effect` receives the same `HandleContext` filters see, so it can resolve services.
 - A failing effect fails the callback. A cascaded command that nothing handles is a **hard** error, so the
   original handler doesn't look unmatched.
+- Cascades go through the composer that handled the original callback. To send them somewhere else,
+  build a `Cascade` and give it a composer (Go's `Cascade.WithHandler`):
+  `Effects::none().effect(Cascade::new().command(cmd).with_handler(other.composer().clone()))`.
 
 ### Batching
 
@@ -463,7 +466,7 @@ let late: Instance = Json::new(&ctx).decode_slice_any(bytes).await?;  // type fr
 | `Batch` returns batcher completion results | `batch` returns the closure's value | simpler, typed |
 | Batch tags | not ported | |
 | Batchers as handlers | batchers are plain types fetched with `batcher::<B>()` | |
-| `Cascade.WithHandler`, `effect.Async`, `effect.Group` | not ported | effects already run in order and are awaited |
+| `effect.Async`, `effect.Group` | not ported | effects already run in order and are awaited |
 | `SetValidationOutcome` on the source | outcome returned (or carried in `Error::Validation`) | sources are shared references |
 | govalidator / play-validator adapters | not ported | `validator`/`garde` crates weren't available offline |
 | Rooted scopes; adding handlers to a child context | not ported; child contexts can only store values | |
@@ -505,7 +508,7 @@ let late: Instance = Json::new(&ctx).decode_slice_any(bytes).await?;  // type fr
 | `tests/scoped.rs` (8) | per-context instances, stored values, per-request data, captive dependencies, `end()`/drop, `Context` injection |
 | `tests/open.rs` (8) | open providers: keys, combining, per-key `single`/`scoped`, many trait objects, type check, recursion, real cycles |
 | `tests/policies.rs` (7) | `Maps` (types and formats), `Creates`, custom contravariant/covariant policies, isolation, variance misuse |
-| `tests/effects.rs` (8) | port of Go's cascade test (reservations), publish, custom effects, skipping, failures, provider cascades |
+| `tests/effects.rs` (9) | port of Go's cascade test (reservations), publish, custom effects, skipping, failures, provider cascades, `Cascade::with_handler` |
 | `tests/batch.rs` (8) | port of Go's batch test, deferred results, failures, no batch after completion, await-inside guard, `no_batch` |
 | `tests/validates.rs` (14) | port of Go's validates test: `Outcome` paths and formatting, groups, the filter, output validation |
 | `tests/api.rs` (25) | port of Go's api tests: post/send/publish (panics, publish to all), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes) |
@@ -1130,6 +1133,22 @@ polymorphic types could be supported, then to add that capability to the end of 
 - **Limitation recorded in the tasks:** nested values can't use the async `#[maps]` serialization or
   `type:info` overrides.
 - No code changes.
+
+### 19. C2: `Cascade::with_handler`
+
+**Request:** TASKS.md C2, "`Cascade::with_handler`".
+
+- `Cascade` gained `handler: Option<Composer>` and a `with_handler(composer)` builder. `apply` sends
+  through that composer when set, otherwise through `HandleContext::composer` as before. `Debug` shows
+  whether a handler is set rather than the composer itself.
+- New test `cascades_can_target_another_composer` in `tests/effects.rs`: a `#[handler(no_constructor)]`
+  instance in context A holds context B's composer and cascades `Bar` to it. B's `BarCounter` counts one,
+  A's counts zero. The handler needed `no_constructor`, since it holds a `Composer` and has no `Default`.
+- README: the Effects guide shows `with_handler`; `Cascade.WithHandler` is removed from the "not ported"
+  row of Differences; the Tests table count is updated.
+- **Verification:** `cargo fmt --all --check`, clippy `--workspace --all-features --all-targets
+  -D warnings`, `cargo test --workspace` with all features and with no default features, and
+  `cargo doc --no-deps -p miruken` (no warnings) all pass.
 
 ### Possible next steps
 

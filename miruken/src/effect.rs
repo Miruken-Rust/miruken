@@ -181,12 +181,14 @@ impl<C: Any + Send + Sync> Cascaded for Message<C> {
 }
 
 /// The standard [`Effect`] for sending follow-up commands (Go's `miruken.Cascade` /
-/// `cascade.Handle`), through the composer that handled the original callback.
+/// `cascade.Handle`), through the composer that handled the original callback, or through
+/// the one given to [`with_handler`](Self::with_handler).
 #[derive(Default)]
 #[must_use]
 pub struct Cascade {
     messages: Vec<Box<dyn Cascaded>>,
     greedy: bool,
+    handler: Option<Composer>,
 }
 
 impl Cascade {
@@ -211,12 +213,20 @@ impl Cascade {
         self.greedy = true;
         self
     }
+
+    /// Send the commands through `composer` instead of the composer that handled the
+    /// original callback (Go's `Cascade.WithHandler`).
+    pub fn with_handler(mut self, composer: Composer) -> Self {
+        self.handler = Some(composer);
+        self
+    }
 }
 
 impl Effect for Cascade {
     async fn apply(&self, ctx: &HandleContext<'_>) -> Result<(), Error> {
+        let composer = self.handler.as_ref().unwrap_or(ctx.composer);
         for message in &self.messages {
-            message.send(ctx.composer, self.greedy).await?;
+            message.send(composer, self.greedy).await?;
         }
         Ok(())
     }
@@ -227,6 +237,7 @@ impl fmt::Debug for Cascade {
         f.debug_struct("Cascade")
             .field("messages", &self.messages.len())
             .field("greedy", &self.greedy)
+            .field("handler", &self.handler.is_some())
             .finish()
     }
 }

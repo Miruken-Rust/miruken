@@ -397,3 +397,32 @@ fn cascades_can_be_built_directly() {
         assert_eq!(ctx.require::<BarCounter>().await.unwrap().0.count(), 2);
     })
 }
+
+#[test]
+fn cascades_can_target_another_composer() {
+    /// Handles `Baz` in one context and cascades `Bar` into another.
+    struct Forwarder(miruken::Composer);
+
+    #[handler(no_constructor)]
+    impl Forwarder {
+        #[handles]
+        fn run(&self, _baz: &Baz) -> Effects {
+            Effects::none().effect(
+                Cascade::new()
+                    .command(Bar::default())
+                    .with_handler(self.0.clone()),
+            )
+        }
+    }
+
+    block_on(async {
+        let ctx_b = Setup::new().handler::<BarCounter>().build();
+        let ctx_a = Setup::new()
+            .instance(Forwarder(ctx_b.composer().clone()))
+            .handler::<BarCounter>()
+            .build();
+        ctx_a.command(&Baz::default()).await.unwrap();
+        assert_eq!(ctx_b.require::<BarCounter>().await.unwrap().0.count(), 1);
+        assert_eq!(ctx_a.require::<BarCounter>().await.unwrap().0.count(), 0);
+    })
+}

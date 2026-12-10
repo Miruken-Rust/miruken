@@ -85,7 +85,7 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | ID | Task | Depends on |
 |---|---|---|
 | [x] C1 | Run the core under tokio | — |
-| [ ] C2 | `Cascade::with_handler` | — |
+| [x] C2 | `Cascade::with_handler` | — |
 | [ ] C3 | Batch tags | — |
 | [ ] C4 | Batchers that are also handlers | — |
 | [ ] C5 | Handlers added to a child context | — |
