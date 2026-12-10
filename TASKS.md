@@ -122,10 +122,10 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] H3 | HTTP server: error responses and status-code mapping | H2 |
 | [x] H4 | HTTP client: route messages over http(s) | H1 |
 | [x] H5 | HTTP end-to-end tests (port Go `poly_test`) | H3, H4 |
-| [ ] H6 | HTTP client policies (pipeline, basic auth) | H4 |
-| [ ] H7 | Request-scoped context for axum handlers | H2 |
-| [ ] H8 | HTTP authentication middleware (Basic, Bearer) | H7, S5, S7, S8 |
-| [ ] H9 | HTTP status codes for access denied (401/403) | H3, S3 |
+| [x] H6 | HTTP client policies (pipeline, basic auth) | H4 |
+| [x] H7 | Request-scoped context for axum handlers | H2 |
+| [x] H8 | HTTP authentication middleware (Basic, Bearer) | H7, S5, S7, S8 |
+| [x] H9 | HTTP status codes for access denied (401/403) | H3, S3 |
 | [ ] O1 | OpenAPI: schema registry for message types | H2 |
 | [ ] O2 | OpenAPI: document `/process` and `/publish` | O1 |
 | [ ] O3 | OpenAPI: serve the document and Swagger UI | O2 |

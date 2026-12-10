@@ -36,17 +36,51 @@
 //! As with every route, outside a batch a failure is returned by `send_routed` itself;
 //! inside one, by the `Deferred`.
 //!
+//! **Policies.** Every request goes through the [`HttpPolicy`] pipeline in
+//! [`HttpOptions::pipeline`], in order, and then the client (Go's `http.Pipeline`):
+//! a policy can change the request (headers, say), answer it itself, or look at the
+//! response. [`BasicAuth`] adds an `Authorization` header and [`WithClient`] sends the
+//! rest of the pipeline through a `reqwest::Client` of its own.
+//!
+//! ```
+//! use miruken::Error;
+//! use miruken_http::client::{BasicAuth, HttpPolicy, PolicyNext};
+//! use miruken_http::HttpOptions;
+//!
+//! #[derive(Debug)]
+//! struct Tenant(&'static str);
+//!
+//! impl HttpPolicy for Tenant {
+//!     async fn apply(
+//!         &self,
+//!         mut request: reqwest::Request,
+//!         next: PolicyNext<'_>,
+//!     ) -> Result<reqwest::Response, Error> {
+//!         let value = reqwest::header::HeaderValue::from_static(self.0);
+//!         request.headers_mut().insert("x-tenant", value);
+//!         next.run(request).await
+//!     }
+//! }
+//!
+//! let options = HttpOptions::new()
+//!     .policy(Tenant("acme"))
+//!     .policy(BasicAuth::new("user", "password"));
+//! # let _ = options;
+//! ```
+//!
 //! Requests go through `reqwest`, so they must run inside a tokio runtime.
 
 use std::fmt;
+use std::future::Future;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use futures::future::BoxFuture;
 use miruken::api::json::Json;
 use miruken::api::{Routed, Routes};
 use miruken::{handler, Composer, Error, Filter, HandleContext, Instance, Next, Outcome};
 use reqwest::header::CONTENT_TYPE;
-use reqwest::StatusCode;
+use reqwest::{Request, Response, StatusCode};
 use serde_json::Value;
 
 const APPLICATION_JSON: &str = "application/json";
@@ -54,7 +88,7 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Options for [`HttpRouter`] (Go's `http.Options`). Store them in the context to
 /// apply them: `ctx.store(HttpOptions::new().timeout(..))`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 #[non_exhaustive]
 #[must_use]
 pub struct HttpOptions {
@@ -66,6 +100,9 @@ pub struct HttpOptions {
     pub publish_path: Option<String>,
     /// The timeout of each request (default 30 seconds).
     pub timeout: Option<Duration>,
+    /// The policies every request goes through, in order (Go's `http.Pipeline`).
+    /// Add them with [`policy`](HttpOptions::policy).
+    pub pipeline: Vec<Arc<dyn DynHttpPolicy>>,
 }
 
 impl HttpOptions {
@@ -86,6 +123,162 @@ impl HttpOptions {
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
+    }
+
+    /// Appends `policy` to the [pipeline](HttpOptions::pipeline).
+    pub fn policy(mut self, policy: impl HttpPolicy) -> Self {
+        self.pipeline.push(Arc::new(policy));
+        self
+    }
+}
+
+impl fmt::Debug for HttpOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpOptions")
+            .field("process_path", &self.process_path)
+            .field("publish_path", &self.publish_path)
+            .field("timeout", &self.timeout)
+            .field("pipeline", &self.pipeline)
+            .finish()
+    }
+}
+
+/// Middleware around the requests [`HttpRouter`] sends (Go's `http.Policy`). Add
+/// policies with [`HttpOptions::policy`]; see the [module docs](self) for an example.
+///
+/// A policy calls [`next.run(request)`](PolicyNext::run) to go on to the rest of the
+/// pipeline and, last, the client; it may change the request first or the response
+/// after, or return a response (or an error) without calling it.
+pub trait HttpPolicy: fmt::Debug + Send + Sync + 'static {
+    fn apply(
+        &self,
+        request: Request,
+        next: PolicyNext<'_>,
+    ) -> impl Future<Output = Result<Response, Error>> + Send;
+}
+
+/// The object-safe form of [`HttpPolicy`], implemented for every policy; it is what
+/// [`HttpOptions::pipeline`] holds. Implement [`HttpPolicy`] instead.
+pub trait DynHttpPolicy: fmt::Debug + Send + Sync {
+    fn dyn_apply<'a>(
+        &'a self,
+        request: Request,
+        next: PolicyNext<'a>,
+    ) -> BoxFuture<'a, Result<Response, Error>>;
+}
+
+impl<P: HttpPolicy> DynHttpPolicy for P {
+    fn dyn_apply<'a>(
+        &'a self,
+        request: Request,
+        next: PolicyNext<'a>,
+    ) -> BoxFuture<'a, Result<Response, Error>> {
+        Box::pin(self.apply(request, next))
+    }
+}
+
+/// The rest of an [`HttpPolicy`] pipeline (Go's `next` function).
+#[derive(Clone, Copy)]
+pub struct PolicyNext<'a> {
+    pipeline: &'a [Arc<dyn DynHttpPolicy>],
+    client: &'a reqwest::Client,
+    composer: &'a Composer,
+}
+
+impl<'a> PolicyNext<'a> {
+    /// Runs the rest of the pipeline and then sends `request` with the
+    /// [client](PolicyNext::client). Transport failures are [`Error::Failed`] holding
+    /// the `reqwest::Error`.
+    pub fn run(self, request: Request) -> BoxFuture<'a, Result<Response, Error>> {
+        match self.pipeline.split_first() {
+            Some((policy, rest)) => policy.dyn_apply(
+                request,
+                PolicyNext {
+                    pipeline: rest,
+                    ..self
+                },
+            ),
+            None => {
+                Box::pin(async move { self.client.execute(request).await.map_err(Error::failed) })
+            }
+        }
+    }
+
+    /// The rest of the pipeline, sending through `client` instead.
+    pub fn with_client(self, client: &'a reqwest::Client) -> Self {
+        PolicyNext { client, ..self }
+    }
+
+    /// The client that will send the request.
+    pub fn client(&self) -> &'a reqwest::Client {
+        self.client
+    }
+
+    /// The composer the message is routed through (Go passes it to `Apply`).
+    pub fn composer(&self) -> &'a Composer {
+        self.composer
+    }
+}
+
+impl fmt::Debug for PolicyNext<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PolicyNext")
+            .field("pipeline", &self.pipeline)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Sends requests with http basic authentication (Go's `http.BasicAuth`).
+#[derive(Clone)]
+pub struct BasicAuth {
+    username: String,
+    password: Option<String>,
+}
+
+impl BasicAuth {
+    pub fn new(username: impl Into<String>, password: impl Into<String>) -> Self {
+        BasicAuth {
+            username: username.into(),
+            password: Some(password.into()),
+        }
+    }
+
+    /// Basic authentication with a user name and no password.
+    pub fn username(username: impl Into<String>) -> Self {
+        BasicAuth {
+            username: username.into(),
+            password: None,
+        }
+    }
+}
+
+impl fmt::Debug for BasicAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BasicAuth")
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .finish()
+    }
+}
+
+impl HttpPolicy for BasicAuth {
+    async fn apply(&self, request: Request, next: PolicyNext<'_>) -> Result<Response, Error> {
+        let request = reqwest::RequestBuilder::from_parts(next.client().clone(), request)
+            .basic_auth(&self.username, self.password.as_ref())
+            .build()
+            .map_err(Error::failed)?;
+        next.run(request).await
+    }
+}
+
+/// Sends requests with the given `reqwest::Client` instead of the router's shared one
+/// (Go's `http.Client`). Policies after it in the pipeline still run.
+#[derive(Clone, Debug)]
+pub struct WithClient(pub reqwest::Client);
+
+impl HttpPolicy for WithClient {
+    async fn apply(&self, request: Request, next: PolicyNext<'_>) -> Result<Response, Error> {
+        next.with_client(&self.0).run(request).await
     }
 }
 
@@ -209,7 +402,13 @@ async fn post(
     if let Some(timeout) = options.and_then(|o| o.timeout) {
         request = request.timeout(timeout);
     }
-    let response = request.send().await.map_err(Error::failed)?;
+    let request = request.build().map_err(Error::failed)?;
+    let next = PolicyNext {
+        pipeline: options.map_or(&[], |o| o.pipeline.as_slice()),
+        client: client(),
+        composer,
+    };
+    let response = next.run(request).await?;
     let status = response.status();
     let bytes = response.bytes().await.map_err(Error::failed)?;
     if status.is_success() {

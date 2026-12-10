@@ -66,9 +66,9 @@ assert_eq!(reply, "Hello World");
 | `config`: typed configuration as `Load<T>` dependencies; provider over the `config` crate | Done (`config`, `config-rs` features) |
 | `security`: subjects and principals, `Authorizes` policy, authorization filter, login modules, callbacks and the login context; password module | Done (`security` feature) |
 | `security/jwt` and `security/jwt/jwks`: JWT login module, JWKS documents over http(s) | Done (`jwt`, `jwks` features) |
-| `api/http` (`miruken-http` crate): server `/process` and `/publish` with mapped error status codes; client router for `http(s)` routes | In progress (H1–H5 done; client policies, request contexts, authentication and OpenAPI remain) |
+| `api/http` (`miruken-http` crate): server `/process` and `/publish` with mapped error status codes; client router for `http(s)` routes with policies; request-scoped contexts; Basic/Bearer authentication and 401/403 for access denied | In progress (H1–H9 done; OpenAPI remains) |
 
-There are 336 integration tests: 296 in `miruken` (168 with the default features; one of them runs the compile-fail cases) and 40 in `miruken-http`. There are 29 doctests: 26 in `miruken` (10 with the default features; 2 more are `ignore`d illustrations) and 3 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 361 integration tests: 296 in `miruken` (168 with the default features; one of them runs the compile-fail cases) and 65 in `miruken-http` (51 without its `security` feature). There are 32 doctests: 26 in `miruken` (10 with the default features; 2 more are `ignore`d illustrations) and 6 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -151,8 +151,9 @@ There is no dependency on a particular async runtime, except that the `jwks` fea
 `reqwest`, which needs tokio.
 
 `miruken-http` depends on `miruken` (with `json`), `axum` 0.8, `reqwest` 0.13 (`json`), `tokio` 1
-(`rt-multi-thread`, `macros`, `net`), `serde`, `serde_json`, `futures` and, behind its `tracing` feature,
-`tracing` 0.1 (logs server failures). `tower` 0.5 (`util`, for `oneshot`) is a dev-dependency.
+(`rt-multi-thread`, `macros`, `net`), `serde`, `serde_json`, `futures`, `tower-layer` and `tower-service`
+0.3 (its layers), behind its `tracing` feature `tracing` 0.1 (logs server failures), and behind its
+`security` feature `miruken`'s `security` feature and `base64` 0.23 (Basic credentials). `tower` 0.5 (`util`, for `oneshot`) is a dev-dependency.
 
 ```bash
 cargo test
@@ -840,6 +841,27 @@ client.publish(&routed).await?;                            // POST http://quotes
   `Error::Validation` or `Error::Failed(RemoteError)`, or `Error::Failed(HttpError { status, body })` when
   the body isn't one. Outside a batch a failure is returned by `send_routed` itself, inside one by the
   `Deferred`.
+- **Client policies.** `HttpOptions::new().policy(p)` appends an `HttpPolicy` to the pipeline every
+  request goes through, in order (Go's `http.Pipeline`). A policy is an `async fn apply(&self, request:
+  reqwest::Request, next: PolicyNext<'_>) -> Result<reqwest::Response, Error>`: change the request and
+  call `next.run(request)`, look at the response, or answer without sending. `next.composer()` is the
+  routing composer. Built in: `BasicAuth::new(user, password)` and `WithClient(reqwest::Client)` (the rest
+  of the pipeline sends through that client).
+- **Request contexts.** `router.layer(request_scope(ctx))` gives every request a child of `ctx` that
+  stores the request's `http::request::Parts` and is ended after the response (Go's `httpsrv.H`/`M`).
+  Axum handlers take it with the `RequestContext` extractor (`Option<RequestContext>` when optional) and
+  resolve services from it, `scoped` ones once per request. `router(ctx)` sends messages through the
+  request context when there is one, so message handlers can take `Arc<Parts>` or a stored `Subject`.
+- **Authentication** (`security` feature). `Authentication::flow(flow).basic()` (or `.bearer()`,
+  `.basic_in_realm(..)`, `.with_flow(other).bearer()`, `.required()`) is a layer that logs the request in
+  with a login flow, inside a `request_scope` layer (`router.layer(auth).layer(request_scope(ctx))`).
+  Basic answers the flow's name and password callbacks (`login.pwd`); Bearer answers the name callback
+  with the token (`login.jwt`). An authenticated subject is stored as `Arc<Subject>` in the request
+  context and logged out after the response; a failed login or unreadable credentials answer 401 with a
+  `WWW-Authenticate` challenge (`error_description` says why); otherwise the request goes on with an
+  anonymous `Subject`, unless authentication is required (401). With the feature, `StatusCodeMapper`
+  maps `Error::AccessDenied` to 401 for a missing or unauthenticated subject and 403 for an
+  authenticated one.
 
 ### Hand-written handlers and discovery
 
@@ -897,6 +919,10 @@ client.publish(&routed).await?;                            // POST http://quotes
 | `authorizes.Access(h, action, "fast")` (constraints) | not ported | add `named` when a use appears |
 | `authorizes.Required` reads principals from binding metadata | `Required::principals([..])` on the filter instance | no binding metadata in the port |
 | `AccessDeniedError{Action}` | `Error::AccessDenied { action: String }` (the action's type name) | `Error` is `Clone` and printable |
+| `http.Policy` with `Apply(req, composer, next)`; `http.Client(c)` ends the pipeline | `HttpPolicy::apply(request, next)` with `next.composer()`; `WithClient(c)` swaps the client and lets later policies run | async trait; a policy after it still applies |
+| `httpsrv.H[..]` / `httpsrv.M[..]` resolve http handlers and middleware through miruken | `request_scope(ctx)` layer and `RequestContext` extractor: a child context per request | axum handlers are plain functions; the context is the injection point |
+| `auth.Basic` challenges with `WWW-Authenticate: Bearer` | `Basic` challenges with `Basic` | looks like a Go bug |
+| `auth.Authentication` with `required` answers 401 with no challenge | a challenge per configured scheme | RFC 7235 requires one |
 | `callback.Name` / `callback.Password` with raw `Handle` handlers | `NameCallback` / `PasswordCallback` sent as commands; `NameHandler` / `PasswordHandler` are `#[handler]` types | ordinary handles bindings |
 | `ModuleEntry.Validate()` returning `errors.New(..)` | `validate()` returning `Error::Login(..)` | |
 | `login.NewFlow(flow)` panics on an invalid flow | `login::Context::new(flow)` returns `Err(Error::Login)` | errors over panics |
@@ -986,6 +1012,9 @@ client.publish(&routed).await?;                            // POST http://quotes
 | `miruken-http/tests/feature.rs` (2) | the feature installs json (its own or a given `json::Feature`), the status mapper and the router |
 | `miruken-http/tests/server.rs` (18) | `/process` (response, `{}` for commands, `charset`, sub-paths, one handler), `/publish` (every handler, none), missing (400) and other (415) content types, 405; errors: unhandled (404), unknown type id (400), validation (422 with the outcome surrogate), malformed json, missing payload and a wrongly typed field (400), handler failure and panic (500), an application's own status mapper |
 | `miruken-http/tests/client.rs` (11) | against local axum servers: requests, commands, publish to `/publish`, custom paths, validation errors, remote errors, 415 as not handled, non-json failures as `HttpError`, timeouts, unreachable servers, other schemes, a batch sent as one `ConcurrentBatch` |
+| `miruken-http/tests/policies.rs` (6) | client policies: a header added, none, basic auth reaching the server, pipeline order, answering without sending, `WithClient` |
+| `miruken-http/tests/scope.rs` (5) | request contexts: scoped instances per request, `Parts` (method, path, headers) in handlers, the context ended after the response, the extractor rejected without the layer, `router` sending through the request context |
+| `miruken-http/tests/auth.rs` (14, `security` feature) | port of Go's `middleware_test` (authorize, anonymous, deny), no credentials with and without `required`, unreadable Basic credentials, no request scope (500), Bearer login and logout with a test module, a failed login's challenge, flows tried in order; access denied as 401 (anonymous, no subject) and 403 (authenticated), granted, and a `BasicAuth` client end to end |
 | `miruken-http/tests/poly.rs` (9) | end to end (port of Go's `poly_test` `Route` cases): a client context routing to a server on `127.0.0.1:0` with validated `CreateTeam` handlers; send (and the published `TeamCreated` seen by `GetTeamNotifications`), publish, a routed `ConcurrentBatch` with one request, one failing request and a mix, the same through `ctx.batch`, validation errors (422 → `Error::Validation`), an unknown content type (415) |
 | `tests/ui.rs` (1) | `trybuild` compile-fail cases in `tests/ui/`: `#[init]` without a receiver, `&mut self` and `self` by value on `#[handles]`, conflicting lifestyles |
 
@@ -2100,6 +2129,48 @@ reader).
 - **Verification:** `cargo fmt --all --check`, `cargo clippy --workspace --all-features --all-targets -- -D
   warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features` and
   `cargo doc --no-deps -p miruken` (no warnings) all pass.
+
+### 34. H6–H9: client policies, request contexts, authentication, access-denied codes
+
+- **Request:** TASKS.md H6 (HTTP client policies), H7 (request-scoped context for axum handlers), H8
+  (HTTP authentication middleware, Basic and Bearer) and H9 (HTTP status codes for access denied).
+- **H6.** `HttpPolicy` is an RPITIT trait with the task's `apply(request, next)` signature; Go also passes
+  the composer, so `PolicyNext` exposes it (`next.composer()`) along with `client()` and
+  `with_client(..)`. `DynHttpPolicy` is the object-safe twin with a blanket impl, public because
+  `HttpOptions::pipeline` (a public field) holds `Arc<dyn DynHttpPolicy>`; `HttpOptions::policy(p)` is
+  the usual way to add one. `HttpPolicy` requires `Debug` so `HttpOptions` stays `Debug`. The router now
+  builds a `reqwest::Request` (timeout included, so it applies whatever client sends it) and runs it
+  through the pipeline. `BasicAuth` uses `RequestBuilder::from_parts(..).basic_auth(..)`, so the client
+  needs no base64. `WithClient` swaps the client for the rest of the pipeline instead of ending it as Go's
+  `http.Client` does, so its position doesn't matter.
+- **H7.** A hand-written tower `Layer`/`Service` pair (`RequestScopeLayer`/`RequestScope`, new deps
+  `tower-layer` and `tower-service`, which axum already uses) rather than `axum::middleware::from_fn`,
+  whose layer type can't be named in a return type. It stores a clone of the request `Parts` (before the
+  request context is inserted into the extensions, so the context doesn't hold itself) and ends the
+  child after the inner service answers. `RequestContext` implements `FromRequestParts` (500 without the
+  layer) and `OptionalFromRequestParts`. `router(ctx)` takes an `Option<RequestContext>` and sends
+  through it, which is what lets message handlers and the status mapper see per-request values.
+- **H8.** `auth::Authentication` (feature `security` = `miruken/security` + `base64`) is itself the
+  layer, so it composes as `router.layer(auth).layer(request_scope(ctx))`. Each flow is tried as in Go's
+  `ServeHTTP`; the scheme's answers (`NameHandler`, `PasswordHandler`) are added to a child of the request
+  context, so they never leak to message handlers. Bearer answers the `NameCallback` with the token, as
+  Go does, rather than adding a `Token` credential as the task suggested: the jwt module reads either, the
+  name callback needs no `jwt` feature, and a pre-added credential would make `Subject::authenticated()`
+  true before any module ran. The scheme is added to the subject as a credential, as in Go. Go's Basic
+  challenge says `Bearer` (fixed: `Basic`), and a required authentication now sends a challenge per
+  scheme. An invalid flow is a 500 per request (Go panics when building it). The challenge's
+  `error_description` is the login error without the "login failed" wrapper, with quotes replaced.
+- **H9.** `StatusCodeMapper` has two `#[handler]` impls selected by `cfg`: with `security` its method also
+  takes `Option<Arc<Subject>>` and maps `AccessDenied` to 403 for an authenticated subject, else 401.
+  Note that the `Required` filter answers *not handled* (404) when there is no subject at all; behind
+  `Authentication` there always is one (anonymous), which gives the 401.
+- **Problems hit:** the authentication future held the inner service's error across the logout await,
+  so it needed `S::Error: Send` (axum's routes are `Infallible`).
+- **Tests:** `miruken-http/tests/policies.rs` (6), `scope.rs` (5) and `auth.rs` (14, `security`
+  feature), plus doctests for policies, request contexts and authentication.
+- **Verification:** `cargo fmt --all --check`, `cargo clippy --workspace --all-features --all-targets -- -D
+  warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features` and
+  `cargo doc --no-deps` for `miruken` and `miruken-http` (no warnings) all pass.
 
 ### Possible next steps
 

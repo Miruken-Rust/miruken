@@ -9,6 +9,12 @@
 //!   status code from [`server::StatusCodeMapper`], which applications can override.
 //! - [`client::HttpRouter`] routes [`Routed`](miruken::api::Routed) messages whose route
 //!   is an `http://` or `https://` url to such a server.
+//!   Its requests go through a pipeline of [`client::HttpPolicy`]s
+//!   ([`client::BasicAuth`], [`client::WithClient`] or an application's own).
+//! - [`scope::request_scope`] gives every request its own child context, available
+//!   to axum handlers as the [`RequestContext`] extractor and used by the server.
+//! - With the `security` feature, `auth::Authentication` logs requests in with Basic
+//!   or Bearer credentials, and access denied is answered with 401 or 403.
 //!
 //! Both need the message types registered for polymorphic json, so [`Feature`] wraps a
 //! [`json::Feature`]:
@@ -59,7 +65,10 @@
 #![warn(clippy::mod_module_files)]
 #![warn(missing_debug_implementations)]
 
+#[cfg(feature = "security")]
+pub mod auth;
 pub mod client;
+pub mod scope;
 pub mod server;
 
 use std::any::Any;
@@ -68,7 +77,8 @@ use std::fmt;
 use miruken::api::json;
 use miruken::Setup;
 
-pub use client::{HttpOptions, HttpRouter};
+pub use client::{BasicAuth, HttpOptions, HttpPolicy, HttpRouter, WithClient};
+pub use scope::{request_scope, RequestContext};
 pub use server::{router, StatusCodeMapper, STATUS_CODE};
 
 /// Installs http support: polymorphic json (the wrapped

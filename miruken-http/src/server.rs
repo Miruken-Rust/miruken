@@ -57,6 +57,8 @@ use miruken::api::json::{Json, JsonError};
 use miruken::api::Message;
 use miruken::{handler, Context, Error, Instance};
 
+use crate::scope::RequestContext;
+
 /// The [`Maps`](miruken::Maps) format that turns an error into an http status code
 /// (Go's `maps.To("http:status-code")`).
 pub const STATUS_CODE: &str = "http:status-code";
@@ -68,6 +70,11 @@ const APPLICATION_JSON: &str = "application/json";
 ///
 /// `ctx` needs [`Feature`](crate::Feature) installed, with the message and response
 /// types registered. Merge or nest the router into an application's own as usual.
+///
+/// Behind a [`request_scope`](crate::scope::request_scope) layer, messages are sent
+/// through each request's own child context instead of `ctx`, so their handlers can
+/// resolve the request's `Parts`, per-request `scoped` services and whatever other
+/// layers stored there.
 pub fn router(ctx: Context) -> Router {
     Router::new()
         .route("/process", post(process))
@@ -77,11 +84,23 @@ pub fn router(ctx: Context) -> Router {
         .with_state(ctx)
 }
 
-async fn process(State(ctx): State<Context>, headers: HeaderMap, body: Bytes) -> Response {
+async fn process(
+    State(ctx): State<Context>,
+    scope: Option<RequestContext>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let ctx = scope.map_or(ctx, |RequestContext(scoped)| scoped);
     serve(&ctx, &headers, &body, false).await
 }
 
-async fn publish(State(ctx): State<Context>, headers: HeaderMap, body: Bytes) -> Response {
+async fn publish(
+    State(ctx): State<Context>,
+    scope: Option<RequestContext>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let ctx = scope.map_or(ctx, |RequestContext(scoped)| scoped);
     serve(&ctx, &headers, &body, true).await
 }
 
@@ -205,13 +224,34 @@ pub fn default_status_code(error: &Error) -> Option<u16> {
 
 /// Maps errors to http status codes with [`default_status_code`] (Go's
 /// `httpsrv.StatusCodeMapper`). Installed by [`Feature`](crate::Feature).
+///
+/// With the `security` feature it also maps `Error::AccessDenied` to `401` when the
+/// request's subject (an `Arc<Subject>` resolved from the request context) is missing
+/// or not authenticated, and to `403` when it is authenticated, as Go does.
 #[derive(Debug, Default)]
 pub struct StatusCodeMapper;
 
+#[cfg(not(feature = "security"))]
 #[handler]
 impl StatusCodeMapper {
     #[maps(key = "http:status-code")]
     fn status(error: &Error) -> Option<u16> {
         default_status_code(error)
+    }
+}
+
+#[cfg(feature = "security")]
+#[handler]
+impl StatusCodeMapper {
+    #[maps(key = "http:status-code")]
+    fn status(
+        error: &Error,
+        subject: Option<std::sync::Arc<miruken::security::Subject>>,
+    ) -> Option<u16> {
+        match error {
+            Error::AccessDenied { .. } if subject.is_some_and(|s| s.authenticated()) => Some(403),
+            Error::AccessDenied { .. } => Some(401),
+            error => default_status_code(error),
+        }
     }
 }
