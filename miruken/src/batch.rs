@@ -194,7 +194,7 @@ enum State<T> {
 /// A result settled later, typically when a batch completes (the role of Go's
 /// `*promise.Promise[T]` from `promise.Defer`). Await it for `Result<T, Error>`.
 ///
-/// A one-shot channel underneath ([`futures::channel::oneshot`]), plus the batch it
+/// A one-shot channel underneath ([`oneshot`]), plus the batch it
 /// was created in, so awaiting it inside that batch is reported instead of hanging.
 pub struct Deferred<T> {
     state: State<T>,

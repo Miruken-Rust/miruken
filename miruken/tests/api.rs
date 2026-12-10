@@ -544,7 +544,7 @@ fn route_unrecognized() {
 
 #[test]
 fn route_scheme_parsing() {
-    assert_eq!(Routed::new((), "http://host/api").scheme(), "http");
+    assert_eq!(Routed::new((), "http://localhost/api").scheme(), "http");
     assert_eq!(Routed::new((), "trash").scheme(), "trash");
     assert!(Routes::schemes(["HTTP", "https"]).satisfies(&Routed::new((), "http://x")));
 }

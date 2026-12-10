@@ -129,19 +129,23 @@ async fn guarded<T>(
     future: impl Future<Output = Result<T, Error>>,
 ) -> Result<T, Error> {
     use futures::FutureExt;
-    match std::panic::AssertUnwindSafe(future).catch_unwind().await {
-        Ok(result) => result,
-        Err(payload) => {
-            let message = match (
-                payload.downcast_ref::<&str>(),
-                payload.downcast_ref::<String>(),
-            ) {
-                (Some(s), _) => (*s).to_string(),
-                (None, Some(s)) => s.clone(),
-                (None, None) => "unknown panic".into(),
-            };
+    std::panic::AssertUnwindSafe(future)
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|payload| {
+            let message = panic_message(payload.as_ref());
             Err(Error::failed(Panicked { operation, message }))
-        }
+        })
+}
+
+/// The text a panic was raised with (`panic!("..")` carries a `&str` or a `String`).
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "unknown panic".into()
     }
 }
 
