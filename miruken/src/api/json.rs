@@ -32,7 +32,7 @@
 //! set with [`Json::type_info_format`]) methods returning [`TypeFieldInfo`] override
 //! type ids, as in Go.
 //!
-//! **Wire compatibility with Go.** [`api::Message`](super::Message) encodes as
+//! **Wire compatibility with Go.** [`api::Message`](Message) encodes as
 //! `{"payload": ..}`, batches and [`ScheduledResult`] use Go's
 //! surrogates (`json.Concurrent`, `json.Sequential`, `stdjson.ScheduledResult`,
 //! `json.Error`, `json.Outcome`), and primitives use Go's type ids (`int`, `[]string`, ..).

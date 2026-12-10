@@ -234,7 +234,7 @@ struct StashProbe;
 impl StashProbe {
     #[handles]
     fn probe(&self, probe: &InStash, composer: miruken::Composer) {
-        (probe.0)(&composer);
+        probe.0(&composer);
     }
 }
 

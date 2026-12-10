@@ -9,9 +9,9 @@
 //! fn trash(&self, routed: &Routed) { /* .. */ }
 //! ```
 //!
-//! Sending a `Routed` always answers with a [`Deferred<Instance>`](crate::Deferred):
+//! Sending a `Routed` always answers with a [`Deferred<Instance>`](Deferred):
 //! settled right away normally, or when the batch completes inside
-//! [`Composer::batch`](crate::Composer::batch), where routed messages are grouped
+//! [`Composer::batch`](Composer::batch), where routed messages are grouped
 //! per route and sent as one [`ConcurrentBatch`] each.
 
 use std::sync::Mutex;

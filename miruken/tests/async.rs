@@ -8,7 +8,7 @@ mod common;
 use std::future::Future;
 use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
@@ -28,6 +28,34 @@ fn yield_now() -> impl Future<Output = ()> {
             cx.waker().wake_by_ref();
             Poll::Pending
         }
+    })
+}
+
+/// Suspends for `duration` without blocking the executor thread. A helper thread wakes
+/// the task once the time has passed, so it works with any runtime (or `block_on`).
+fn sleep(duration: Duration) -> impl Future<Output = ()> {
+    let shared = Arc::new(Mutex::new((false, None::<Waker>)));
+    let mut started = false;
+    std::future::poll_fn(move |cx| {
+        let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.0 {
+            return Poll::Ready(());
+        }
+        state.1 = Some(cx.waker().clone());
+        drop(state);
+        if !started {
+            started = true;
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || {
+                std::thread::sleep(duration);
+                let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                state.0 = true;
+                if let Some(waker) = state.1.take() {
+                    waker.wake();
+                }
+            });
+        }
+        Poll::Pending
     })
 }
 
@@ -265,8 +293,7 @@ impl Slow {
     async fn new() -> Self {
         CONSTRUCTED.fetch_add(1, Ordering::SeqCst);
         for _ in 0..5 {
-            std::thread::sleep(Duration::from_millis(5));
-            yield_now().await;
+            sleep(Duration::from_millis(5)).await;
         }
         Slow
     }
