@@ -63,7 +63,7 @@
 //!
 //! # Validation
 //!
-//! The [`validates`] module ports Go's `validates` package: `#[validates]` methods,
+//! The [`mod@validates`] module ports Go's `validates` package: `#[validates]` methods,
 //! structured [`validates::Outcome`]s with field paths, validation groups, and
 //! [`validates::filter`] to reject invalid commands with [`Error::Validation`].
 //!
@@ -94,7 +94,7 @@
 //!   return value the target ([`Composer::map`], [`Composer::map_to`])
 //! - `#[creates]` — returns a new instance ([`Composer::create`])
 //! - `#[validates(group = "..")]` — first parameter `&Src` is validated; take
-//!   `it: &Validation` to record errors ([`validates`], [`Composer::validate`])
+//!   `it: &Validation` to record errors ([`mod@validates`], [`Composer::validate`])
 //! - `#[policy(P, key = "..", group = "..")]` — a method for your own [`Policy`]; its shape must fit
 //!   the policy's [`Variance`] (checked at compile time). Send with
 //!   [`Composer::policy`].
@@ -155,7 +155,7 @@ pub use policy::{Creates, Handles, Maps, Policy, PolicyRef, Provides, Variance};
 pub use rt::{block_on, BoxFuture};
 pub use setup::{Feature, Setup};
 
-pub use miruken_macros::handler;
+pub use miruken_macros::{creates, handler, handles, maps, policy, provides, validates};
 
 // Compile-time guarantees: these travel across `.await` points and threads.
 const _: () = {

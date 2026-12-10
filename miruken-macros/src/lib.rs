@@ -11,8 +11,8 @@ use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{
-    parenthesized, Attribute, Expr, FnArg, GenericArgument, Ident, ImplItem, ImplItemFn, ItemImpl,
-    LitStr, PathArguments, ReturnType, Token, Type,
+    parenthesized, Attribute, Expr, FnArg, GenericArgument, Ident, ImplItem, ImplItemFn, ItemFn,
+    ItemImpl, LitStr, PathArguments, ReturnType, Token, Type,
 };
 
 /// Turns an annotated `impl` block into a miruken handler.
@@ -368,6 +368,105 @@ struct ParamInfo {
     resolver: Option<Type>,
     meta: Vec<Expr>,
     span: Span,
+}
+
+/// Declares the role attributes as real attribute macros so they also work on free
+/// functions. Inside a `#[handler]` impl block they never expand: `#[handler]` strips them
+/// first.
+macro_rules! role_attribute {
+    ($($(#[$doc:meta])* $name:ident),* $(,)?) => {$(
+        $(#[$doc])*
+        #[proc_macro_attribute]
+        pub fn $name(attr: TokenStream, item: TokenStream) -> TokenStream {
+            free_function(stringify!($name), attr.into(), item.into()).into()
+        }
+    )*};
+}
+
+role_attribute! {
+    /// Handles messages of the type of the first parameter. On a free function, the
+    /// function becomes a handler type of the same name. See `#[handler]`.
+    handles,
+    /// Provides the returned value. On a free function, the function becomes a handler
+    /// type of the same name. See `#[handler]`.
+    provides,
+    /// Maps its input to its output. On a free function, the function becomes a handler
+    /// type of the same name. See `#[handler]`.
+    maps,
+    /// Creates a new instance. On a free function, the function becomes a handler type of
+    /// the same name. See `#[handler]`.
+    creates,
+    /// Validates its input. On a free function, the function becomes a handler type of the
+    /// same name. See `#[handler]`.
+    validates,
+    /// A method for a custom policy: `#[policy(MyPolicy)]`. On a free function, the
+    /// function becomes a handler type of the same name. See `#[handler]`.
+    policy,
+}
+
+/// Expands a role attribute on a free function into a handler type of the same name:
+///
+/// ```ignore
+/// #[handles]
+/// fn greet(cmd: &Greet) -> String { .. }
+/// // becomes
+/// #[derive(Default)] struct greet {}
+/// #[handler] impl greet { #[handles] fn greet(cmd: &Greet) -> String { .. } }
+/// ```
+///
+/// so every rule of `#[handler]` (injection, filters, lifestyles, discovery) applies
+/// unchanged. The struct has braces so that it lives only in the type namespace: a
+/// parameter named like the function (`fn prefix() ..` and `prefix: Arc<Prefix>`) is not
+/// mistaken for a unit struct pattern. The function itself is still callable as
+/// `greet::greet(..)`.
+fn free_function(role: &str, attr: TokenStream2, item: TokenStream2) -> TokenStream2 {
+    let function = match syn::parse2::<ItemFn>(item.clone()) {
+        Ok(function) => function,
+        Err(e) => {
+            let hint = syn::Error::new(
+                e.span(),
+                format!(
+                    "#[{role}] applies to a free function, or to a method of an impl block \
+                     marked #[handler]"
+                ),
+            )
+            .to_compile_error();
+            return quote!(#item #hint);
+        }
+    };
+    if let Some(FnArg::Receiver(receiver)) = function.sig.inputs.first() {
+        let error = syn::Error::new(
+            receiver.span(),
+            format!("#[{role}] on a method needs #[handler] on the impl block"),
+        )
+        .to_compile_error();
+        return quote!(#function #error);
+    }
+    let ItemFn {
+        attrs,
+        vis,
+        sig,
+        block,
+    } = function;
+    let name = &sig.ident;
+    let role = format_ident!("{}", role);
+    let role = if attr.is_empty() {
+        quote!(#[#role])
+    } else {
+        quote!(#[#role(#attr)])
+    };
+    quote! {
+        #[allow(non_camel_case_types)]
+        #[derive(::core::default::Default, ::core::fmt::Debug)]
+        #vis struct #name {}
+
+        #[::miruken::handler]
+        impl #name {
+            #(#attrs)*
+            #role
+            #vis #sig #block
+        }
+    }
 }
 
 const METHOD_ATTRS: &[&str] = &[

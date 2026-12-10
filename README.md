@@ -57,13 +57,14 @@ assert_eq!(reply, "Hello World");
 | Effects and cascades | Done |
 | Batching | Done |
 | Validation (`validates`) | Done |
+| Role attributes on free functions (`#[handles]`, `#[provides]`, `#[maps]`, `#[validates]`, ..) | Done |
 | Link-time discovery (Go's `go:generate miruken`) | Done (`discover` feature) |
 | `api`: messaging, stash, scheduling, routing | Done |
 | `api/json` + `api/json/stdjson`: serde_json mapping, polymorphism, Go-compatible surrogates | Done (`json` feature) |
 | `api`: mime parts, multipart | Not started (belongs with `http`) |
 | Outer packages: `api/http`, `security`, `config`, `logs` | Not started |
 
-There are 147 integration tests (one of them runs the compile-fail cases) and 6 doctests. Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 155 integration tests (one of them runs the compile-fail cases) and 6 doctests. Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -152,6 +153,38 @@ impl Greeter {
     }
 }
 ```
+
+**Free functions.** `#[handles]`, `#[provides]`, `#[maps]`, `#[creates]`, `#[validates]` and `#[policy(P)]`
+also work directly on a function, with no `impl` block. Import them from `miruken`:
+
+```rust
+use miruken::{handles, provides};
+
+#[handles]
+fn greet(cmd: &Greet, prefix: Arc<Prefix>) -> String {
+    format!("{} {}", prefix.0, cmd.0)
+}
+
+#[provides(single)]
+fn prefix() -> Prefix { Prefix("Hello") }
+
+let ctx = Setup::new().handler::<greet>().handler::<prefix>().build();   // or Setup::new().discover()
+```
+
+The attribute turns the function into a handler **type of the same name** (as `actix-web` and `rocket` do
+for routes) and moves the function into an `impl` block, so every rule above applies unchanged:
+injection, `#[filter]`, lifestyle options such as `single`, `async fn`, discovery and the `&self`-free
+method shape. Details to know:
+
+- Register it by the function's name as a type: `.handler::<greet>()`. `discover()` finds it too.
+- The name is now a type, so you can't call `greet(..)` directly. Call `greet::greet(..)` in a test.
+- The generated struct has braces on purpose. It lives only in the type namespace, so a parameter named
+  like the function (`prefix: Arc<Prefix>` next to `fn prefix()`) is not mistaken for a struct pattern.
+- Doc comments, `#[filter]` and other attributes on the function stay with it. Name types in
+  CamelCase and functions in snake_case as usual; the generated type is `#[allow(non_camel_case_types)]`.
+- `#[constructor]`, `#[init]` and `#[handler(..)]` options still need an `impl` block, since they describe
+  the handler type itself.
+- Forgetting `#[handler]` on an `impl` gives "#[handles] on a method needs #[handler] on the impl block".
 
 Omitting `&self` changes nothing else: the handler is still resolved and built for the call, so its
 `#[constructor]`, lifestyle (`single`, `scoped`, transient) and cycle checks behave exactly as they do with
@@ -533,6 +566,7 @@ let late: Instance = Json::new(&ctx).decode_slice_any(bytes).await?;  // type fr
 | `tests/api.rs` (25) | port of Go's api tests: post/send/publish (panics, publish to all), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes) |
 | `tests/json.rs` (21) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding) and the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes) |
 | `tests/tokio.rs` (5) | tokio multi-threaded runtime: handlers awaiting tokio timers, a `single` built once across 32 spawned tasks, batch `Deferred`s awaited after the batch, the await-inside-batch guard after the task may have moved threads, overlapping `concurrent` requests |
+| `tests/functions.rs` (8) | role attributes on free functions: handles with injection, provides with `single`, async, `#[maps]`, `#[validates]`, `#[filter]` stacking, calling the function through its type, discovery |
 | `tests/stateless.rs` (6) | methods without `&self`: handles, provides, `#[maps]` and `#[creates]`, async, and the same construction and `single` lifestyle behaviour as with `&self` |
 | `tests/discover.rs` (1) | link-time discovery |
 | `tests/ui.rs` (1) | `trybuild` compile-fail cases in `tests/ui/`: `#[init]` without a receiver, `&mut self` and `self` by value on `#[handles]` |
@@ -782,7 +816,7 @@ The macro is in `miruken-macros/src/lib.rs`:
 
 | Go | Rust |
 |---|---|
-| `_ *handles.It, cmd Cmd` | `#[handles] fn f(&self, cmd: &Cmd)`, or `fn f(cmd: &Cmd)` when it needs no handler state |
+| `_ *handles.It, cmd Cmd` | `#[handles] fn f(&self, cmd: &Cmd)`, `fn f(cmd: &Cmd)` when it needs no handler state, or a free `#[handles] fn f(cmd: &Cmd)` |
 | `_ *struct{ provides.It; provides.Single }` | `#[provides(single)]` |
 | `Constructor(...)` / `Init(...)` / `NoConstructor()` | `#[constructor]` / `#[init]` / `#[handler(no_constructor)]` |
 | `*struct{ args.Optional }`, `args.Strict` | `Option<Arc<T>>`, `#[strict]` |
@@ -1218,6 +1252,36 @@ polymorphic types could be supported, then to add that capability to the end of 
 - **Verification:** `cargo fmt --all --check`, clippy `--workspace --all-features --all-targets
   -D warnings`, `cargo test --workspace` with all features and with no default features, and
   `cargo doc --no-deps -p miruken` (no warnings) all pass.
+
+### 22. Role attributes on free functions
+
+**Request:** support `#[handles]` on free functions, and likewise `#[provides]`, `#[validates]` and the
+other role attributes.
+
+- `miruken-macros/src/lib.rs`: `handles`, `provides`, `maps`, `creates`, `validates` and `policy` are now
+  real attribute macros (via a `role_attribute!` helper) re-exported from `miruken`. On a free function
+  `free_function` rewrites
+  `#[handles] fn greet(..) { .. }` into `#[derive(Default, Debug)] struct greet {}` plus
+  `#[miruken::handler] impl greet { #[handles] fn greet(..) { .. } }`, so all existing machinery (injection,
+  filters, lifestyles, discovery, the optional `&self` from entry 20) applies unchanged and nothing in the
+  generator changed.
+- Inside a `#[handler]` impl the attributes never expand, because `#[handler]` strips them first. On a
+  method of an impl that lacks `#[handler]`, the macro reports "#[handles] on a method needs #[handler] on
+  the impl block" instead of an unknown-attribute error.
+- **Design choices:** the function becomes a type of the same name, the actix/rocket pattern, so it is
+  registered with `.handler::<greet>()`. The struct uses braces: a unit struct also exists as a value, and
+  the first test failed because a parameter named `prefix` was read as the unit struct `prefix`. Alternatives
+  considered: keeping the function callable under its own name and generating a differently named type,
+  which would make registration awkward.
+- `miruken/src/lib.rs` re-exports the macros. Two intra-doc links to the `validates` module became
+  `mod@validates`, since the module and the macro now share a name in different namespaces.
+- New `miruken/tests/functions.rs` (8 tests): handles with injected dependency, provides with `single`,
+  async function, `#[maps]`, `#[validates]`, `#[filter]` plus doc comments on a function, calling the
+  function as `greet::greet(..)`, and `discover()` finding free functions.
+- **Go:** I could not confirm how miruken-go registers plain functions, so these semantics are the port's own.
+- **Verification:** `cargo fmt --all --check`, clippy `--workspace --all-features --all-targets
+  -D warnings`, `cargo test --workspace` with all features (159 tests including doctests) and with no
+  default features, and `cargo doc --no-deps -p miruken` (no warnings) all pass.
 
 ### Possible next steps
 
