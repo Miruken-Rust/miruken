@@ -163,7 +163,7 @@ pub(crate) async fn catch_unwind<F: Future>(future: F) -> Result<F::Output, Stri
             Ok(Poll::Pending) => Poll::Pending,
             Err(payload) => Poll::Ready(Err(payload
                 .downcast_ref::<&str>()
-                .map(std::string::ToString::to_string)
+                .map(ToString::to_string)
                 .or_else(|| payload.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "unknown panic".into()))),
         }

@@ -132,10 +132,8 @@ async fn guarded<T>(
     operation: &'static str,
     future: impl Future<Output = Result<T, Error>>,
 ) -> Result<T, Error> {
-    match catch_unwind(future).await {
-        Ok(result) => result,
-        Err(message) => Err(Error::failed(Panicked { operation, message })),
-    }
+    catch_unwind(future).await.unwrap_or_else(|message
+    | Err(Error::failed(Panicked { operation, message })))
 }
 
 /// Sends a command to the first handler that accepts it, with a fresh stash
