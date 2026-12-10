@@ -245,10 +245,7 @@ fn parse_binding_opts(attr: &Attribute, allowed: &[&str]) -> syn::Result<Binding
         return Ok(opts);
     }
     attr.parse_nested_meta(|meta| {
-        let name = meta
-            .path
-            .get_ident()
-            .map_or_default(ToString::to_string);
+        let name = meta.path.get_ident().map_or_default(ToString::to_string);
         if !allowed.contains(&name.as_str()) {
             return Err(meta.error(format!(
                 "unsupported option; expected one of: {}",
