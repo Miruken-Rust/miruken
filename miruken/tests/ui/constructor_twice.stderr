@@ -1,0 +1,5 @@
+error: only one #[constructor] is allowed
+  --> tests/ui/constructor_twice.rs:13:8
+   |
+13 |     fn other() -> Self {
+   |        ^^^^^

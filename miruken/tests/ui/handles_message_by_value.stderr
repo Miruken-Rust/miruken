@@ -1,0 +1,5 @@
+error: the message parameter must be a shared reference, e.g. `cmd: &MyCommand`
+  --> tests/ui/handles_message_by_value.rs:11:24
+   |
+11 |     fn on(&self, _cmd: Cmd) {}
+   |                        ^^^

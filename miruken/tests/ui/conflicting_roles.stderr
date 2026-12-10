@@ -1,0 +1,11 @@
+error: a method can have only one of #[handles], #[provides], #[policy], #[maps], #[creates], #[constructor] or #[init]
+  --> tests/ui/conflicting_roles.rs:11:5
+   |
+11 |     #[provides]
+   |     ^
+
+error: first declared here
+  --> tests/ui/conflicting_roles.rs:10:5
+   |
+10 |     #[handles]
+   |     ^

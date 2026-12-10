@@ -1,0 +1,5 @@
+error: #[constructor] must return Self (or Result<Self, E> / Option<Self>)
+ --> tests/ui/constructor_bad_return.rs:8:8
+  |
+8 |     fn new() {}
+  |        ^^^

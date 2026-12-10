@@ -1,0 +1,5 @@
+error: #[handles] needs the message as its first parameter, e.g. `cmd: &MyCommand`
+ --> tests/ui/handles_without_message.rs:9:8
+  |
+9 |     fn on(&self) {}
+  |        ^^

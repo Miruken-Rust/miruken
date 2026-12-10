@@ -1,0 +1,5 @@
+error: `any` (open provider) cannot be combined with `key` or `strict`: it answers every key
+ --> tests/ui/provides_any_with_key.rs:8:5
+  |
+8 |     #[provides(any, key = "x")]
+  |     ^

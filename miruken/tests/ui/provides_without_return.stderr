@@ -1,0 +1,5 @@
+error: #[provides] must return a value
+ --> tests/ui/provides_without_return.rs:9:8
+  |
+9 |     fn make(&self) {}
+  |        ^^^^

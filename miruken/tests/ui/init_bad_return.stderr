@@ -1,0 +1,5 @@
+error: #[init] must return () or Result<(), E>
+ --> tests/ui/init_bad_return.rs:9:23
+  |
+9 |     fn init(&self) -> u32 {
+  |                       ^^^

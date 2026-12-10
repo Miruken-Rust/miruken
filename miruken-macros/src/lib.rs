@@ -822,6 +822,21 @@ fn generic_arg(seg: &syn::PathSegment, n: usize) -> Option<&Type> {
     }
 }
 
+/// True when `ty` is `Self` or the impl's own type, optionally wrapped once in
+/// `Result<_, E>` or `Option<_>`.
+fn constructs_self(ty: &Type, self_ty: &Type) -> bool {
+    let is_self = |t: &Type| match last_segment(t) {
+        Some(seg) if seg.ident == "Self" && matches!(seg.arguments, PathArguments::None) => true,
+        _ => quote!(#t).to_string() == quote!(#self_ty).to_string(),
+    };
+    match last_segment(ty) {
+        Some(seg) if seg.ident == "Result" || seg.ident == "Option" => {
+            generic_arg(seg, 0).is_some_and(is_self)
+        }
+        _ => is_self(ty),
+    }
+}
+
 fn is_unit(ty: &Type) -> bool {
     matches!(ty, Type::Tuple(t) if t.elems.is_empty())
 }
@@ -1377,6 +1392,12 @@ fn gen_constructor(
                     ))
                 }
             };
+            if !constructs_self(&out_ty, self_ty) {
+                return Err(syn::Error::new(
+                    out_ty.span(),
+                    "#[constructor] must return Self (or Result<Self, E> / Option<Self>)",
+                ));
+            }
             if opts.lifestyle.is_some() && c.opts.lifestyle.is_some() {
                 return Err(syn::Error::new(
                     c.span,

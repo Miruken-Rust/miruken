@@ -1,0 +1,11 @@
+error: #[constructor] must return Self (or Result<Self, E> / Option<Self>)
+ --> tests/ui/constructor_wrong_type.rs:8:17
+  |
+8 |     fn new() -> u32 {
+  |                 ^^^
+
+error: #[constructor] must return Self (or Result<Self, E> / Option<Self>)
+  --> tests/ui/constructor_wrong_type.rs:18:17
+   |
+18 |     fn new() -> Result<u32, std::io::Error> {
+   |                 ^^^^^^

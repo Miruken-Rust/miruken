@@ -1,0 +1,5 @@
+error: #[handler] types cannot be generic
+ --> tests/ui/handler_generic_type.rs:6:5
+  |
+6 | impl<T> G<T> {}
+  |     ^
