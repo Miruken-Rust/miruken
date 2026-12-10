@@ -1,0 +1,5 @@
+error: #[handler] goes on an inherent impl block, not a trait impl
+ --> tests/ui/handler_on_trait_impl.rs:7:6
+  |
+7 | impl Speak for H {}
+  |      ^^^^^

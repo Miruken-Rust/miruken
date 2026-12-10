@@ -1,0 +1,5 @@
+error: expected `single`, `scoped`, `rooted`, `no_constructor`, `implements(..)` or `filter(..)`
+ --> tests/ui/unknown_handler_option.rs:6:11
+  |
+6 | #[handler(bogus)]
+  |           ^^^^^

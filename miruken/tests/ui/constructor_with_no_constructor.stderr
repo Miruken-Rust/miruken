@@ -1,0 +1,5 @@
+error: handler has both #[constructor] and `no_constructor`
+ --> tests/ui/constructor_with_no_constructor.rs:8:8
+  |
+8 |     fn new() -> Self {
+  |        ^^^

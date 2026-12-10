@@ -1,0 +1,5 @@
+error: #[init] requires a constructor
+ --> tests/ui/init_requires_constructor.rs:8:8
+  |
+8 |     fn init(&self) {}
+  |        ^^^^

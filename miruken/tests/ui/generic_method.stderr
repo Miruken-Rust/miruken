@@ -1,0 +1,5 @@
+error: handler methods cannot be generic: bindings are keyed by concrete types
+  --> tests/ui/generic_method.rs:11:10
+   |
+11 |     fn on<T>(&self, _cmd: &Cmd, _t: T) {}
+   |          ^

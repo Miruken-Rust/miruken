@@ -1,0 +1,5 @@
+error: #[constructor] must be an associated function without `self`
+ --> tests/ui/constructor_with_receiver.rs:8:8
+  |
+8 |     fn new(&self) -> Self {
+  |        ^^^
