@@ -16,6 +16,8 @@ json = ["dep:serde", "dep:serde_json"]
 validator = ["dep:validator"]
 # Validation adapter for types that `#[derive(garde::Validate)]`.
 garde = ["dep:garde"]
+# Logs handled callbacks as `tracing` spans and events (Go's `logs` package).
+logs = ["dep:tracing"]
 
 [dependencies]
 miruken-macros = { path = "../miruken-macros" }
@@ -25,7 +27,10 @@ serde = { version = "1.0.197", features = ["derive"], optional = true }
 serde_json = { version = "1.0.114", features = ["preserve_order"], optional = true }
 validator = { version = "0.21", optional = true, features = ["derive"] }
 garde = { version = "0.23", optional = true, features = ["derive"] }
+tracing = { version = "0.1", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 trybuild = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }

@@ -99,6 +99,11 @@
 //! structured [`validates::Outcome`]s with field paths, validation groups, and
 //! [`validates::filter`] to reject invalid commands with [`Error::Validation`].
 //!
+//! # Logging
+//!
+//! With the `logs` feature, installing `logs::Feature` wraps every handled callback in
+//! a `tracing` span and logs when it starts, completes and fails (Go's `logs` package).
+//!
 //! # Lifestyles and contexts
 //!
 //! Provided instances are transient by default. `single` keeps one for the whole
@@ -169,6 +174,8 @@ mod error;
 mod filter;
 mod instance;
 mod key;
+#[cfg(feature = "logs")]
+pub mod logs;
 mod policy;
 mod rt;
 mod setup;

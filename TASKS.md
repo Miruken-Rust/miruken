@@ -100,8 +100,8 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] C8 | Decode untyped json arrays into `Vec<Instance>` | — |
 | [x] V1 | Validation adapter for the `validator` crate | — |
 | [x] V2 | Validation adapter for the `garde` crate | — |
-| [ ] L1 | `logs`: tracing filter and feature | — |
-| [ ] L2 | `logs`: tests | L1 |
+| [x] L1 | `logs`: tracing filter and feature | — |
+| [x] L2 | `logs`: tests | L1 |
 | [ ] G1 | `config`: provider trait, `Load<T>` dependency, feature | — |
 | [ ] G2 | `config`: port the Go provider tests | G1 |
 | [ ] G3 | `config`: adapter for the `config` crate (files, env, slices) | G1 |

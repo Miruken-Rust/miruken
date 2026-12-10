@@ -62,9 +62,10 @@ assert_eq!(reply, "Hello World");
 | `api`: messaging, stash, scheduling, routing | Done |
 | `api/json` + `api/json/stdjson`: serde_json mapping, polymorphism, Go-compatible surrogates | Done (`json` feature) |
 | `api`: mime parts, multipart | Not started (belongs with `http`) |
-| Outer packages: `api/http`, `security`, `config`, `logs` | Not started |
+| `logs`: `tracing` spans and events around handled callbacks | Done (`logs` feature) |
+| Outer packages: `api/http`, `security`, `config` | Not started |
 
-There are 178 integration tests (168 with the default features; one of them runs the compile-fail cases) and 12 doctests (10 with the default features; 2 more are `ignore`d illustrations). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 185 integration tests (168 with the default features; one of them runs the compile-fail cases) and 14 doctests (10 with the default features; 2 more are `ignore`d illustrations). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -91,6 +92,7 @@ miruken-rs/
 │   │   │   ├── mod.rs      Validates policy, Validation, Outcome, filter
 │   │   │   ├── validator.rs adapter for the validator crate (validator feature)
 │   │   │   └── garde.rs    adapter for the garde crate (garde feature)
+│   │   ├── logs.rs         Emit filter and Feature: tracing spans per handled callback (logs feature)
 │   │   ├── api/            messaging (Go's api package)
 │   │   │   ├── mod.rs      Message, post/send/publish, Feature, Panicked
 │   │   │   ├── stash.rs    per-call stash
@@ -110,7 +112,9 @@ Dependencies:
 - `inventory` (optional, default `discover` feature);
 - `serde` and `serde_json` with `preserve_order` (optional, default `json` feature);
 - `validator` 0.21 and `garde` 0.23 (optional, `validator` and `garde` features);
-- `tokio` as a dev-dependency only, for the tests in `tests/tokio.rs`.
+- `tracing` 0.1 (optional, `logs` feature);
+- `tokio` as a dev-dependency only, for the tests in `tests/tokio.rs`; `tracing` and `tracing-subscriber`
+  (`registry`) as dev-dependencies for `tests/logs.rs`.
 
 There is no dependency on a particular async runtime.
 
@@ -473,6 +477,30 @@ Setup::new()
   recorded on the struct itself (`""` at the top level). `garde` errors use garde's message and path.
 - `garde` types are validated with `T::Context::default()`.
 
+### Logging (`logs` feature)
+
+```rust
+use miruken::{logs, Setup};
+
+let ctx = Setup::new()
+    .handler::<Orders>()
+    .install(logs::Feature::new())                       // spans at INFO
+    // .install(logs::Feature::new().level(tracing::Level::DEBUG))
+    .build();
+```
+
+- Every `#[handles]` invocation runs inside a `miruken.handle` span (`logs::SPAN_NAME`) with the fields
+  `handler` (the handler type name) and `callback` (the callback key). Spans of other policies (`provides`,
+  `maps`, `validates`, ..) are not created.
+- Inside the span the filter emits `debug!("handling")` before the handler, then `info!(duration_us,
+  "completed")` or `error!(error = %e, duration_us, "failed")`. The level passed to `Feature::level` is the
+  span's level; the events keep theirs.
+- A handler's own `tracing` events nest inside the span, so there is no logger to inject: this replaces Go's
+  `logr.Logger` named after the handler type.
+- The filter (`logs::Emit`) runs at order 500 (`logs::FILTER_ORDER`), outside validation (1000), so a
+  command rejected by validation is logged as failed. Install a `tracing` subscriber (for example
+  `tracing-subscriber`'s `fmt`) to see the output; without one the filter costs almost nothing.
+
 ### The `api` package: messaging, stash, scheduling, routing
 
 ```rust
@@ -587,6 +615,7 @@ let items: Vec<Instance> = Json::new(&ctx).decode_slice_many_any(bytes).await?; 
 | nil slices encode as `null` | empty `Vec`s encode as `[]` | |
 | decoding `[]any` into typed elements | `Json::decode_slice_many_any` returns `Vec<Instance>` | `decode_slice_any` still returns a `serde_json::Value` for an untyped array |
 | mime parts, multipart, `Scheduler.New` | not ported | belong with `http` |
+| `logs.Feature(logr.Logger)`: a `logr.Logger` provided per handler, named after its type, with `verbosity` | `logs::Feature` installs a filter that opens a `tracing` span per handled callback; handlers log with `tracing` macros and their events nest in the span; `.level(..)` sets the span level | `tracing` spans are the Rust idiom for contextual loggers |
 
 ## Known limitations
 
@@ -634,6 +663,7 @@ let items: Vec<Instance> = Json::new(&ctx).decode_slice_many_any(bytes).await?; 
 | `tests/tokio.rs` (5) | tokio multi-threaded runtime: handlers awaiting tokio timers, a `single` built once across 32 spawned tasks, batch `Deferred`s awaited after the batch, the await-inside-batch guard after the task may have moved threads, overlapping `concurrent` requests |
 | `tests/functions.rs` (8) | role attributes on free functions: handles with injection, provides with `single`, async, `#[maps]`, `#[validates]`, `#[filter]` stacking, calling the function through its type, discovery |
 | `tests/stateless.rs` (6) | methods without `&self`: handles, provides, `#[maps]` and `#[creates]`, async, and the same construction and `single` lifestyle behaviour as with `&self` |
+| `tests/logs.rs` (7) | `logs` feature: "handling"/"completed" inside a `miruken.handle` span with the handler and callback fields, "failed" with the error, handler events nested in the span, no span for `provides`, configurable span level, nothing without the feature installed |
 | `tests/discover.rs` (1) | link-time discovery |
 | `tests/ui.rs` (1) | `trybuild` compile-fail cases in `tests/ui/`: `#[init]` without a receiver, `&mut self` and `self` by value on `#[handles]`, conflicting lifestyles |
 
@@ -1477,6 +1507,35 @@ C7 (rooted scoped lifestyle: core, then macro option and tests) and C8 (decode u
   valid values; `name`, `address.city` and `lines[1].quantity` errors (and none at `lines[0]`); running
   alongside a `#[validates]` method; other types ignored; the filter accepting a valid command and rejecting
   an invalid one with `Error::Validation`. Each module has a doctest.
+- **Verification:** `cargo fmt --all --check`, clippy `--workspace --all-features --all-targets -D warnings`,
+  `cargo test --workspace` with all features and with no default features, and `cargo doc --no-deps -p
+  miruken` (no warnings; also with `--all-features`) all pass.
+
+### 27. L1–L2: `logs` with `tracing`
+
+**Request:** TASKS.md L1 (`logs`: tracing filter and feature) and L2 (`logs`: tests).
+
+- New `logs` feature (`tracing` 0.1, optional) and `miruken/src/logs.rs`: `Emit` (a `Filter`) and `Feature`
+  (`new()` at `INFO`, `.level(..)`), which installs `FilterSpec::instance(Emit)` globally. Go's `logs`
+  provides a `logr.Logger` per handler, named after its type; the port opens a `miruken.handle` span instead,
+  with `handler` and `callback` fields, and handlers log with plain `tracing` macros that nest inside it. So
+  there is no logger factory to port.
+- **Policy check.** The filter applies only when `ctx.callback.policy().is::<Handles>()` (Go's
+  `AppliesTo(*handles.It)`); other callbacks just pipe.
+- **Span level.** `tracing::span!` needs a constant level, so `Emit::span` matches on the configured level and
+  calls `trace_span!` .. `error_span!`. The events keep fixed levels (`debug` handling, `info` completed,
+  `error` failed), as the task specifies; Go logs all three at the configured verbosity.
+- **Order** 500 (`logs::FILTER_ORDER`, exported with `logs::SPAN_NAME`), outside validation's 1000, matching
+  Go's `FilterStageLogging` coming before validation.
+- Duration is `duration_us` (`u64` microseconds, saturating) instead of Go's formatted timespan.
+- **Tests:** `tests/logs.rs` (7, `#![cfg(feature = "logs")]`) records events with a small
+  `tracing_subscriber::Layer` that stores each event's level, message, fields and enclosing spans (span fields
+  are kept in the span's extensions), installed with `tracing::subscriber::with_default` around `block_on`.
+  It covers: a smoke test; "handling" (debug) and "completed" (info, `duration_us`) nested in the span with
+  `handler` ending in `Shipping` and `callback` naming `Ship`; "failed" (error) carrying the error text; a
+  handler's own `info!` nested in the span; `provides` producing no span or events; `.level(TRACE)`; and
+  nothing recorded without the feature installed. Two doctests (module and `Feature`).
+  `tracing` and `tracing-subscriber` (no default features; `registry`, `std`) are dev-dependencies.
 - **Verification:** `cargo fmt --all --check`, clippy `--workspace --all-features --all-targets -D warnings`,
   `cargo test --workspace` with all features and with no default features, and `cargo doc --no-deps -p
   miruken` (no warnings; also with `--all-features`) all pass.
