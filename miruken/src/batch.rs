@@ -1,4 +1,4 @@
-//! Batching (Go's `miruken.Batch`, `GetBatch`, `CompleteBatch`, `NoBatch`).
+//! Batching (Go's `miruken.Batch`, `BatchTag`, `GetBatch`, `CompleteBatch`, `NoBatch`).
 
 use std::any::{Any, TypeId};
 use std::cell::RefCell;
@@ -49,18 +49,26 @@ struct Entry {
 pub(crate) struct BatchState {
     id: u64,
     completed: AtomicBool,
+    /// The tags this batch accepts; empty accepts every tag (Go's `batch.tags`).
+    tags: Vec<&'static str>,
     batchers: Mutex<Vec<Entry>>,
 }
 
 static NEXT_BATCH: AtomicU64 = AtomicU64::new(1);
 
 impl BatchState {
-    fn new() -> Arc<Self> {
+    fn new(tags: Vec<&'static str>) -> Arc<Self> {
         Arc::new(BatchState {
             id: NEXT_BATCH.fetch_add(1, Ordering::Relaxed),
             completed: AtomicBool::new(false),
+            tags,
             batchers: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Whether batchers tagged `tag` take part in this batch (Go's `ShouldBatch`).
+    fn should_batch(&self, tag: &str) -> bool {
+        self.tags.is_empty() || self.tags.contains(&tag)
     }
 
     pub(crate) fn batcher<B: Batcher + Default>(&self) -> Option<Arc<B>> {
@@ -172,7 +180,23 @@ impl Composer {
         F: FnOnce(Composer) -> Fut,
         Fut: Future<Output = R>,
     {
-        let state = BatchState::new();
+        self.batch_tagged([], configure).await
+    }
+
+    /// Like [`batch`](Composer::batch), but only batchers asked for with one of
+    /// `tags` take part (Go's `miruken.BatchTag`). Handlers ask with
+    /// [`batcher_tagged`](Composer::batcher_tagged); for any other tag they get `None`
+    /// and handle the callback immediately. No tags means every tag is accepted.
+    pub async fn batch_tagged<F, Fut, R>(
+        &self,
+        tags: impl IntoIterator<Item = &'static str>,
+        configure: F,
+    ) -> Result<R, Error>
+    where
+        F: FnOnce(Composer) -> Fut,
+        Fut: Future<Output = R>,
+    {
+        let state = BatchState::new(tags.into_iter().collect());
         let output = Configuring {
             id: state.id,
             future: Box::pin(configure(self.with_batch(Some(state.clone())))),
@@ -196,6 +220,19 @@ impl Composer {
     /// it completed (Go's `GetBatch[B]`).
     pub fn batcher<B: Batcher + Default>(&self) -> Option<Arc<B>> {
         self.batch_state()?.batcher::<B>()
+    }
+
+    /// The current batch's `B` for work tagged `tag` (Go's `GetBatch[B](handler,
+    /// tag)`). `None` when the batch was started with
+    /// [`batch_tagged`](Composer::batch_tagged) and `tag` isn't one of its tags;
+    /// otherwise the same as [`batcher`](Composer::batcher). An untagged batch accepts
+    /// every tag.
+    pub fn batcher_tagged<B: Batcher + Default>(&self, tag: &str) -> Option<Arc<B>> {
+        let state = self.batch_state()?;
+        if !state.should_batch(tag) {
+            return None;
+        }
+        state.batcher::<B>()
     }
 
     /// Whether callbacks sent through this composer are batched.

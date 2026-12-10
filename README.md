@@ -393,6 +393,10 @@ let confirmation = pending.await?;
 - `Batcher::complete` runs outside the batch when the closure ends. Every batcher completes even if one
   fails, and the batch then returns the first error.
 - `no_batch()` bypasses the batch.
+- **Tags** (Go's `BatchTag`): `ctx.batch_tagged(["email"], |batch| ..)` batches only work whose tag is
+  listed. A handler asks with `composer.batcher_tagged::<B>("email")`, which returns `None` when the batch
+  has tags and the tag isn't one of them, so the handler handles the callback immediately. An untagged
+  batch (`batch`) accepts every tag; `batcher::<B>()` ignores tags.
 - **Deadlock guard:** awaiting a batched `Deferred` inside its own batch closure would wait forever. It
   fails with an error instead.
 - `Deferred` implements `IntoFuture` rather than `Future`, so returning one from an async block doesn't
@@ -516,7 +520,6 @@ let late: Instance = Json::new(&ctx).decode_slice_any(bytes).await?;  // type fr
 | Multiple return values `(T, *cascade.Messages)` | `Effects<T>` wrapper | tuples are already ordinary results |
 | `promise.Promise[T]` | `async fn` / `Future`; `Deferred<T>` for batching | native async |
 | `Batch` returns batcher completion results | `batch` returns the closure's value | simpler, typed |
-| Batch tags | not ported | |
 | Batchers as handlers | batchers are plain types fetched with `batcher::<B>()` | |
 | `effect.Async`, `effect.Group` | not ported | effects already run in order and are awaited |
 | `SetValidationOutcome` on the source | outcome returned (or carried in `Error::Validation`) | sources are shared references |
@@ -569,7 +572,7 @@ let late: Instance = Json::new(&ctx).decode_slice_any(bytes).await?;  // type fr
 | `tests/open.rs` (8) | open providers: keys, combining, per-key `single`/`scoped`, many trait objects, type check, recursion, real cycles |
 | `tests/policies.rs` (7) | `Maps` (types and formats), `Creates`, custom contravariant/covariant policies, isolation, variance misuse |
 | `tests/effects.rs` (9) | port of Go's cascade test (reservations), publish, custom effects, skipping, failures, provider cascades, `Cascade::with_handler` |
-| `tests/batch.rs` (8) | port of Go's batch test, deferred results, failures, no batch after completion, await-inside guard, `no_batch` |
+| `tests/batch.rs` (11) | port of Go's batch test, deferred results, failures, no batch after completion, await-inside guard, `no_batch`, batch tags |
 | `tests/validates.rs` (14) | port of Go's validates test: `Outcome` paths and formatting, groups, the filter, output validation |
 | `tests/api.rs` (25) | port of Go's api tests: post/send/publish (panics, publish to all), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes) |
 | `tests/json.rs` (21) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding) and the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes) |
@@ -1312,6 +1315,27 @@ other role attributes.
   They show a shape, not a runnable program.
 - **Verification:** `cargo test --doc` passes with 10 tests (2 ignored in `miruken`, 1 in the macros crate).
   fmt, clippy `-D warnings`, the full suite and `cargo doc` also pass.
+
+### 24. C3: batch tags
+
+**Request:** port Go's batch tags (`Batch(handler, configure, tags...)`, `ShouldBatch`, `GetBatch(handler, tags...)`).
+
+- `BatchState` keeps the batch's tags (`Vec<&'static str>`); `should_batch(tag)` is true when the list is
+  empty or contains the tag, as in Go.
+- `Composer::batch_tagged(tags, configure)` starts a tagged batch; `batch` now calls it with no tags.
+- `Composer::batcher_tagged::<B>(tag)` returns `None` for a tag the batch doesn't accept, otherwise behaves
+  like `batcher::<B>()`. It takes one tag rather than Go's variadic list.
+- **Go discrepancy:** Go's `GetBatch` checks `ShouldBatch(tag)` but on a rejected tag only `break`s out of
+  the tag loop, then returns the batcher anyway, so in Go tags never filter anything. The port implements
+  the evident intent (and this task's spec): a rejected tag gives `None`.
+- `batcher::<B>()` ignores tags, matching Go's `GetBatch` with no tags.
+- Tags are `&'static str` rather than Go's `any`: string literals cover the tested uses and keep the API simple.
+- **Tests** (`tests/batch.rs`): an untagged batch gives the same batcher for any tag; a batch tagged
+  `["email"]` batches `"email"` notifications but handles `"sms"` immediately; completion still runs and
+  delivers only the tagged work.
+- **Verification:** `cargo fmt --all --check`, clippy `--workspace --all-features --all-targets -D warnings`,
+  `cargo test --workspace` with all features and with no default features, and `cargo doc --no-deps -p
+  miruken` (no warnings) all pass.
 
 ### Possible next steps
 

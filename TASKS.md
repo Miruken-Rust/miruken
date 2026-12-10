@@ -92,7 +92,7 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 |---|---|---|
 | [x] C1 | Run the core under tokio | — |
 | [x] C2 | `Cascade::with_handler` | — |
-| [ ] C3 | Batch tags | — |
+| [x] C3 | Batch tags | — |
 | [ ] C4 | Batchers that are also handlers | — |
 | [ ] C5 | Handlers added to a child context | — |
 | [ ] C6 | Rooted scoped lifestyle: core | — |

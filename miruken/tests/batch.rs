@@ -2,13 +2,19 @@
 
 use std::sync::{Arc, Mutex};
 
-use miruken::{block_on, handler, Batcher, Composer, Deferred, Error, Fulfill, Setup};
+use miruken::{block_on, handler, handles, Batcher, Composer, Deferred, Error, Fulfill, Setup};
 
 struct SendEmail(&'static str);
 
 struct ConfirmSend(&'static str);
 
 struct FailConfirm(&'static str);
+
+/// A confirmation sent over a tagged channel ("email", "sms", ..).
+struct Notify {
+    channel: &'static str,
+    message: &'static str,
+}
 
 /// `Sent(None)` = queued in a batch. (A bare `Option` return would mean "not handled".)
 #[derive(Debug, PartialEq)]
@@ -286,5 +292,100 @@ fn dropped_fulfill_fails_the_deferred() {
         let (fulfill, deferred) = Deferred::new();
         std::thread::spawn(move || fulfill.resolve(5));
         assert_eq!(deferred.await.unwrap(), 5);
+    })
+}
+
+// ------------------------------------------------------------------ batch tags (Go's `BatchTag`)
+
+/// Batches only when the batch accepts the notification's channel tag.
+#[handles]
+fn notify(notify: &Notify, composer: Composer) -> Deferred<String> {
+    match composer.batcher_tagged::<EmailBatcher>(notify.channel) {
+        Some(batch) => batch.confirm(notify.message),
+        None => Deferred::ready(notify.message.into()),
+    }
+}
+
+fn tagged_setup() -> miruken::Context {
+    Setup::new()
+        .handler::<notify>()
+        .handler::<Mailbox>()
+        .build()
+}
+
+#[test]
+fn untagged_batch_accepts_any_tag() {
+    block_on(async {
+        let ctx = tagged_setup();
+        assert!(
+            ctx.batcher_tagged::<EmailBatcher>("email").is_none(),
+            "no batch outside"
+        );
+        ctx.batch(|batch| async move {
+            let plain = batch.batcher::<EmailBatcher>().unwrap();
+            let email = batch.batcher_tagged::<EmailBatcher>("email").unwrap();
+            let sms = batch.batcher_tagged::<EmailBatcher>("sms").unwrap();
+            assert!(Arc::ptr_eq(&plain, &email));
+            assert!(Arc::ptr_eq(&plain, &sms));
+        })
+        .await
+        .unwrap();
+    })
+}
+
+#[test]
+fn tagged_batch_only_batches_its_tags() {
+    block_on(async {
+        let ctx = tagged_setup();
+        let (email, sms) = ctx
+            .batch_tagged(["email"], |batch| async move {
+                assert!(batch.is_batching());
+                assert!(batch.batcher_tagged::<EmailBatcher>("email").is_some());
+                assert!(batch.batcher_tagged::<EmailBatcher>("sms").is_none());
+                // An untagged request still gets the batch's batcher.
+                assert!(batch.batcher::<EmailBatcher>().is_some());
+
+                let mut email: Deferred<String> = batch
+                    .request(&Notify {
+                        channel: "email",
+                        message: "hello",
+                    })
+                    .await
+                    .unwrap();
+                assert!(!email.is_settled(), "email is batched");
+                let mut sms: Deferred<String> = batch
+                    .request(&Notify {
+                        channel: "sms",
+                        message: "hi",
+                    })
+                    .await
+                    .unwrap();
+                assert!(sms.is_settled(), "sms is handled immediately");
+                (email, sms)
+            })
+            .await
+            .unwrap();
+        assert_eq!(sms.await.unwrap(), "hi");
+        assert_eq!(email.await.unwrap(), "hello batch");
+    })
+}
+
+#[test]
+fn tagged_batcher_completes() {
+    block_on(async {
+        let ctx = tagged_setup();
+        ctx.batch_tagged(["email", "fax"], |batch| async move {
+            for (channel, message) in [("email", "a"), ("sms", "b"), ("fax", "c")] {
+                let _: Deferred<String> =
+                    batch.request(&Notify { channel, message }).await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        // One delivery from the batcher's completion, holding only the tagged channels.
+        assert_eq!(
+            deliveries(&ctx).await,
+            [vec!["a".to_string(), "c".to_string()]]
+        );
     })
 }
