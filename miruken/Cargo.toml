@@ -24,6 +24,10 @@ config = ["json"]
 config-rs = ["config", "dep:config_rs"]
 # Subjects, principals, authorization and login modules (Go's `security` packages).
 security = ["dep:serde", "dep:serde_json"]
+# A JWT (bearer token) login module (Go's `security/jwt`), on `jsonwebtoken`.
+jwt = ["security", "dep:jsonwebtoken"]
+# Fetches and caches JWKS key sets over http(s) for the JWT module (Go's `security/jwt/jwks`).
+jwks = ["jwt", "dep:reqwest"]
 
 [dependencies]
 miruken-macros = { path = "../miruken-macros" }
@@ -34,10 +38,12 @@ serde_json = { version = "1.0.114", features = ["preserve_order"], optional = tr
 validator = { version = "0.21", optional = true, features = ["derive"] }
 garde = { version = "0.23", optional = true, features = ["derive"] }
 tracing = { version = "0.1", optional = true }
+jsonwebtoken = { version = "12", optional = true, default-features = false, features = ["rust_crypto"] }
+reqwest = { version = "0.13", optional = true, features = ["json"] }
 config_rs = { package = "config", version = "0.15", optional = true, default-features = false, features = ["json", "toml"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }
 trybuild = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }

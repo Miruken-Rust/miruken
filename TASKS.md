@@ -109,11 +109,11 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] S2 | `security`: `Authorizes` policy and `Composer::authorize` | S1 |
 | [x] S3 | `security`: authorization filter and `Error::AccessDenied` | S2 |
 | [x] S4 | `security::login`: callbacks, `Module` trait, flow configuration | S1 |
-| [ ] S5 | `security::login`: login `Context` (login/logout with rollback) | S4 |
-| [ ] S6 | `security::login`: port the Go login tests | S5 |
-| [ ] S7 | `security::password`: password login module | S5 |
-| [ ] S8 | `security::jwt`: JWT login module | S5 |
-| [ ] S9 | `security::jwt`: JWKS key set | S8 |
+| [x] S5 | `security::login`: login `Context` (login/logout with rollback) | S4 |
+| [x] S6 | `security::login`: port the Go login tests | S5 |
+| [x] S7 | `security::password`: password login module | S5 |
+| [x] S8 | `security::jwt`: JWT login module | S5 |
+| [x] S9 | `security::jwt`: JWKS key set | S8 |
 | [ ] P1 | `api`: media types, `Content`, parts | — |
 | [ ] P2 | `api`: multipart writer | P1 |
 | [ ] P3 | `api`: multipart reader | P1 |

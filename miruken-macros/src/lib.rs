@@ -402,8 +402,9 @@ role_attribute! {
     /// Maps its input to its output. On a free function, the function becomes a handler
     /// type of the same name. See `#[handler]`.
     maps,
-    /// Creates a new instance. On a free function, the function becomes a handler type of
-    /// the same name. See `#[handler]`.
+    /// Creates a new instance. `#[creates(key = "name")]` registers it under a string
+    /// key instead of its type, for `PolicyCall::resolve_key`. On a free function, the
+    /// function becomes a handler type of the same name. See `#[handler]`.
     creates,
     /// Validates its input. On a free function, the function becomes a handler type of the
     /// same name. See `#[handler]`.
@@ -592,7 +593,7 @@ fn collect_method(f: &mut ImplItemFn) -> syn::Result<Option<MethodInfo>> {
                     opts = o;
                 }),
             "creates" => set_role(Role::Policy)
-                .and_then(|_| parse_binding_opts(attr, &["skip_filters"]))
+                .and_then(|_| parse_binding_opts(attr, &["key", "skip_filters"]))
                 .map(|o| {
                     policy = Some(syn::parse_quote!(::miruken::Creates));
                     opts = o;

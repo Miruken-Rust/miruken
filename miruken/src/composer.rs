@@ -517,7 +517,7 @@ fn take<R: Send + Sync + 'static>(instances: Vec<Instance>) -> Result<R, Error> 
 /// | [`command`](Self::command) / [`command_all`](Self::command_all) | ✓ | | |
 /// | [`request`](Self::request) | ✓ (keyed by input) | | ✓ (input → `R`) |
 /// | [`request_to`](Self::request_to) | | | ✓ (input → named target) |
-/// | [`resolve`](Self::resolve) / [`resolve_all`](Self::resolve_all) | | ✓ | |
+/// | [`resolve`](Self::resolve) / [`resolve_all`](Self::resolve_all) / [`resolve_key`](Self::resolve_key) | | ✓ | |
 ///
 /// Other combinations fail with [`Error::WrongVariance`].
 pub struct PolicyCall<'c, P> {
@@ -608,12 +608,30 @@ impl<P: Policy> PolicyCall<'_, P> {
         self.resolve_many::<T>(true).await
     }
 
+    /// The first `T` from a covariant policy's bindings registered under `key`,
+    /// e.g. `#[creates(key = "login.pwd")]` or `#[policy(P, key = "..")]` for
+    /// `Key::name("login.pwd")` (Go's `creates.Key[T](h, "login.pwd")`).
+    pub async fn resolve_key<T: ?Sized + Send + Sync + 'static>(
+        &self,
+        key: Key,
+    ) -> Result<Option<Arc<T>>, Error> {
+        Ok(self.resolve_with::<T>(key, false).await?.into_iter().next())
+    }
+
     async fn resolve_many<T: ?Sized + Send + Sync + 'static>(
         &self,
         many: bool,
     ) -> Result<Vec<Arc<T>>, Error> {
+        self.resolve_with::<T>(Key::of::<T>(), many).await
+    }
+
+    async fn resolve_with<T: ?Sized + Send + Sync + 'static>(
+        &self,
+        output: Key,
+        many: bool,
+    ) -> Result<Vec<Arc<T>>, Error> {
         self.require(&[Variance::Covariant], "resolve")?;
-        let key = self.key(None, Some(Key::of::<T>()), "resolve")?;
+        let key = self.key(None, Some(output), "resolve")?;
         let mut cb = Callback::new(PolicyRef::of::<P>(), key);
         if many {
             cb = cb.many();

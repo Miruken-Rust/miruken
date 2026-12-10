@@ -1,6 +1,7 @@
 //! Security (Go's `security` packages): [`Subject`]s and their [`Principal`]s, the
 //! [`Authorizes`] policy with [`Composer::authorize`](crate::Composer::authorize), the
-//! [`Required`] authorization filter, and pluggable [`login`] modules.
+//! [`Required`] authorization filter, pluggable [`login`] modules run by a
+//! [`login::Context`], and the [`password`] and `jwt` (`jwt` feature) modules.
 //!
 //! A subject is usually stored in the context of a request (`ctx.store_shared(subject)`),
 //! from where `#[policy(Authorizes)]` methods and the [`Required`] filter resolve it as
@@ -32,7 +33,10 @@
 //! ```
 
 mod authorizes;
+#[cfg(feature = "jwt")]
+pub mod jwt;
 pub mod login;
+pub mod password;
 
 pub use authorizes::{filter, AuthorizeOptions, Authorizes, Required, FILTER_ORDER};
 

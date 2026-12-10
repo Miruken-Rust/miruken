@@ -64,10 +64,11 @@ assert_eq!(reply, "Hello World");
 | `api`: mime parts, multipart | Not started (belongs with `http`) |
 | `logs`: `tracing` spans and events around handled callbacks | Done (`logs` feature) |
 | `config`: typed configuration as `Load<T>` dependencies; provider over the `config` crate | Done (`config`, `config-rs` features) |
-| `security`: subjects and principals, `Authorizes` policy, authorization filter, login modules and callbacks | Done (`security` feature; the login context is TASKS.md S5) |
-| Outer packages: `api/http`; `security` login context, password and jwt modules | Not started |
+| `security`: subjects and principals, `Authorizes` policy, authorization filter, login modules, callbacks and the login context; password module | Done (`security` feature) |
+| `security/jwt` and `security/jwt/jwks`: JWT login module, JWKS documents over http(s) | Done (`jwt`, `jwks` features) |
+| Outer packages: `api/http` | Not started |
 
-There are 239 integration tests (168 with the default features; one of them runs the compile-fail cases) and 20 doctests (10 with the default features; 2 more are `ignore`d illustrations). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 280 integration tests (168 with the default features; one of them runs the compile-fail cases) and 23 doctests (10 with the default features; 2 more are `ignore`d illustrations). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -101,7 +102,11 @@ miruken-rs/
 │   │   ├── security/       Go's security packages (security feature)
 │   │   │   ├── mod.rs      Principal, standard principals, System, Subject
 │   │   │   ├── authorizes.rs Authorizes policy, Composer::authorize, Required filter
-│   │   │   └── login.rs    Module, Flow/ModuleEntry/Configuration, Name/Password callbacks and handlers
+│   │   │   ├── login.rs    Module, AnyModule, Flow/ModuleEntry/Configuration, login Context, Name/Password callbacks
+│   │   │   ├── password.rs Verifier, Credentials, the login.pwd module and its Feature
+│   │   │   └── jwt/        Go's security/jwt (jwt feature)
+│   │   │       ├── mod.rs  KeySet, Token, Claims, Scope, the login.jwt module and its Feature
+│   │   │       └── jwks.rs JwksCache: JWKS documents fetched and cached by url (jwks feature)
 │   │   ├── api/            messaging (Go's api package)
 │   │   │   ├── mod.rs      Message, post/send/publish, Feature, Panicked
 │   │   │   ├── stash.rs    per-call stash
@@ -125,10 +130,15 @@ Dependencies:
 - `config` 0.15 (optional, `config-rs` feature; renamed `config_rs`, without default features, with the
   `json` and `toml` formats);
 - the `security` feature uses `serde` and `serde_json` (for login flow configuration) and nothing else;
-- `tokio` as a dev-dependency only, for the tests in `tests/tokio.rs`; `tracing` and `tracing-subscriber`
+- `jsonwebtoken` 12 (optional, `jwt` feature; without default features, with the pure-Rust `rust_crypto`
+  backend);
+- `reqwest` 0.13 with `json` (optional, `jwks` feature; its default rustls tls);
+- `tokio` as a dev-dependency only, for the tests in `tests/tokio.rs` and the JWKS test server in
+  `tests/jwt.rs`; `tracing` and `tracing-subscriber`
   (`registry`) as dev-dependencies for `tests/logs.rs`.
 
-There is no dependency on a particular async runtime.
+There is no dependency on a particular async runtime, except that the `jwks` feature fetches with
+`reqwest`, which needs tokio.
 
 ```bash
 cargo test
@@ -151,7 +161,7 @@ annotated methods become bindings.
 | `#[handles]` | `_ *handles.It, cmd Cmd` | first parameter `&Msg` (or `&dyn Any` to handle everything); `&self` optional; also on a free function |
 | `#[provides]` | `_ *provides.It` | returns the provided value; key = return type; `&self` optional |
 | `#[maps]`, `#[maps(key = "fmt")]` | `_ *maps.It` / `maps.Format` | `&Src` → target value |
-| `#[creates]` | `_ *creates.It` | returns a new instance |
+| `#[creates]`, `#[creates(key = "..")]` | `_ *creates.It` / `creates.It `key:".."`` | returns a new instance; with `key`, registered under `Key::name(..)` |
 | `#[validates(group = "..")]` | `it *validates.It, src *Src` | `&Src`, optional `it: &Validation` |
 | `#[policy(P, key = "..", group = "..")]` | a custom `miruken.Policy` | depends on `P`'s variance |
 | `#[constructor(single \| scoped \| rooted)]` | `Constructor(...)` | associated fn returning `Self` (or `Result`/`Option`) |
@@ -370,7 +380,7 @@ ctx.policy::<Validates>().command_all(&order).await?;
 | Variance | Matched by | Method shape | `PolicyCall` methods |
 |---|---|---|---|
 | Contravariant | input type | `&Msg` first | `command`, `command_all`, `request` |
-| Covariant | output type | no input, returns a value | `resolve`, `resolve_all` |
+| Covariant | output type | no input, returns a value | `resolve`, `resolve_all`, `resolve_key` |
 | Bivariant | (input, output) pair | input and return value | `request`, `request_to` |
 
 - A method whose shape doesn't fit its policy's variance is a **compile-time** error. The error comes from
@@ -380,6 +390,8 @@ ctx.policy::<Validates>().command_all(&order).await?;
 - Built-in policies:
   - `Maps`: `ctx.map::<Dto>(&entity)`, `ctx.map_to::<String>(&entity, "application/json")`.
   - `Creates`: `ctx.create::<Foo>()`, which always builds a fresh instance and isn't used for injection.
+    `#[creates(key = "name")]` registers a factory by name instead, created with
+    `ctx.policy::<Creates>().resolve_key::<Foo>(Key::name("name"))` (Go's `creates.Key[Foo](h, "name")`).
 - Policies are isolated from each other: the same type can have `#[handles]` and `#[validates]` methods
   without interference.
 
@@ -613,8 +625,43 @@ let balance: Money = request.request(&TransferFunds { amount: 20_000 }).await?;
   composer). Modules ask for input by sending `NameCallback` / `PasswordCallback` as commands; whatever
   handles them fills them in (`NameHandler` and `PasswordHandler` answer with fixed values).
   `ModuleEntry { module, options }`, `Flow(Vec<ModuleEntry>)` and `Configuration(BTreeMap<String, Flow>)`
-  deserialize from json/config and `validate()` with `Error::Login`. Running a flow with rollback is TASKS.md
-  S5.
+  deserialize from json/config and `validate()` with `Error::Login`.
+- **Login context.** `login::Context::new(flow)?` (or `Context::from_config("login.flow1")` with the `config`
+  feature) runs a flow: `login(&composer)` creates each module by name on the first login, runs them in order
+  on a new `Subject` (or the one given to `login_with`) and caches it; if a module fails, the ones that
+  succeeded are logged out in reverse order and the error comes back as `Error::LoginFailed(cause)`
+  (displayed `login failed: <cause>`). `logout(&composer)` runs every module's logout in order and forgets
+  the subject; without a login it fails with `Error::Login`. A module is a `#[creates(key = "name")]` factory
+  returning an `AnyModule`; it receives the entry's options as an `Arc<ModuleOptions>` parameter
+  (`get_ignore_case("debug")`):
+
+  ```rust
+  #[handler]
+  impl Modules {
+      #[creates(key = "my")]
+      fn my(options: Arc<ModuleOptions>) -> Result<AnyModule, Error> {
+          Ok(AnyModule::new(MyLoginModule::new(options.get_ignore_case("debug"))))
+      }
+  }
+  ```
+- **Password.** `install(password::Feature)` adds the `login.pwd` module. It asks for a name and password,
+  checks them against every provided `Arc<dyn password::Verifier>` and its `credentials` option
+  (`{"user": "password"}` or `[{"username": .., "password": ..}]`), and adds a `User` principal and a
+  `Password` credential. Wrong credentials leave the subject unauthenticated rather than failing, as in Go;
+  no answer to the callbacks fails with `Error::Login("missing username")` / `"missing password"`.
+  `Credentials` compares passwords in constant time for equal lengths.
+- **JWT (`jwt` feature).** `install(jwt::Feature)` adds the `login.jwt` module. Its options are `issuer`,
+  `audience` and `jwks` with `keys` (a JWK set's keys, e.g. `jwt::hmac_jwk(kid, secret)`) or `uri`. The
+  token comes from the subject's `jwt::Token` credential or a `NameCallback`. The key is chosen by the
+  token's `kid`, and only its algorithm family is accepted. `sub`, `scp`/`scope`, `email`, `role(s)`,
+  `group(s)` and `entitlement(s)` claims become principals (`Id`, `jwt::Scope`, `Email`, ..) and the claims a
+  `jwt::Claims` credential. A token that doesn't validate fails with `Error::Failed` wrapping the
+  `jsonwebtoken` error (expired, wrong issuer or audience, bad signature). `LoginModule::new(key_set)` builds
+  one by hand from any `jwt::KeySet`.
+- **JWKS (`jwks` feature).** With `jwks.uri`, the module fetches the document through a `jwks::JwksCache`
+  resolved from the composer (`install(jwks::Feature::new(cache))`) or the process-wide
+  `JwksCache::shared()`. Documents are cached per url for an hour (`ttl`); an unknown `kid` refetches at most
+  every five minutes (`refresh_limit`). Fetching needs a tokio runtime.
 
 ### The `api` package: messaging, stash, scheduling, routing
 
@@ -745,6 +792,16 @@ let items: Vec<Instance> = Json::new(&ctx).decode_slice_many_any(bytes).await?; 
 | `AccessDeniedError{Action}` | `Error::AccessDenied { action: String }` (the action's type name) | `Error` is `Clone` and printable |
 | `callback.Name` / `callback.Password` with raw `Handle` handlers | `NameCallback` / `PasswordCallback` sent as commands; `NameHandler` / `PasswordHandler` are `#[handler]` types | ordinary handles bindings |
 | `ModuleEntry.Validate()` returning `errors.New(..)` | `validate()` returning `Error::Login(..)` | |
+| `login.NewFlow(flow)` panics on an invalid flow | `login::Context::new(flow)` returns `Err(Error::Login)` | errors over panics |
+| `Login`/`Logout` return promises | `async fn login` / `logout` | native async |
+| Module options passed to the constructor via `miruken.BuildUp(h, miruken.With(opts))` | stashed for the factory, read as an `Arc<ModuleOptions>` parameter | a `&T` attachment would be taken for a covariant method's input |
+| `Logout` keeps the subject cached | `logout` forgets it, so the next `login` starts over | logging in again after logout should work |
+| `login.Error{Cause}` | `Error::LoginFailed(Box<Error>)`; flow and module misconfiguration is `Error::Login` | |
+| `password.Map` compared with `bytes.Equal` | `password::Credentials`, constant time for equal lengths | |
+| The jwt module reads the token from a `callback.Name` | from a `jwt::Token` credential on the subject, else a `NameCallback` | lets callers log in a subject carrying its token (`login_with`) |
+| jwt `groups` claims parsed as `Role` | parsed as `Group` | looks like a Go bug |
+| jwt `scp` claim only | `scp` or `scope`, split on whitespace; string claims (`roles: "a b"`) are split too | OAuth's `scope` is space-separated |
+| `KeySet.At(uri)` / `From(json)` returning a `jwt.Keyfunc` (keyfunc library) | `async fn key(kid) -> DecodingKey` on `jwt::KeySet`; `jwks::JwksCache` caches by url with a ttl | `jsonwebtoken` takes a key, not a callback |
 | `logs.Feature(logr.Logger)`: a `logr.Logger` provided per handler, named after its type, with `verbosity` | `logs::Feature` installs a filter that opens a `tracing` span per handled callback; handlers log with `tracing` macros and their events nest in the span; `.level(..)` sets the span level | `tracing` spans are the Rust idiom for contextual loggers |
 
 ## Known limitations
@@ -771,6 +828,10 @@ let items: Vec<Instance> = Json::new(&ctx).decode_slice_many_any(bytes).await?; 
     (`single`, `scoped`, `implements`, handler-wide filters) need an `impl` block;
   - the role macros must be imported (`use miruken::handles;`), unlike inside an `impl`, where
     `#[handler]` strips them first.
+- Fetching JWKS documents (`jwks` feature) uses `reqwest`, so a login with `jwks.uri` must run inside a
+  tokio runtime; `block_on` alone panics there.
+- Under the `login.pwd` module, a wrong password isn't an error (as in Go): check
+  `subject.authenticated()` after `login`.
 
 ## Tests
 
@@ -797,6 +858,9 @@ let items: Vec<Instance> = Json::new(&ctx).decode_slice_many_any(bytes).await?; 
 | `tests/config.rs` (18) | `config` feature, port of Go's koanf provider test over `ValueProvider`: load (resolve, constructor, method with a nested command, validation), partial (path, array index, flat, method with `Flat` and `Path` metadata), flattening, caching per type/path/flatness and across `Load` parameters, unknown paths and `Option`, no feature installed, `convert_slices` (Go's Nothing, Simple, Sparse, Nested, plus mixed keys) |
 | `tests/config_rs.rs` (4) | `config-rs` feature: an environment source with a `__` separator, Go's `Env` scenario with indexed arrays, a json file overridden by the environment with a `Load` provider and flat loading, missing paths |
 | `tests/security.rs` (32) | `security` feature: port of Go's subject test (principals and credentials added distinct, removed, the immutable system subject), `has_all`/`has_any`/`first`/`find`, port of Go's authorizes test (default, require policy, granted, denied without role, granted with role, async policy), the `Required` filter (no subject, granted, denied, role requirements, system subject, global filter, `require_policy`), login flow validation and json, name/password callbacks, a login module prompting through the composer |
+| `tests/login.rs` (17) | `security` feature, the login context (S5): rollback in reverse order, logout order, cached subject and modules, unknown module, factory errors, invalid flow; port of Go's login test (S6): succeed, fail, recover, no modules, logout, login required; with `config`: flows and configurations from a file and the environment, a configured flow, a missing flow, an empty path |
+| `tests/password.rs` (9) | `security` + `config` features, port of Go's password login test: json and environment configurations, success and failure (with logout), missing username and password, invalid `credentials` options, `Credentials` verification and redacted `Debug`, provided verifiers, the module on its own |
+| `tests/jwt.rs` (15) | `jwt` feature: principals and claims from a token, expired token, wrong audience, wrong issuer, wrong signature, key choice by `kid`, a `Token` credential with `login_with`, missing and empty tokens, a module over a `DecodingKey`, invalid options; with `jwks`, against a local http server: key by `kid` and caching, refetch for an unknown `kid`, refetch after the ttl, an unreachable url, login with `jwks.uri` |
 | `tests/discover.rs` (1) | link-time discovery |
 | `tests/ui.rs` (1) | `trybuild` compile-fail cases in `tests/ui/`: `#[init]` without a receiver, `&mut self` and `self` by value on `#[handles]`, conflicting lifestyles |
 
@@ -1756,6 +1820,60 @@ callbacks, `Module` trait, flow configuration).
 - **Verification:** `cargo fmt --all --check`, clippy `--workspace --all-features --all-targets -D warnings`,
   `cargo test --workspace` with all features and with no default features, and `cargo doc --no-deps -p
   miruken` (no warnings; also with `--all-features`) all pass.
+
+### 30. S5–S9: login context, password, jwt and jwks
+
+**Request:** TASKS.md S5 (`security::login`: login `Context`), S6 (port the Go login tests), S7
+(`security::password`: password login module), S8 (`security::jwt`: JWT login module) and S9
+(`security::jwt`: JWKS key set).
+
+- **Creating modules by name.** `PolicyCall::resolve_key::<T>(key)` is new (`resolve_many` now delegates to
+  a shared `resolve_with(output_key, many)`), and `#[creates]` accepts `key = ".."` like `#[maps]` and
+  `#[policy]` do, so a module factory is `#[creates(key = "login.pwd")]`. Factories return `AnyModule`, a
+  public type-erased wrapper over the private `DynModule` twin (no longer dead code), so users never name the
+  boxed trait.
+- **Module options.** The task suggested a callback attachment read as `&ModuleOptions`. That doesn't work
+  for `#[creates]`: the macro treats a covariant method's first `&T` parameter as the callback input, and the
+  `check_shape` const assertion then rejects the method. The context instead puts a `ModuleOptions` in a
+  fresh stash frame (`Composer::with_stash`) and the factory takes `Arc<ModuleOptions>` as an ordinary
+  dependency, the analogue of Go's `BuildUp(h, With(opts))`. `get_ignore_case` serves Go's
+  `strings.ToLower` option matching.
+- **Context.** `Context::new(flow)` validates and returns `Result` (Go panics). Modules are created on the
+  first login and kept, because they remember what they added for logout. Errors from loading the flow,
+  creating a module or a module's login are wrapped in the new `Error::LoginFailed(Box<Error>)` (displayed
+  `login failed: {cause}`, like Go's `login.Error`); logout errors and "login must succeed first" are not.
+  Unlike Go, `logout` forgets the subject so a later `login` starts over. `login_with(subject, composer)` was
+  added so a subject that already carries a credential (a jwt `Token`) can be logged in.
+  `Context::from_config(path)` (config feature) loads the flow lazily with `composer.config::<Flow>`. `Flow`
+  now deserializes `null` as an empty flow and implements `Settings` (as does `Configuration`) with the flow
+  checks, so Go's "No Modules" case gives exactly `login failed: config: flow requires at least one module`.
+- **Password.** `Verifier`, `Credentials` (XOR-fold comparison, early exit on a length mismatch,
+  documented), a `Password` credential that zeroes its bytes on drop, and `LoginModule::from_options` porting
+  Go's `Init` (object or array `credentials`, trimmed, with Go's error names as `Error::Login` messages).
+  Verifiers are injected as `Vec<Arc<dyn Verifier>>`. As in Go, wrong credentials are not an error.
+- **JWT.** Feature `jwt = ["security", "dep:jsonwebtoken"]`; `jsonwebtoken` 12 needs a crypto backend, so
+  it uses `default-features = false, features = ["rust_crypto"]` (pure Rust; `aws_lc_rs` would need a C
+  build). `KeySet` is an `async fn` trait with a private `DynKeySet` twin, implemented for `DecodingKey`,
+  `JwkSet` and `jwks::Remote`. Validation uses `Validation::new_for_family(key.family())` so the token's
+  header can't pick another algorithm family, and drops the `exp` requirement (Go's parser checks `exp` only
+  when present). The token comes from a `Token` credential, then from a `NameCallback` (Go's only source).
+  Go's `addKnownPrincipals` maps groups to `Role`; the port uses `Group`. `hmac_jwk` (with a small local
+  base64url encoder, to avoid a dependency) builds an `oct` JWK for tests and HMAC deployments.
+- **JWKS.** Feature `jwks = ["jwt", "dep:reqwest"]`. `JwksCache` caches documents per url with a ttl (an
+  hour) and refetches for an unknown `kid` at most once per `refresh_limit` (five minutes), standing in for
+  keyfunc's `RefreshUnknownKID` and `RefreshRateLimit`. The module resolves an installed cache
+  (`jwks::Feature`) or falls back to `JwksCache::shared()`, so `jwt::Feature` doesn't need to install one (Go's
+  `DependsOn`).
+- **Problems hit:** `EncodingKey::from_secret`/`DecodingKey::from_secret` return `Result` in jsonwebtoken 12;
+  a JWK with an unknown `kty` deserializes (as `Other`) rather than failing, so the invalid-keys test uses a
+  non-array; `#[allow(unused_variables)]` covers the composer parameter that only the `jwks` build uses.
+- **Tests:** `tests/login.rs` (17), `tests/password.rs` (9), `tests/jwt.rs` (15, 5 of them with `jwks`
+  against a hand-written HTTP/1.1 server on `127.0.0.1:0`), and doctests on `security::login`,
+  `security::password` and `security::jwt`. The tokio dev-dependency gained `net` and `io-util`.
+- **Verification:** `cargo fmt --all --check`, clippy `--workspace --all-features --all-targets -D warnings`,
+  `cargo test --workspace` with all features and with no default features, `cargo test -p miruken
+  --no-default-features --features security`, and `cargo doc --no-deps -p miruken` (no warnings; also with
+  `--all-features`) all pass.
 
 ### Possible next steps
 

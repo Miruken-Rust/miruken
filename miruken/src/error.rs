@@ -62,9 +62,14 @@ pub enum Error {
     /// The subject may not perform the action (Go's `authorizes.AccessDeniedError`).
     #[cfg(feature = "security")]
     AccessDenied { action: String },
-    /// A login flow is misconfigured or a login module failed.
+    /// A login flow or module is misconfigured, or a login step can't run (no one
+    /// is logged in, say).
     #[cfg(feature = "security")]
     Login(String),
+    /// Logging in failed: a module (or creating it, or loading its flow) returned the
+    /// cause (Go's `login.Error`).
+    #[cfg(feature = "security")]
+    LoginFailed(Box<Error>),
     /// A handler, constructor, init method or filter failed.
     Failed(Arc<dyn StdError + Send + Sync>),
     /// A request or state the handler rejects. For handler authors; the library
@@ -155,6 +160,8 @@ impl fmt::Display for Error {
             Error::AccessDenied { action } => write!(f, "access denied: \"{action}\""),
             #[cfg(feature = "security")]
             Error::Login(msg) => write!(f, "login: {msg}"),
+            #[cfg(feature = "security")]
+            Error::LoginFailed(cause) => write!(f, "login failed: {cause}"),
             Error::Failed(e) => write!(f, "{e}"),
             Error::Invalid(msg) => f.write_str(msg),
             Error::Validation(outcome) => write!(f, "{outcome}"),
@@ -168,6 +175,8 @@ impl StdError for Error {
             Error::Failed(e) => Some(e.as_ref()),
             Error::Validation(o) => Some(o.as_ref()),
             Error::BatchCanceled(cause) => Some(cause.as_ref()),
+            #[cfg(feature = "security")]
+            Error::LoginFailed(cause) => Some(cause.as_ref()),
             #[cfg(feature = "json")]
             Error::Json(e) => Some(e),
             _ => None,
