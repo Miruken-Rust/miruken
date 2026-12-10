@@ -8,7 +8,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use common::*;
-use miruken::{block_on, handler, Context, Error, Setup};
+use miruken::{
+    block_on, handler, Binding, Context, Describe, Error, HandlerDescriptor, Instance, Key,
+    Outcome, PolicyRef, Provides, Setup,
+};
 
 // --- scoped handler types ------------------------------------------------------------
 
@@ -324,5 +327,297 @@ fn handlers_can_create_child_contexts() {
         assert_eq!(root.request::<usize>(&foo).await.unwrap(), 2);
         assert!(root.resolve::<RequestId>().await.unwrap().is_none());
         assert!(root.child().parent().is_some() && root.parent().is_none());
+    })
+}
+
+// --- rooted lifestyle (Go's `context.Rooted`) -------------------------------------------
+
+/// Provided by a hand-written descriptor, without the macro.
+#[derive(Default)]
+struct Thing;
+
+struct ThingProvider;
+
+impl Describe for ThingProvider {
+    fn describe() -> HandlerDescriptor {
+        HandlerDescriptor::new::<Self>().binding(
+            Binding::new(
+                PolicyRef::of::<Provides>(),
+                Key::of::<Thing>(),
+                "thing",
+                |_inv| Box::pin(async { Ok(Outcome::Value(Instance::new(Thing))) }),
+            )
+            .rooted(),
+        )
+    }
+}
+
+#[test]
+fn rooted_binding_is_shared_by_every_child() {
+    block_on(async {
+        let root = Setup::new().handler::<ThingProvider>().build();
+        let child1 = root.child();
+        let child2 = root.child();
+        let a = child1.require::<Thing>().await.unwrap();
+        let b = child2.require::<Thing>().await.unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(Arc::ptr_eq(&a, &root.require::<Thing>().await.unwrap()));
+    })
+}
+
+/// `#[handler(rooted)]`.
+#[derive(Default)]
+struct Settings;
+
+#[handler(rooted)]
+impl Settings {}
+
+/// `#[constructor(rooted)]`, depending on another rooted instance.
+struct Catalog {
+    settings: Arc<Settings>,
+}
+
+#[handler]
+impl Catalog {
+    #[constructor(rooted)]
+    fn new(settings: Arc<Settings>) -> Self {
+        Catalog { settings }
+    }
+}
+
+/// `#[provides(rooted)]` on a method.
+#[derive(Default)]
+struct PoolFactory(AtomicUsize);
+
+#[handler(single)]
+impl PoolFactory {
+    #[provides(rooted)]
+    fn pool(&self) -> Pool {
+        Pool(self.0.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+}
+
+struct Pool(usize);
+
+/// A single may not hold a rooted instance either: the root context can end.
+struct RootedCaptive {
+    _settings: Arc<Settings>,
+}
+
+#[handler(single)]
+impl RootedCaptive {
+    #[constructor]
+    fn new(settings: Arc<Settings>) -> Self {
+        RootedCaptive {
+            _settings: settings,
+        }
+    }
+}
+
+fn rooted_setup() -> Setup {
+    Setup::new()
+        .handler::<Settings>()
+        .handler::<Catalog>()
+        .handler::<PoolFactory>()
+        .handler::<RootedCaptive>()
+}
+
+#[test]
+fn rooted_instances_are_shared_with_the_root() {
+    block_on(async {
+        let root = rooted_setup().build();
+        let child1 = root.child();
+        let child2 = root.child();
+        let grandchild = child1.child();
+
+        // Resolved first from a child: it still lands in the root.
+        let in_child1 = child1.require::<Settings>().await.unwrap();
+        let in_child2 = child2.require::<Settings>().await.unwrap();
+        let in_grand = grandchild.require::<Settings>().await.unwrap();
+        let in_root = root.require::<Settings>().await.unwrap();
+        assert!(Arc::ptr_eq(&in_child1, &in_child2));
+        assert!(Arc::ptr_eq(&in_child1, &in_grand));
+        assert!(Arc::ptr_eq(&in_child1, &in_root));
+
+        let catalog1 = child1.require::<Catalog>().await.unwrap();
+        let catalog2 = child2.require::<Catalog>().await.unwrap();
+        assert!(Arc::ptr_eq(&catalog1, &catalog2));
+        assert!(Arc::ptr_eq(&catalog1.settings, &in_root));
+
+        let pool1 = child1.require::<Pool>().await.unwrap();
+        let pool2 = child2.require::<Pool>().await.unwrap();
+        assert!(Arc::ptr_eq(&pool1, &pool2));
+        assert_eq!(pool1.0, 1);
+
+        // Ending a child leaves the rooted instance alone.
+        child1.end();
+        assert!(Arc::ptr_eq(
+            &in_root,
+            &child2.require::<Settings>().await.unwrap()
+        ));
+    })
+}
+
+#[test]
+fn rooted_instances_are_released_when_the_root_ends() {
+    block_on(async {
+        let root = Setup::new().handler::<Settings>().build();
+        let child = root.child();
+        let weak = Arc::downgrade(&child.require::<Settings>().await.unwrap());
+        child.end();
+        assert!(weak.upgrade().is_some(), "ending a child keeps it");
+        root.end();
+        assert!(weak.upgrade().is_none());
+    })
+}
+
+#[test]
+fn singles_cannot_capture_rooted_dependencies() {
+    block_on(async {
+        let root = rooted_setup().build();
+        let err = root
+            .resolve::<RootedCaptive>()
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Captive { dependency, stored: false, .. } if dependency.ends_with("Settings")),
+            "{err}"
+        );
+    })
+}
+
+// --- handlers added to a context (Go's `context.AddHandlers`) ---------------------------
+
+struct Audit(&'static str);
+
+/// Added to a context as an instance; records the audits it handled.
+#[derive(Default)]
+struct AuditLog(std::sync::Mutex<Vec<&'static str>>);
+
+#[handler]
+impl AuditLog {
+    #[handles]
+    fn audit(&self, audit: &Audit) {
+        self.0.lock().unwrap().push(audit.0);
+    }
+}
+
+/// Supplies a per-context tenant.
+struct Tenant(&'static str);
+
+struct TenantProvider(&'static str);
+
+/// Only ever added as an instance, so it needs no constructor.
+#[handler(no_constructor)]
+impl TenantProvider {
+    #[provides]
+    fn tenant(&self) -> Tenant {
+        Tenant(self.0)
+    }
+}
+
+/// A registered transient that depends on the tenant.
+struct TenantReport {
+    tenant: Arc<Tenant>,
+}
+
+#[handler]
+impl TenantReport {
+    #[constructor]
+    fn new(tenant: Arc<Tenant>) -> Self {
+        TenantReport { tenant }
+    }
+}
+
+/// A single may not capture a value from a context-added handler.
+struct TenantCaptive;
+
+#[handler(single)]
+impl TenantCaptive {
+    #[constructor]
+    fn new(_tenant: Arc<Tenant>) -> Self {
+        TenantCaptive
+    }
+}
+
+#[test]
+fn handlers_added_to_a_child_are_visible_to_it_and_descendants_only() {
+    block_on(async {
+        let root = Setup::new().build();
+        let child = root.child();
+        let grandchild = child.child();
+        let sibling = root.child();
+        let log = Arc::new(AuditLog::default());
+        child.add_shared_handler(log.clone());
+
+        child.command(&Audit("child")).await.unwrap();
+        grandchild.command(&Audit("grandchild")).await.unwrap();
+        assert!(matches!(
+            root.command(&Audit("root")).await,
+            Err(Error::NotHandled { .. })
+        ));
+        assert!(matches!(
+            sibling.command(&Audit("sibling")).await,
+            Err(Error::NotHandled { .. })
+        ));
+        assert_eq!(*log.0.lock().unwrap(), ["child", "grandchild"]);
+    })
+}
+
+#[test]
+fn providers_added_to_a_child_supply_dependencies() {
+    block_on(async {
+        let root = Setup::new()
+            .handler::<TenantReport>()
+            .handler::<TenantCaptive>()
+            .build();
+        let acme = root.child();
+        acme.add_handler(TenantProvider("acme"));
+        let globex = root.child();
+        globex.add_handler(TenantProvider("globex"));
+        let nested = acme.child();
+        nested.add_handler(TenantProvider("acme-eu"));
+
+        assert_eq!(
+            acme.require::<TenantReport>().await.unwrap().tenant.0,
+            "acme"
+        );
+        assert_eq!(globex.require::<Tenant>().await.unwrap().0, "globex");
+        // The nearest context's handler answers first.
+        assert_eq!(nested.require::<Tenant>().await.unwrap().0, "acme-eu");
+        let all = nested.resolve_all::<Tenant>().await.unwrap();
+        let names: Vec<_> = all.iter().map(|t| t.0).collect();
+        assert_eq!(names, ["acme-eu", "acme"]);
+        assert!(root.resolve::<TenantReport>().await.unwrap().is_none());
+
+        let err = acme
+            .resolve::<TenantCaptive>()
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Captive { dependency, stored: true, .. } if dependency.ends_with("Tenant")),
+            "{err}"
+        );
+    })
+}
+
+#[test]
+fn handlers_added_to_a_context_are_released_when_it_ends() {
+    block_on(async {
+        let root = Setup::new().build();
+        let child = root.child();
+        let log = Arc::new(AuditLog::default());
+        child.add_shared_handler(log.clone());
+        let weak = Arc::downgrade(&log);
+        drop(log);
+        assert!(weak.upgrade().is_some());
+        child.end();
+        assert!(weak.upgrade().is_none());
+        assert!(matches!(
+            child.command(&Audit("late")).await,
+            Err(Error::ContextEnded { .. })
+        ));
     })
 }

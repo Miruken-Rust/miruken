@@ -5,7 +5,7 @@
 
 use std::io::Cursor;
 
-use miruken::api::json::{self, Json, TypeFieldInfo};
+use miruken::api::json::{self, Json, JsonError, TypeFieldInfo};
 use miruken::api::{self, Message};
 use miruken::validates::Outcome;
 use miruken::{block_on, handler, Error, Instance, Setup};
@@ -580,4 +580,54 @@ fn unregistered_types_cannot_be_sent_untyped() {
     })))
     .unwrap_err();
     assert!(err.to_string().contains("is not registered"), "{err}");
+}
+
+#[test]
+fn from_json_untyped_array() {
+    block_on(async {
+        let ctx = ctx();
+        let json = Json::new(&ctx);
+        let items = json
+            .decode_slice_many_any(
+                br#"[{"@type":"test.TeamData","Id":11,"Name":"Chelsea"},"text",5]"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].get::<TeamData>().unwrap().name, "Chelsea");
+        assert_eq!(*items[1].get::<Value>().unwrap(), js!("text"));
+        assert_eq!(*items[2].get::<Value>().unwrap(), js!(5));
+
+        // Go's wrapped form for []any, and one whose element type is registered.
+        let wrapped = json
+            .decode_reader_many_any(Cursor::new(
+                r#"{"@type":"[]interface {}","@values":[{"$type":"test.TeamData","Id":1,"Name":"A"},true]}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(wrapped[0].get::<TeamData>().unwrap().id, 1);
+        assert_eq!(*wrapped[1].get::<Value>().unwrap(), js!(true));
+        let teams = json
+            .decode_slice_many_any(
+                br#"{"@type":"[]test.TeamData","@values":[{"Id":2,"Name":"B"}]}"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(teams[0].get::<TeamData>().unwrap().name, "B");
+
+        // Not an array.
+        let err = json
+            .decode_slice_many_any(br#"{"Id":23}"#)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Json(JsonError::Malformed(_))), "{err}");
+        let err = json
+            .decode_slice_many_any(br#"{"@type":"[]nope","@values":[]}"#)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Json(JsonError::UnknownTypeId(_))),
+            "{err}"
+        );
+    })
 }

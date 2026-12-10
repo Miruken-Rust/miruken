@@ -389,3 +389,98 @@ fn tagged_batcher_completes() {
         );
     })
 }
+
+// --- batchers that are also handlers (Go's `batchHandler.Handle` → `batch.Handle`) ------
+
+/// A request answered differently inside a batch.
+struct Quote(&'static str);
+
+#[derive(Debug, PartialEq)]
+struct Quoted(String);
+
+#[handles]
+fn quote_now(quote: &Quote) -> Quoted {
+    Quoted(format!("{} now", quote.0))
+}
+
+/// Collects quotes in a batch and answers for them itself.
+#[derive(Default)]
+struct QuoteBatcher {
+    quotes: Mutex<Vec<String>>,
+    completed: Mutex<Vec<String>>,
+}
+
+#[handler]
+impl QuoteBatcher {
+    #[handles]
+    fn quote(&self, quote: &Quote) -> Quoted {
+        self.quotes.lock().unwrap().push(quote.0.into());
+        Quoted(format!("{} batched", quote.0))
+    }
+}
+
+impl Batcher for QuoteBatcher {
+    async fn complete(&self, _composer: &Composer) -> Result<(), Error> {
+        let quotes = std::mem::take(&mut *self.quotes.lock().unwrap());
+        self.completed.lock().unwrap().extend(quotes);
+        Ok(())
+    }
+}
+
+#[test]
+fn batchers_can_be_handlers() {
+    block_on(async {
+        let ctx = Setup::new().handler::<quote_now>().build();
+        let (batcher, quoted) = ctx
+            .batch(|batch| async move {
+                // Before the batcher is in the batch, the registered handler answers.
+                let before = batch.request::<Quoted>(&Quote("a")).await.unwrap();
+                let batcher = batch.batch_handler::<QuoteBatcher>().unwrap();
+                let during = batch.request::<Quoted>(&Quote("b")).await.unwrap();
+                let again = batch.request::<Quoted>(&Quote("c")).await.unwrap();
+                // Asking again returns the same batcher.
+                assert!(Arc::ptr_eq(
+                    &batcher,
+                    &batch.batch_handler::<QuoteBatcher>().unwrap()
+                ));
+                (batcher, vec![before, during, again])
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            quoted,
+            [
+                Quoted("a now".into()),
+                Quoted("b batched".into()),
+                Quoted("c batched".into())
+            ]
+        );
+        assert_eq!(*batcher.completed.lock().unwrap(), ["b", "c"]);
+
+        // Outside a batch the registered handler answers.
+        let after = ctx.request::<Quoted>(&Quote("d")).await.unwrap();
+        assert_eq!(after, Quoted("d now".into()));
+        assert!(ctx.batch_handler::<QuoteBatcher>().is_none());
+    })
+}
+
+#[test]
+fn batch_handlers_share_greedy_commands_and_skip_no_batch() {
+    block_on(async {
+        let ctx = Setup::new().handler::<quote_now>().build();
+        ctx.batch(|batch| async move {
+            let batcher = batch.batch_handler::<QuoteBatcher>().unwrap();
+            // A batcher first fetched as a plain batcher becomes a handler too.
+            let plain = batch.batcher::<QuoteBatcher>().unwrap();
+            assert!(Arc::ptr_eq(&batcher, &plain));
+            // `no_batch` bypasses the batch handler.
+            let direct = batch.no_batch().request::<Quoted>(&Quote("x")).await;
+            assert_eq!(direct.unwrap(), Quoted("x now".into()));
+            // A greedy command reaches the batcher and the registered handler.
+            batch.command_all(&Quote("y")).await.unwrap();
+            assert_eq!(*batcher.quotes.lock().unwrap(), ["y"]);
+        })
+        .await
+        .unwrap();
+    })
+}

@@ -95,16 +95,18 @@ impl Setup {
 
     /// The root [`Context`].
     pub fn build(self) -> Context {
-        Context::from_composer(Composer::new(Registry {
+        let filters: Arc<[FilterSpec]> = self.filters.into();
+        let registry = Registry {
             entries: self.entries,
-            filters: self.filters,
-        }))
+            filters: filters.clone(),
+        };
+        Context::from_composer(Composer::new(registry).with_filters(filters))
     }
 }
 
 struct Registry {
     entries: Vec<Entry>,
-    filters: Vec<FilterSpec>,
+    filters: Arc<[FilterSpec]>,
 }
 
 impl Handler for Registry {

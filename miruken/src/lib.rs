@@ -89,7 +89,9 @@
 //! [`Composer::batch`] runs a closure with a batching composer. Handlers fetch the
 //! batch's [`Batcher`] with [`Composer::batcher`], queue work on it and return
 //! [`Deferred`] results; when the closure ends every batcher's
-//! [`complete`](Batcher::complete) flushes the work and settles them.
+//! [`complete`](Batcher::complete) flushes the work and settles them. A batcher that is
+//! also a `#[handler]` can be fetched with [`Composer::batch_handler`] instead: it then
+//! handles callbacks sent through the batch before the registered handlers.
 //!
 //! # Validation
 //!
@@ -100,25 +102,27 @@
 //! # Lifestyles and contexts
 //!
 //! Provided instances are transient by default. `single` keeps one for the whole
-//! application; `scoped` keeps one per [`Context`]. [`Setup::build`] returns the root
+//! application; `scoped` keeps one per [`Context`]; `rooted` keeps one per context tree,
+//! in its root. [`Setup::build`] returns the root
 //! context and [`Context::child`] creates nested ones (for example per request), which
-//! can also hold per-request values via [`Context::store`]. A `single` that depends,
-//! directly or through transients, on a scoped or stored value fails with
+//! can also hold per-request values via [`Context::store`] and per-request handlers via
+//! [`Context::add_handler`]. A `single` that depends,
+//! directly or through transients, on a scoped, rooted or stored value fails with
 //! [`Error::Captive`] instead of silently capturing it. Ending or dropping a context
 //! releases its instances; ending also ends its descendants.
 //!
 //! # Attribute reference
 //!
-//! On the impl block — `#[handler(single | scoped, no_constructor, implements(dyn Trait, ..), filter(F, ..))]`
+//! On the impl block — `#[handler(single | scoped | rooted, no_constructor, implements(dyn Trait, ..), filter(F, ..))]`
 //!
 //! On methods:
 //! Any of these methods may be `async fn`.
 //!
 //! - `#[handles]` — first parameter `&T` is the message (`&dyn Any` handles everything)
-//! - `#[provides(key = "..", named = "..", single | scoped, strict)]`
+//! - `#[provides(key = "..", named = "..", single | scoped | rooted, strict)]`
 //! - `#[provides(any, ..)]` — an open provider: first parameter `key: &Key`, returns
 //!   [`Instance`] or `Vec<Instance>` (optionally in `Option` / `Result`) and is offered
-//!   every key. `single` / `scoped` cache per requested key. Returning an instance of
+//!   every key. `single` / `scoped` / `rooted` cache per requested key. Returning an instance of
 //!   another type than requested fails with [`Error::TypeMismatch`].
 //! - `#[maps]`, `#[maps(key = "format")]` — first parameter `&Src` is the source, the
 //!   return value the target ([`Composer::map`], [`Composer::map_to`])
@@ -128,7 +132,7 @@
 //! - `#[policy(P, key = "..", group = "..")]` — a method for your own [`Policy`]; its shape must fit
 //!   the policy's [`Variance`] (checked at compile time). Send with
 //!   [`Composer::policy`].
-//! - `#[constructor(single | scoped)]` — replaces the implicit `Default` constructor
+//! - `#[constructor(single | scoped | rooted)]` — replaces the implicit `Default` constructor
 //! - `#[init]` — run after construction; may take `&mut self` and dependencies
 //! - `#[filter(F, required, order = N)]`, `#[skip_filters]`
 //!

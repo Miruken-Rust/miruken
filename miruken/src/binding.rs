@@ -35,6 +35,10 @@ pub enum Lifestyle {
     Scoped,
     /// One instance for the whole application (Go's `provides.Single`).
     Single,
+    /// One instance per context tree, cached in the root [`Context`](crate::Context):
+    /// every child shares the root's instance, which is released when the root ends
+    /// (Go's `context.Rooted`).
+    Rooted,
 }
 
 type Invoker =
@@ -100,6 +104,11 @@ impl Binding {
 
     pub fn scoped(self) -> Self {
         self.lifestyle(Lifestyle::Scoped)
+    }
+
+    /// A scoped instance cached in the root context ([`Lifestyle::Rooted`]).
+    pub fn rooted(self) -> Self {
+        self.lifestyle(Lifestyle::Rooted)
     }
 
     pub fn binding_lifestyle(&self) -> Lifestyle {
@@ -384,8 +393,9 @@ impl HandlerDescriptor {
                     }
                 }
             }
-            // A single outlives every context, so it must not capture a scoped instance.
-            if binding.lifestyle == Lifestyle::Scoped {
+            // A single outlives every context, so it must not capture a scoped (or
+            // rooted, which is still scoped) instance.
+            if matches!(binding.lifestyle, Lifestyle::Scoped | Lifestyle::Rooted) {
                 if let Some(single) = composer.single_ancestor() {
                     return Err(Error::Captive {
                         dependency: cb.key().to_string(),
@@ -405,6 +415,7 @@ impl HandlerDescriptor {
         let cell = match binding.lifestyle {
             Lifestyle::Single => Some(binding.single_cell(cb.key())),
             Lifestyle::Scoped => Some(composer.scope().cell(addr, cb.key())),
+            Lifestyle::Rooted => Some(composer.scope().root().cell(addr, cb.key())),
             Lifestyle::Transient => None,
         };
         let mut slot = match cell.as_deref() {

@@ -10,7 +10,8 @@ use std::task::{Context, Poll};
 
 use futures::channel::oneshot;
 
-use crate::{BoxFuture, Composer, Error};
+use crate::composer::HandlerInstance;
+use crate::{BoxFuture, Composer, Describe, Error, HandlerDescriptor, Instance};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -44,6 +45,8 @@ struct Entry {
     type_id: TypeId,
     typed: Arc<dyn Any + Send + Sync>,
     batcher: Arc<dyn DynBatcher>,
+    /// Set when the batcher is also a handler ([`Composer::batch_handler`]).
+    handler: Option<HandlerInstance>,
 }
 
 pub(crate) struct BatchState {
@@ -72,20 +75,48 @@ impl BatchState {
     }
 
     pub(crate) fn batcher<B: Batcher + Default>(&self) -> Option<Arc<B>> {
+        self.get_or_add::<B>(None)
+    }
+
+    /// Like `batcher`, but the batcher also handles callbacks sent through the batch.
+    pub(crate) fn batch_handler<B: Batcher + Describe + Default>(&self) -> Option<Arc<B>> {
+        self.get_or_add::<B>(Some(B::describe))
+    }
+
+    fn get_or_add<B: Batcher + Default>(
+        &self,
+        describe: Option<fn() -> HandlerDescriptor>,
+    ) -> Option<Arc<B>> {
         if self.completed.load(Ordering::Acquire) {
             return None;
         }
         let mut batchers = lock(&self.batchers);
-        if let Some(entry) = batchers.iter().find(|e| e.type_id == TypeId::of::<B>()) {
-            return entry.typed.clone().downcast::<B>().ok();
+        if let Some(entry) = batchers.iter_mut().find(|e| e.type_id == TypeId::of::<B>()) {
+            let batcher = entry.typed.clone().downcast::<B>().ok()?;
+            if let (None, Some(describe)) = (&entry.handler, describe) {
+                entry.handler = Some((Arc::new(describe()), Instance::of(batcher.clone())));
+            }
+            return Some(batcher);
         }
         let batcher = Arc::new(B::default());
         batchers.push(Entry {
             type_id: TypeId::of::<B>(),
             typed: batcher.clone(),
             batcher: batcher.clone(),
+            handler: describe.map(|describe| (Arc::new(describe()), Instance::of(batcher.clone()))),
         });
         Some(batcher)
+    }
+
+    /// The batchers that are also handlers; none once the batch completed.
+    pub(crate) fn handlers(&self) -> Vec<HandlerInstance> {
+        if self.completed.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        lock(&self.batchers)
+            .iter()
+            .filter_map(|e| e.handler.clone())
+            .collect()
     }
 
     fn close(&self) -> Vec<Arc<dyn DynBatcher>> {
@@ -220,6 +251,15 @@ impl Composer {
     /// it completed (Go's `GetBatch[B]`).
     pub fn batcher<B: Batcher + Default>(&self) -> Option<Arc<B>> {
         self.batch_state()?.batcher::<B>()
+    }
+
+    /// Like [`batcher`](Composer::batcher), but the batcher is also a handler (Go's
+    /// batchers that implement `Handle`): from now on, callbacks sent through the
+    /// batch (other than resolutions) are offered to its `#[handles]` methods first.
+    /// If it handles one (and the call isn't greedy), the registered handlers don't
+    /// see it. Outside a batch, callbacks go to the registered handlers as usual.
+    pub fn batch_handler<B: Batcher + Describe + Default>(&self) -> Option<Arc<B>> {
+        self.batch_state()?.batch_handler::<B>()
     }
 
     /// The current batch's `B` for work tagged `tag` (Go's `GetBatch[B](handler,

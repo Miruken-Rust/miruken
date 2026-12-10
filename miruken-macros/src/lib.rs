@@ -69,8 +69,7 @@ impl Errors {
 
 #[derive(Default)]
 struct HandlerOpts {
-    single: bool,
-    scoped: bool,
+    lifestyle: Option<LifestyleOpt>,
     no_constructor: bool,
     implements: Vec<Type>,
     filters: Vec<FilterArg>,
@@ -82,17 +81,11 @@ impl HandlerOpts {
         let items = Punctuated::<HandlerOpt, Token![,]>::parse_terminated(input)?;
         for item in items {
             match item {
-                HandlerOpt::Single(span) => {
-                    if opts.scoped {
+                HandlerOpt::Lifestyle(lifestyle, span) => {
+                    if opts.lifestyle.is_some() {
                         return Err(syn::Error::new(span, LIFESTYLE_CONFLICT));
                     }
-                    opts.single = true
-                }
-                HandlerOpt::Scoped(span) => {
-                    if opts.single {
-                        return Err(syn::Error::new(span, LIFESTYLE_CONFLICT));
-                    }
-                    opts.scoped = true
+                    opts.lifestyle = Some(lifestyle)
                 }
                 HandlerOpt::NoConstructor => opts.no_constructor = true,
                 HandlerOpt::Implements(tys) => opts.implements.extend(tys),
@@ -103,11 +96,29 @@ impl HandlerOpts {
     }
 }
 
-const LIFESTYLE_CONFLICT: &str = "`single` and `scoped` are mutually exclusive";
+const LIFESTYLE_CONFLICT: &str = "`single`, `scoped` and `rooted` are mutually exclusive";
+
+/// An explicit lifestyle option: `single`, `scoped` or `rooted`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LifestyleOpt {
+    Single,
+    Scoped,
+    Rooted,
+}
+
+impl LifestyleOpt {
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "single" => Some(LifestyleOpt::Single),
+            "scoped" => Some(LifestyleOpt::Scoped),
+            "rooted" => Some(LifestyleOpt::Rooted),
+            _ => None,
+        }
+    }
+}
 
 enum HandlerOpt {
-    Single(Span),
-    Scoped(Span),
+    Lifestyle(LifestyleOpt, Span),
     NoConstructor,
     Implements(Vec<Type>),
     Filter(Box<FilterArg>),
@@ -116,9 +127,11 @@ enum HandlerOpt {
 impl Parse for HandlerOpt {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let ident: Ident = input.parse()?;
-        match ident.to_string().as_str() {
-            "single" => Ok(HandlerOpt::Single(ident.span())),
-            "scoped" => Ok(HandlerOpt::Scoped(ident.span())),
+        let name = ident.to_string();
+        if let Some(lifestyle) = LifestyleOpt::parse(&name) {
+            return Ok(HandlerOpt::Lifestyle(lifestyle, ident.span()));
+        }
+        match name.as_str() {
             "no_constructor" => Ok(HandlerOpt::NoConstructor),
             "implements" => {
                 let content;
@@ -133,7 +146,7 @@ impl Parse for HandlerOpt {
             }
             _ => Err(syn::Error::new(
                 ident.span(),
-                "expected `single`, `scoped`, `no_constructor`, `implements(..)` or `filter(..)`",
+                "expected `single`, `scoped`, `rooted`, `no_constructor`, `implements(..)` or `filter(..)`",
             )),
         }
     }
@@ -216,8 +229,7 @@ impl FilterArg {
 struct BindingOpts {
     key: Option<LitStr>,
     named: Option<LitStr>,
-    single: bool,
-    scoped: bool,
+    lifestyle: Option<LifestyleOpt>,
     strict: bool,
     skip_filters: bool,
     /// `#[provides(any)]`: an open provider.
@@ -228,17 +240,15 @@ struct BindingOpts {
 
 impl BindingOpts {
     fn lifestyle(&self) -> Option<TokenStream2> {
-        lifestyle(self.single, self.scoped)
+        lifestyle(self.lifestyle)
     }
 }
 
-fn lifestyle(single: bool, scoped: bool) -> Option<TokenStream2> {
-    if single {
-        Some(quote!(.single()))
-    } else if scoped {
-        Some(quote!(.scoped()))
-    } else {
-        None
+fn lifestyle(lifestyle: Option<LifestyleOpt>) -> Option<TokenStream2> {
+    match lifestyle? {
+        LifestyleOpt::Single => Some(quote!(.single())),
+        LifestyleOpt::Scoped => Some(quote!(.scoped())),
+        LifestyleOpt::Rooted => Some(quote!(.rooted())),
     }
 }
 
@@ -258,11 +268,10 @@ fn parse_binding_opts(attr: &Attribute, allowed: &[&str]) -> syn::Result<Binding
         match name.as_str() {
             "key" => opts.key = Some(meta.value()?.parse()?),
             "named" => opts.named = Some(meta.value()?.parse()?),
-            "single" | "scoped" if opts.single || opts.scoped => {
+            "single" | "scoped" | "rooted" if opts.lifestyle.is_some() => {
                 return Err(meta.error(LIFESTYLE_CONFLICT))
             }
-            "single" => opts.single = true,
-            "scoped" => opts.scoped = true,
+            "single" | "scoped" | "rooted" => opts.lifestyle = LifestyleOpt::parse(&name),
             "strict" => opts.strict = true,
             "skip_filters" => opts.skip_filters = true,
             "any" => opts.open = true,
@@ -552,6 +561,7 @@ fn collect_method(f: &mut ImplItemFn) -> syn::Result<Option<MethodInfo>> {
                             "named",
                             "single",
                             "scoped",
+                            "rooted",
                             "strict",
                             "skip_filters",
                         ],
@@ -559,7 +569,7 @@ fn collect_method(f: &mut ImplItemFn) -> syn::Result<Option<MethodInfo>> {
                 })
                 .map(|o| opts = o),
             "constructor" => set_role(Role::Constructor)
-                .and_then(|_| parse_binding_opts(attr, &["single", "scoped"]))
+                .and_then(|_| parse_binding_opts(attr, &["single", "scoped", "rooted"]))
                 .map(|o| opts = o),
             "policy" => set_role(Role::Policy)
                 .and_then(|_| attr.parse_args::<PolicyAttr>())
@@ -1367,19 +1377,19 @@ fn gen_constructor(
                     ))
                 }
             };
-            if (opts.single || opts.scoped) && (c.opts.single || c.opts.scoped) {
+            if opts.lifestyle.is_some() && c.opts.lifestyle.is_some() {
                 return Err(syn::Error::new(
                     c.span,
                     "lifestyle given on both #[handler(..)] and #[constructor(..)]; keep one",
                 ));
             }
-            let lifestyle = lifestyle(opts.single || c.opts.single, opts.scoped || c.opts.scoped);
+            let lifestyle = lifestyle(opts.lifestyle.or(c.opts.lifestyle));
             (quote!(Self::#ident(#(#call),*) #await_), out_ty, lifestyle)
         }
         None => (
             quote_spanned!(self_ty.span()=> <Self as ::core::default::Default>::default()),
             syn::parse_quote!(Self),
-            lifestyle(opts.single, opts.scoped),
+            lifestyle(opts.lifestyle),
         ),
     };
     let mut cx = ConvCtx {

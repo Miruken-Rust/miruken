@@ -428,6 +428,41 @@ impl Codec<'_> {
         }
     }
 
+    /// An array of untyped values (Go's `[]any`): a plain array, or one wrapped as
+    /// `{"@type": "[]id", "@values": [..]}`. Elements with their own discriminator
+    /// decode as that type; the others as the wrapper's element type, if it names a
+    /// registered type other than `interface {}`, else as `decode_poly` does.
+    fn decode_many(&self, value: Value) -> Result<Vec<Instance>, Error> {
+        let (element, values) = match split_type_info(value)? {
+            (Some(id), values) => {
+                let element = id
+                    .strip_prefix("[]")
+                    .ok_or_else(|| malformed(format!("{id:?} is not an array type")))?;
+                let entry = match element {
+                    "interface {}" => None,
+                    _ => Some(
+                        self.registry
+                            .by_id
+                            .get(element)
+                            .ok_or_else(|| JsonError::UnknownTypeId(id.clone()))?,
+                    ),
+                };
+                (entry, values)
+            }
+            (None, values) => (None, values),
+        };
+        let Value::Array(items) = values else {
+            return Err(malformed(format!("expected an array, found {values}")));
+        };
+        items
+            .into_iter()
+            .map(|item| match element {
+                Some(entry) if !has_type_info(&item) => (entry.deserialize)(item, self),
+                _ => self.decode_poly(item),
+            })
+            .collect()
+    }
+
     fn encode_messages(&self, messages: &[Message]) -> Result<Value, Error> {
         messages
             .iter()
@@ -493,6 +528,13 @@ fn with_type_info(json: Value, info: &TypeFieldInfo) -> Value {
         }
         other => other,
     }
+}
+
+/// Whether `value` is an object with a type discriminator.
+fn has_type_info(value: &Value) -> bool {
+    value
+        .as_object()
+        .is_some_and(|fields| KNOWN_TYPE_FIELDS.iter().any(|f| fields.contains_key(*f)))
 }
 
 /// Removes a type discriminator: the id and the remaining value (`@values` unwrapped).
@@ -700,6 +742,24 @@ impl<'c> Json<'c> {
 
     pub async fn decode_reader_any(&self, reader: impl Read) -> Result<Instance, Error> {
         self.decode_slice_any(&read_all(reader)?).await
+    }
+
+    /// Decodes an array of untyped values (Go's `[]any`), each typed by its own
+    /// discriminator like [`decode_slice_any`](Json::decode_slice_any). Accepts a plain
+    /// array or a `{"@type": "[]id", "@values": [..]}` wrapper; elements without a
+    /// discriminator take the wrapper's element type when it is a registered one.
+    /// Anything other than an array fails with [`JsonError::Malformed`].
+    pub async fn decode_slice_many_any(&self, bytes: &[u8]) -> Result<Vec<Instance>, Error> {
+        let json: Value = serde_json::from_slice(bytes).map_err(serde_err)?;
+        let registry = self.require_registry().await?;
+        Codec {
+            registry: &registry,
+        }
+        .decode_many(json)
+    }
+
+    pub async fn decode_reader_many_any(&self, reader: impl Read) -> Result<Vec<Instance>, Error> {
+        self.decode_slice_many_any(&read_all(reader)?).await
     }
 
     /// Encodes an untyped value (registered types only), always with type info.

@@ -4,8 +4,11 @@ use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
+use crate::composer::HandlerInstance;
 use crate::rt::InstanceCell;
-use crate::{Callback, Composer, DepSpec, Dependency, Error, HandleResult, Instance, Key, Outcome};
+use crate::{
+    Callback, Composer, DepSpec, Dependency, Describe, Error, HandleResult, Instance, Key, Outcome,
+};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -17,6 +20,8 @@ type ScopedCache = HashMap<(usize, Key), InstanceCell>;
 pub(crate) struct Scope {
     parent: Option<Arc<Scope>>,
     values: Mutex<Vec<(Key, Instance)>>,
+    /// Handler instances added with [`Context::add_handler`].
+    handlers: Mutex<Vec<HandlerInstance>>,
     /// Scoped binding caches, keyed by binding address (bindings live as long as the
     /// registry, which every scope keeps alive through its composer) and requested key
     /// (one binding answers many keys when it is an open provider).
@@ -26,10 +31,11 @@ pub(crate) struct Scope {
 }
 
 impl Scope {
-    pub(crate) fn root() -> Arc<Scope> {
+    pub(crate) fn new_root() -> Arc<Scope> {
         Arc::new(Scope {
             parent: None,
             values: Mutex::new(Vec::new()),
+            handlers: Mutex::new(Vec::new()),
             cache: Mutex::new(HashMap::new()),
             children: Mutex::new(Vec::new()),
             ended: AtomicBool::new(false),
@@ -40,6 +46,7 @@ impl Scope {
         let child = Arc::new(Scope {
             parent: Some(self.clone()),
             values: Mutex::new(Vec::new()),
+            handlers: Mutex::new(Vec::new()),
             cache: Mutex::new(HashMap::new()),
             children: Mutex::new(Vec::new()),
             ended: AtomicBool::new(self.is_ended()),
@@ -48,6 +55,15 @@ impl Scope {
         children.retain(|c| c.strong_count() > 0);
         children.push(Arc::downgrade(&child));
         child
+    }
+
+    /// The top of this scope's chain (itself when it has no parent).
+    pub(crate) fn root(self: &Arc<Self>) -> Arc<Scope> {
+        let mut scope = self;
+        while let Some(parent) = &scope.parent {
+            scope = parent;
+        }
+        scope.clone()
     }
 
     pub(crate) fn is_ended(&self) -> bool {
@@ -89,6 +105,18 @@ impl Scope {
         None
     }
 
+    /// Handlers added to this scope and its ancestors, nearest scope first (in the
+    /// order they were added within a scope).
+    pub(crate) fn handlers(&self) -> Vec<HandlerInstance> {
+        let mut all = Vec::new();
+        let mut scope = Some(self);
+        while let Some(s) = scope {
+            all.extend(lock(&s.handlers).iter().cloned());
+            scope = s.parent.as_deref();
+        }
+        all
+    }
+
     /// Offers values stored in this scope and its ancestors (nearest first).
     pub(crate) fn provide_stored(&self, cb: &mut Callback<'_>, greedy: bool) -> HandleResult {
         let mut result = HandleResult::NotHandled;
@@ -125,8 +153,10 @@ impl Scope {
         }
         // Drop the instances outside the locks: their Drop impls may use the context.
         let values = std::mem::take(&mut *lock(&self.values));
+        let handlers = std::mem::take(&mut *lock(&self.handlers));
         let cache = std::mem::take(&mut *lock(&self.cache));
         drop(values);
+        drop(handlers);
         drop(cache);
     }
 }
@@ -141,10 +171,14 @@ impl Scope {
 /// - `scoped` instances (`#[handler(scoped)]`, `#[provides(scoped)]`,
 ///   `#[constructor(scoped)]`): one per context, shared by everything resolved
 ///   through it;
-/// - stored values ([`store`](Context::store)): visible to the context and its
+/// - stored values ([`store`](Context::store)) and added handlers
+///   ([`add_handler`](Context::add_handler)): visible to the context and its
 ///   descendants, never to its parent or siblings.
 ///
-/// Scoped instances and stored values are released when the context is
+/// `rooted` instances (`#[handler(rooted)]`, ..) are scoped too, but always cached in
+/// the root context, so every child shares the root's instance.
+///
+/// Scoped instances, stored values and added handlers are released when the context is
 /// [ended](Context::end) or its last clone is dropped. Ending a context also ends its
 /// descendants. A scoped instance that keeps its own `Context` alive is a reference
 /// cycle: call `end()` to break it.
@@ -182,6 +216,23 @@ impl Context {
     /// trait object.
     pub fn store_shared<T: ?Sized + Send + Sync + 'static>(&self, value: Arc<T>) {
         lock(&self.composer.scope().values).push((Key::of::<T>(), Instance::of(value)));
+    }
+
+    /// Adds a handler instance to this context (Go's `context.AddHandlers`). Its
+    /// `#[handles]`, `#[provides]` and other bindings answer callbacks sent through
+    /// this context and its descendants, never its parent or siblings, ahead of the
+    /// registered handlers. It is released when the context ends.
+    ///
+    /// A `single` that resolves a value from it fails with [`Error::Captive`], as for
+    /// stored values.
+    pub fn add_handler<T: Describe>(&self, handler: T) {
+        self.add_shared_handler(Arc::new(handler));
+    }
+
+    /// Like [`add_handler`](Context::add_handler) for a handler already in an `Arc`.
+    pub fn add_shared_handler<T: Describe>(&self, handler: Arc<T>) {
+        lock(&self.composer.scope().handlers)
+            .push((Arc::new(T::describe()), Instance::of(handler)));
     }
 
     /// Ends this context and its descendants: their scoped instances and stored

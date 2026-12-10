@@ -1,4 +1,4 @@
-//! Compile-fail tests for the `#[handler]` macro's receiver rules.
+//! Compile-fail tests for the `#[handler]` macro (receiver rules, lifestyle conflicts).
 
 #[test]
 fn ui() {

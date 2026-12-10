@@ -93,11 +93,11 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] C1 | Run the core under tokio | — |
 | [x] C2 | `Cascade::with_handler` | — |
 | [x] C3 | Batch tags | — |
-| [ ] C4 | Batchers that are also handlers | — |
-| [ ] C5 | Handlers added to a child context | — |
-| [ ] C6 | Rooted scoped lifestyle: core | — |
-| [ ] C7 | Rooted scoped lifestyle: macro option and tests | C6 |
-| [ ] C8 | Decode untyped json arrays into `Vec<Instance>` | — |
+| [x] C4 | Batchers that are also handlers | — |
+| [x] C5 | Handlers added to a child context | — |
+| [x] C6 | Rooted scoped lifestyle: core | — |
+| [x] C7 | Rooted scoped lifestyle: macro option and tests | C6 |
+| [x] C8 | Decode untyped json arrays into `Vec<Instance>` | — |
 | [ ] V1 | Validation adapter for the `validator` crate | — |
 | [ ] V2 | Validation adapter for the `garde` crate | — |
 | [ ] L1 | `logs`: tracing filter and feature | — |

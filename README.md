@@ -51,7 +51,7 @@ assert_eq!(reply, "Hello World");
 | Handles / provides, dependency injection, constructors, `#[init]` | Done |
 | Filters (handler, method, global; ordering, `required`, `skip_filters`) | Done |
 | Async (runtime-agnostic, `async fn` everywhere) | Done |
-| Lifestyles: transient, `single`, `scoped`; child contexts | Done |
+| Lifestyles: transient, `single`, `scoped`, `rooted`; child contexts, handlers added to a context | Done |
 | Open providers (`#[provides(any)]`) | Done |
 | Custom policies; built-in `Maps` and `Creates` | Done |
 | Effects and cascades | Done |
@@ -64,7 +64,7 @@ assert_eq!(reply, "Hello World");
 | `api`: mime parts, multipart | Not started (belongs with `http`) |
 | Outer packages: `api/http`, `security`, `config`, `logs` | Not started |
 
-There are 155 integration tests (one of them runs the compile-fail cases) and 10 doctests (2 more are `ignore`d illustrations). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 168 integration tests (one of them runs the compile-fail cases) and 10 doctests (2 more are `ignore`d illustrations). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -95,7 +95,7 @@ miruken-rs/
 │   │   │   ├── route.rs    Routed, Routes filter, pass-through, batch router
 │   │   │   └── json.rs     Json, TypeRegistry, Feature, surrogates (json feature)
 │   │   ├── error.rs        Error, HandleResult
-│   │   └── rt.rs           re-exports of futures' BoxFuture/block_on; the single/scoped instance cell
+│   │   └── rt.rs           re-exports of futures' BoxFuture/block_on; the single/scoped/rooted instance cell
 │   └── tests/              one file per feature area (see "Tests")
 └── miruken-macros/         the #[handler] proc-macro (syn 2 / quote)
 ```
@@ -134,11 +134,11 @@ annotated methods become bindings.
 | `#[creates]` | `_ *creates.It` | returns a new instance |
 | `#[validates(group = "..")]` | `it *validates.It, src *Src` | `&Src`, optional `it: &Validation` |
 | `#[policy(P, key = "..", group = "..")]` | a custom `miruken.Policy` | depends on `P`'s variance |
-| `#[constructor(single \| scoped)]` | `Constructor(...)` | associated fn returning `Self` (or `Result`/`Option`) |
+| `#[constructor(single \| scoped \| rooted)]` | `Constructor(...)` | associated fn returning `Self` (or `Result`/`Option`) |
 | `#[init]` | `Init(...)` | `&mut self`, runs after construction |
 | `#[filter(F, required, order = N)]`, `#[filter(instance = expr, ..)]`, `#[skip_filters]` | filter specs in the spec struct | on handles/provides/policy methods |
 
-Options on the impl block are `#[handler(single | scoped, no_constructor, implements(dyn Trait, ..), filter(F, ..))]`.
+Options on the impl block are `#[handler(single | scoped | rooted, no_constructor, implements(dyn Trait, ..), filter(F, ..))]`.
 
 **The `&self` receiver is optional** for `#[handles]`, `#[provides]` and the policy attributes
 (`#[maps]`, `#[creates]`, `#[validates]`, `#[policy]`). Take `&self` when the method needs the handler's
@@ -290,18 +290,30 @@ The core is async and doesn't depend on any particular runtime. Any handler, pro
 
 ```rust
 #[handler(scoped)] impl UnitOfWork {}              // one per context
+#[handler(rooted)] impl Settings {}                // one per context tree, kept in the root
 
 let root = Setup::new()...build();                 // the root Context is a scope too
 let request = root.child();                        // e.g. per HTTP request
 request.store(RequestId(7));                       // visible to this context and its descendants
 let log = request.require::<RequestLog>().await?;  // scoped, built from per-request data
-request.end();                                     // or drop it: releases scoped instances and stored values
+request.add_handler(TenantProvider("acme"));       // handlers for this context and its descendants
+request.end();                                     // or drop it: releases scoped instances, stored values and added handlers
 ```
 
-- Lifestyles are transient (the default), `scoped` (one per `Context`), and `single` (one per application).
-  `single` and `scoped` together is a compile error.
-- **Captive dependencies are rejected.** A `single` that depends on a scoped instance or a stored value,
-  even indirectly through a transient, fails with `Error::Captive` naming both types.
+- Lifestyles are transient (the default), `scoped` (one per `Context`), `rooted` (one per context tree,
+  Go's `context.Rooted`) and `single` (one per application). Any two of `single`, `scoped` and `rooted`
+  together is a compile error.
+- **Rooted** instances are cached in the root context, whichever child resolves them first, so every child
+  shares the root's instance. Ending a child keeps it; ending the root releases it. Write it as
+  `#[handler(rooted)]`, `#[provides(rooted)]` or `#[constructor(rooted)]`, or `Binding::rooted()` by hand.
+- **Handlers added to a context** (Go's `context.AddHandlers`): `ctx.add_handler(h)` or
+  `ctx.add_shared_handler(arc)` adds a `#[handler]` instance whose bindings answer callbacks sent through
+  that context and its descendants, never its parent or siblings. They are tried after stashed and stored
+  values and before the registered handlers, nearest context first, with the global filters applied. They
+  are released when the context ends.
+- **Captive dependencies are rejected.** A `single` that depends on a scoped or rooted instance, a stored
+  value or a value from a handler added to a context, even indirectly through a transient, fails with
+  `Error::Captive` naming both types.
 - Ending a context ends its descendants, and later calls on them fail. A child created from an ended
   context starts ended.
 
@@ -393,6 +405,11 @@ let confirmation = pending.await?;
 - `Batcher::complete` runs outside the batch when the closure ends. Every batcher completes even if one
   fails, and the batch then returns the first error.
 - `no_batch()` bypasses the batch.
+- **Batchers that are also handlers** (Go's batchers implementing `Handle`): `composer.batch_handler::<B>()`
+  works like `batcher::<B>()` for a `#[handler]` type `B` that is also a `Batcher`. From then on, callbacks
+  sent through the batch (except resolutions) are offered to `B`'s `#[handles]` methods before the
+  registered handlers; if `B` handles one and the call isn't greedy, nobody else sees it. Outside the batch,
+  or through `no_batch()`, the registered handlers answer as usual.
 - **Tags** (Go's `BatchTag`): `ctx.batch_tagged(["email"], |batch| ..)` batches only work whose tag is
   listed. A handler asks with `composer.batcher_tagged::<B>("email")`, which returns `None` when the batch
   has tags and the tag isn't one of them, so the handler handles the callback immediately. An untagged
@@ -476,6 +493,7 @@ Json::new(&ctx).to_writer(&team, &mut out).await?;         // trailing newline, 
 
 let team: TeamData = Json::new(&ctx).polymorphic().decode_slice(bytes).await?;
 let late: Instance = Json::new(&ctx).decode_slice_any(bytes).await?;  // type from "@type" (Go's api.Late)
+let items: Vec<Instance> = Json::new(&ctx).decode_slice_many_any(bytes).await?;  // Go's []any
 ```
 
 - This is a port of Go's `api/json` and `api/json/stdjson` on serde. Types derive `Serialize`/`Deserialize`;
@@ -488,7 +506,10 @@ let late: Instance = Json::new(&ctx).decode_slice_any(bytes).await?;  // type fr
   - objects get `"@type"` first;
   - arrays become `{"@type": "[]id", "@values": [..]}`;
   - primitives stay plain;
-  - decoding accepts `@type`/`$type` and `@values`/`$values`, and rejects unknown type ids.
+  - decoding accepts `@type`/`$type` and `@values`/`$values`, and rejects unknown type ids;
+  - `decode_slice_many_any` decodes an array of untyped values (Go's `[]any`), plain or wrapped as
+    `{"@type": "[]id", "@values": [..]}`. Each element is typed by its own discriminator; elements without
+    one take the wrapper's element type when it is registered, and otherwise stay `serde_json::Value`.
 - **The type registry** comes from `json::Feature`. `register::<T>(id)` also registers `Vec<T>` as
   `"[]id"`. Go's primitive ids (`int`, `int8`, `float64`, `string`, `[]string`, `interface {}`, ..) are
   built in.
@@ -520,11 +541,10 @@ let late: Instance = Json::new(&ctx).decode_slice_any(bytes).await?;  // type fr
 | Multiple return values `(T, *cascade.Messages)` | `Effects<T>` wrapper | tuples are already ordinary results |
 | `promise.Promise[T]` | `async fn` / `Future`; `Deferred<T>` for batching | native async |
 | `Batch` returns batcher completion results | `batch` returns the closure's value | simpler, typed |
-| Batchers as handlers | batchers are plain types fetched with `batcher::<B>()` | |
 | `effect.Async`, `effect.Group` | not ported | effects already run in order and are awaited |
 | `SetValidationOutcome` on the source | outcome returned (or carried in `Error::Validation`) | sources are shared references |
 | govalidator / play-validator adapters | not ported | `validator`/`garde` crates weren't available offline |
-| Rooted scopes; adding handlers to a child context | not ported; child contexts can only store values | |
+| `context.AddHandlers(handlers...)` | `ctx.add_handler(h)` / `add_shared_handler(arc)`, one `#[handler]` instance at a time | |
 | Constraints in general | `named` (callback-required) and `group` (binding-required) | covers the tested uses |
 | `api.Send(h, msg)` returns a value *or* a promise | `ctx.send(&msg)` is async; routed sends return `Deferred<Instance>` | Rust has no transparent promises |
 | `api.Post/Send/Publish(handler, ..)`, `api.StashPut(handler, ..)` free functions | methods: `ctx.post(..)`, `ctx.stash().put(..)` | methods are discoverable on the type |
@@ -535,7 +555,7 @@ let late: Instance = Json::new(&ctx).decode_slice_any(bytes).await?;  // type fr
 | Type ids from Go reflection (`test.TeamData`) | registered ids (`json::Feature::register`), else `std::any::type_name` | no runtime reflection |
 | `stdjson.CamelCase` (conjson transformers) | `Json::camel_case()` (also converts `snake_case` keys) | |
 | nil slices encode as `null` | empty `Vec`s encode as `[]` | |
-| decoding `[]any` into typed elements | not supported (decode an array untyped as `serde_json::Value`) | |
+| decoding `[]any` into typed elements | `Json::decode_slice_many_any` returns `Vec<Instance>` | `decode_slice_any` still returns a `serde_json::Value` for an untyped array |
 | mime parts, multipart, `Scheduler.New` | not ported | belong with `http` |
 
 ## Known limitations
@@ -543,6 +563,9 @@ let late: Instance = Json::new(&ctx).decode_slice_any(bytes).await?;  // type fr
 - Two concurrent tasks each building a `single` that depends on the other can deadlock. Cycle detection
   only covers one resolution chain. The sync version had the same problem with threads.
 - A scoped instance that holds its own `Context` creates a reference cycle. Call `end()` to break it.
+- A `rooted` instance may depend on a `scoped` instance or a stored value of the child that first resolved
+  it, which then lives as long as the root. Go refuses that combination; the port only rejects captives of
+  a `single`.
 - `Lazy<T>` is detached from the resolution chain, so the singles-can't-capture-scoped check doesn't apply
   to it.
 - Transient open providers registered by type may be constructed just to answer "not mine". Register them
@@ -568,19 +591,19 @@ let late: Instance = Json::new(&ctx).decode_slice_any(bytes).await?;  // type fr
 | `tests/provides.rs` (8) | providers, constructors, `#[init]`, lifestyles, fallible constructors, `implements(dyn Trait)`, named, cycle detection |
 | `tests/filters.rs` (6) | order, abort, `skip_filters` + `required`, `order = N`, unresolvable filters, handler and global filters |
 | `tests/async.rs` (7) | async methods everywhere, `Send` futures, async filters, `Lazy`, `single` across 8 threads, cancelled construction |
-| `tests/scoped.rs` (8) | per-context instances, stored values, per-request data, captive dependencies, `end()`/drop, `Context` injection |
+| `tests/scoped.rs` (15) | per-context instances, stored values, per-request data, captive dependencies, `end()`/drop, `Context` injection, the `rooted` lifestyle (by hand and with the macro, release with the root, captive), handlers added to a context (visibility, providers, nearest first, captive, release) |
 | `tests/open.rs` (8) | open providers: keys, combining, per-key `single`/`scoped`, many trait objects, type check, recursion, real cycles |
 | `tests/policies.rs` (7) | `Maps` (types and formats), `Creates`, custom contravariant/covariant policies, isolation, variance misuse |
 | `tests/effects.rs` (9) | port of Go's cascade test (reservations), publish, custom effects, skipping, failures, provider cascades, `Cascade::with_handler` |
-| `tests/batch.rs` (11) | port of Go's batch test, deferred results, failures, no batch after completion, await-inside guard, `no_batch`, batch tags |
+| `tests/batch.rs` (13) | port of Go's batch test, deferred results, failures, no batch after completion, await-inside guard, `no_batch`, batch tags, batchers that are also handlers |
 | `tests/validates.rs` (14) | port of Go's validates test: `Outcome` paths and formatting, groups, the filter, output validation |
 | `tests/api.rs` (25) | port of Go's api tests: post/send/publish (panics, publish to all), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes) |
-| `tests/json.rs` (21) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding) and the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes) |
+| `tests/json.rs` (22) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding, untyped arrays into `Vec<Instance>`) and the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes) |
 | `tests/tokio.rs` (5) | tokio multi-threaded runtime: handlers awaiting tokio timers, a `single` built once across 32 spawned tasks, batch `Deferred`s awaited after the batch, the await-inside-batch guard after the task may have moved threads, overlapping `concurrent` requests |
 | `tests/functions.rs` (8) | role attributes on free functions: handles with injection, provides with `single`, async, `#[maps]`, `#[validates]`, `#[filter]` stacking, calling the function through its type, discovery |
 | `tests/stateless.rs` (6) | methods without `&self`: handles, provides, `#[maps]` and `#[creates]`, async, and the same construction and `single` lifestyle behaviour as with `&self` |
 | `tests/discover.rs` (1) | link-time discovery |
-| `tests/ui.rs` (1) | `trybuild` compile-fail cases in `tests/ui/`: `#[init]` without a receiver, `&mut self` and `self` by value on `#[handles]` |
+| `tests/ui.rs` (1) | `trybuild` compile-fail cases in `tests/ui/`: `#[init]` without a receiver, `&mut self` and `self` by value on `#[handles]`, conflicting lifestyles |
 
 ---
 
@@ -661,9 +684,13 @@ detail in the source before relying on it for something subtle.
 
 1. **`Composer::handle(cb, greedy)`** (`composer.rs`):
    - fails with `Error::ContextEnded` if the context has ended;
-   - for `Provides` callbacks only, first tries the **stash** chain (`api/stash.rs`) and then the
+   - for callbacks other than `Provides`, inside a batch, first offers the callback to **batchers that are
+     handlers** (`Composer::batch_handler`), returning a handled result unless `greedy`;
+   - for `Provides` callbacks only, tries the **stash** chain (`api/stash.rs`) and then the
      context's **stored values** (`Context::store`), rejecting them with `Error::Captive` if a `single` is
      being built;
+   - then the **handlers added to the context** and its ancestors (`Context::add_handler`), nearest first
+     (values they provide are captive for a `single` too);
    - then calls the registry.
 2. **`Registry::handle`** (`setup.rs`) walks the registered entries **in registration order**: instances
    (`Setup::instance`/`shared`), types (`Setup::handler`) and raw `Handler`s (`Setup::raw`). It stops at the
@@ -680,14 +707,14 @@ detail in the source before relying on it for something subtle.
    2. For `Provides`:
       - open providers skip their own type and speculative loops;
       - otherwise `reentry` detects a cycle (`Error::Cycle`);
-      - a `Scoped` binding under a `single` gives `Error::Captive`;
+      - a `Scoped` or `Rooted` binding under a `single` gives `Error::Captive`;
       - the composer then **pushes a frame** (key, lifestyle, open flag) onto the resolution stack.
-   3. `Single`/`Scoped` bindings lock their `InstanceCell` (an async mutex) and return the cached outcome
-      if present. The lock is held while constructing.
+   3. `Single`/`Scoped`/`Rooted` bindings lock their `InstanceCell` (an async mutex) and return the cached
+      outcome if present. `Rooted` uses the root scope's cell (`Scope::root`). The lock is held while constructing.
    4. Filters are created: global and handler-level ones for every policy except `Provides`, plus the
       binding's own. `skip_filters` drops the non-required ones. They are sorted by `order`.
    5. `Next::pipe` runs the filters and then the generated binding closure.
-   6. Open-provider results are type-checked. A handled outcome is cached for `Single`/`Scoped`.
+   6. Open-provider results are type-checked. A handled outcome is cached for `Single`/`Scoped`/`Rooted`.
 
 ### Composer state
 
@@ -696,10 +723,11 @@ A `Composer` is cheap to clone. It carries:
 | Field | What it is |
 |---|---|
 | `handler` | the registry |
-| `scope` | the `Context`: stored values, scoped caches, child links |
+| `scope` | the `Context`: stored values, added handlers, scoped caches, child links |
 | `stack` | resolution frames, for cycle and captive detection |
 | `batch` | the active batch, if any |
 | `stash` | per-call stash frames |
+| `filters` | the registry's global filters, for batch handlers and handlers added to a context |
 
 - `push` (a new frame) keeps everything.
 - `detached()` clears only the stack; it is used for `Lazy` and the `Context` dependency.
@@ -814,7 +842,8 @@ The macro is in `miruken-macros/src/lib.rs`:
   value", use your own type, such as `struct Sent(Option<String>)`.
 - Messages must be `Send + Sync`, because handlers may hold them across `.await`.
 - **A `single` is cached per binding, and bindings are created by `describe()` at registration.** So a
-  singleton is per `Setup`/root context, not process-wide.
+  singleton is per `Setup`/root context, not process-wide. A handler added with `Context::add_handler`
+  gets its own `describe()`, so its `single` bindings are per added instance.
 - `Setup::discover()` registers **every** `#[handler]` type linked in, including the library's own
   (`api::Scheduler`, `api::PassThroughRouter`).
 - Open providers (`#[provides(any)]`) are offered every `Provides` key, so keep their checks cheap.
@@ -847,7 +876,7 @@ The macro is in `miruken-macros/src/lib.rs`:
 | `maps.Out[T](h, v, maps.To("fmt"))` | `ctx.map_to::<T>(&v, "fmt")` |
 | `FilterProvider` + `Filter` | `Filter` + `FilterSpec` |
 | `setup.Feature` / `Installer` | `Feature` trait + `Setup::install` |
-| `context.AddHandlers` / `Store` | `Context::store` (TASKS.md C5 adds handlers) |
+| `context.AddHandlers` / `Store` | `Context::add_handler` / `Context::store` |
 | `api.Post/Send/Publish(h, m)` | `ctx.post/send/publish(&m)` |
 | `either.Monad[error, any]` | `Result<Instance, Error>` (`api::Response`) |
 
@@ -1333,6 +1362,60 @@ other role attributes.
 - **Tests** (`tests/batch.rs`): an untagged batch gives the same batcher for any tag; a batch tagged
   `["email"]` batches `"email"` notifications but handles `"sms"` immediately; completion still runs and
   delivers only the tagged work.
+- **Verification:** `cargo fmt --all --check`, clippy `--workspace --all-features --all-targets -D warnings`,
+  `cargo test --workspace` with all features and with no default features, and `cargo doc --no-deps -p
+  miruken` (no warnings) all pass.
+
+### 25. C4–C8: batch handlers, context handlers, rooted lifestyle, untyped json arrays
+
+**Request:** TASKS.md C4 (batchers that are also handlers), C5 (handlers added to a child context), C6 and
+C7 (rooted scoped lifestyle: core, then macro option and tests) and C8 (decode untyped json arrays into
+`Vec<Instance>`).
+
+- **Global filters on the composer.** C4 and C5 dispatch handler instances outside the registry, and the
+  registry's global filters weren't reachable from `Composer`. `Setup::build` now shares them
+  (`Arc<[FilterSpec]>`) with the registry and the root composer (`Composer::filters`), so batch handlers
+  and context-added handlers get the same global filters as registered ones. `Composer::new` over a raw
+  handler has none. Both paths go through `Composer::dispatch_instances`, which mirrors `Registry::handle`
+  (registration order, stop at a failure, stop at the first handled result unless greedy).
+- **C4.** The batch `Entry` gained an optional `(Arc<HandlerDescriptor>, Instance)`.
+  `Composer::batch_handler::<B: Batcher + Describe + Default>()` stores `B::describe()`; a batcher first
+  fetched with `batcher::<B>()` gains the descriptor when `batch_handler` is called for it later.
+  `Composer::handle` offers non-`Provides` callbacks to these handlers first (cloned out of the batch mutex,
+  so no lock is held across `.await`). A failure or a non-greedy handled result returns at once; otherwise
+  the normal path continues. Go returns any handled result even when greedy; the port follows the task and
+  lets greedy calls reach the registered handlers too. Once the batch completes, the handlers no longer
+  apply.
+- **C5.** `Scope` gained `handlers`; `Context::add_handler` / `add_shared_handler` push
+  `(Arc::new(T::describe()), Instance::of(arc))`. `Composer::handle` dispatches the scope chain's handlers
+  (nearest scope first) after the stash and stored values and before the registry. A value they provide
+  to a `single` under construction is rejected with `Error::Captive { stored: true }`, like a stored
+  value, since it comes from a context. `Scope::end` drops them.
+- **C6.** `Lifestyle::Rooted` and `Binding::rooted()`. `Scope::root()` (the old constructor of that name
+  became `Scope::new_root()`) walks `parent` to the top, and `invoke` uses the root scope's cell for a
+  rooted binding. The captive rule treats rooted as scoped. Go also refuses a rooted instance that depends
+  on a non-rooted scoped one; that isn't ported and is listed under Known limitations.
+- **C7.** The macro's `single: bool, scoped: bool` pairs became one `Option<LifestyleOpt>` (`Single`,
+  `Scoped`, `Rooted`). `rooted` is accepted wherever `scoped` is (`#[handler(..)]`, `#[provides(..)]`,
+  `#[constructor(..)]`), and any two lifestyles give the one conflict error, now "`single`, `scoped` and
+  `rooted` are mutually exclusive". A trybuild case (`tests/ui/lifestyle_conflict.rs`) covers it.
+- **C8.** The task named `Json::from_slice_many_any`, but the decoding methods are `decode_slice_*`, so it
+  is `Json::decode_slice_many_any` (async, like `decode_slice_any`) plus `decode_reader_many_any`. It accepts
+  a plain array or a `{"@type": "[]id", "@values": [..]}` wrapper. Elements with their own discriminator use
+  `decode_poly`. The others take the wrapper's element type when it is registered (Go's `[]test.TeamData`),
+  or decode as `decode_poly` does for `[]interface {}`. A wrapper id that isn't `[]..` or a non-array is
+  `JsonError::Malformed`, and an unknown element id is `JsonError::UnknownTypeId`.
+- **Tests:**
+  - `tests/scoped.rs` (+7): a hand-written `Describe` with `.rooted()`; `#[handler(rooted)]`,
+    `#[constructor(rooted)]` and `#[provides(rooted)]` shared by children and the root; release with the
+    root but not with a child; a `single` capturing a rooted instance; context-added handlers visible to the
+    child and grandchild but not the root or a sibling; context-added providers feeding a registered type,
+    nearest first, and captive for a `single`; release on `end()`.
+  - `tests/batch.rs` (+2): a `#[handler]` batcher answering requests inside a batch after `batch_handler`,
+    the registered handler before that and outside the batch; a plain batcher becoming a handler,
+    `no_batch`, greedy commands.
+  - `tests/json.rs` (+1): `[{"@type":"test.TeamData",..},"text",5]`, the wrapped forms and the errors.
+- The Status line's test count was stale (155, actually 158); it is now 168.
 - **Verification:** `cargo fmt --all --check`, clippy `--workspace --all-features --all-targets -D warnings`,
   `cargo test --workspace` with all features and with no default features, and `cargo doc --no-deps -p
   miruken` (no warnings) all pass.

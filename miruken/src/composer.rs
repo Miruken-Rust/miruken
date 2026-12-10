@@ -6,13 +6,18 @@ use std::sync::Arc;
 
 use crate::api::stash::{Lookup, StashFrame};
 use crate::batch::BatchState;
+use crate::binding::Source;
 use crate::context::Scope;
 use std::marker::PhantomData;
 
 use crate::{
-    BoxFuture, Callback, Creates, Error, HandleResult, Instance, Key, Lifestyle, Maps, Policy,
-    PolicyRef, Provides, Variance,
+    BoxFuture, Callback, Creates, Error, FilterSpec, HandleResult, HandlerDescriptor, Instance,
+    Key, Lifestyle, Maps, Policy, PolicyRef, Provides, Variance,
 };
+
+/// A handler instance with its descriptor, dispatched outside the registry: a batcher
+/// that is also a handler, or a handler added to a context.
+pub(crate) type HandlerInstance = (Arc<HandlerDescriptor>, Instance);
 
 /// Anything that can accept callbacks. Implement it directly for a hand-written
 /// handler (Go's `Handle(callback, greedy, composer)` method).
@@ -103,6 +108,9 @@ pub struct Composer {
     stack: Option<Arc<Frame>>,
     batch: Option<Arc<BatchState>>,
     stash: Option<Arc<StashFrame>>,
+    /// The registry's global filters ([`Setup::filter`](crate::Setup::filter)), also
+    /// applied to batch handlers and handlers added to a context.
+    filters: Arc<[FilterSpec]>,
 }
 
 impl Composer {
@@ -110,11 +118,17 @@ impl Composer {
     pub fn new(handler: impl Handler) -> Self {
         Composer {
             handler: Arc::new(handler),
-            scope: Scope::root(),
+            scope: Scope::new_root(),
             stack: None,
             batch: None,
             stash: None,
+            filters: Arc::from([]),
         }
+    }
+
+    /// This composer with the registry's global filters.
+    pub(crate) fn with_filters(self, filters: Arc<[FilterSpec]>) -> Composer {
+        Composer { filters, ..self }
     }
 
     pub async fn handle(&self, cb: &mut Callback<'_>, greedy: bool) -> HandleResult {
@@ -124,7 +138,19 @@ impl Composer {
             });
         }
         let mut result = HandleResult::NotHandled;
-        if cb.policy().is::<Provides>() {
+        let provides = cb.policy().is::<Provides>();
+        // Batchers that are also handlers see callbacks first (Go's `batchHandler.Handle`).
+        if !provides {
+            if let Some(handlers) = self.batch.as_ref().map(|b| b.handlers()) {
+                if !handlers.is_empty() {
+                    result = self.dispatch_instances(&handlers, cb, greedy).await;
+                    if result.is_failed() || (result.is_handled() && !greedy) {
+                        return result;
+                    }
+                }
+            }
+        }
+        if provides {
             result = match StashFrame::lookup(self.stash.as_deref(), cb.key()) {
                 // A stash value (Composer::stash) wins; a hidden one also hides the context.
                 Lookup::Found(instance) if cb.name_constraint().is_none() => {
@@ -150,7 +176,45 @@ impl Composer {
                 }
             }
         }
+        // Handlers added to this context or an ancestor (Go's `context.AddHandlers`).
+        let added = self.scope.handlers();
+        if !added.is_empty() {
+            let r = self.dispatch_instances(&added, cb, greedy).await;
+            if provides && r.is_handled() {
+                if let Some(single) = self.single_ancestor() {
+                    return HandleResult::Failed(Error::Captive {
+                        dependency: cb.key().to_string(),
+                        single: single.to_string(),
+                        stored: true,
+                    });
+                }
+            }
+            result = result.or(r);
+            if result.is_failed() || (result.is_handled() && !greedy) {
+                return result;
+            }
+        }
         result.or(self.handler.dyn_handle(cb, greedy, self).await)
+    }
+
+    /// Offers `cb` to handler instances in order, like the registry does.
+    async fn dispatch_instances(
+        &self,
+        handlers: &[HandlerInstance],
+        cb: &mut Callback<'_>,
+        greedy: bool,
+    ) -> HandleResult {
+        let mut result = HandleResult::NotHandled;
+        for (descriptor, instance) in handlers {
+            if result.is_failed() || (result.is_handled() && !greedy) {
+                break;
+            }
+            let source = Source::Instance(instance.clone());
+            let r: BoxFuture<'_, HandleResult> =
+                Box::pin(descriptor.dispatch(&source, cb, greedy, self, &self.filters));
+            result = result.or(r.await);
+        }
+        result
     }
 
     /// Sends a command to the first handler that accepts it.
@@ -382,6 +446,7 @@ impl Composer {
             scope: self.scope.clone(),
             batch: self.batch.clone(),
             stash: self.stash.clone(),
+            filters: self.filters.clone(),
             stack: Some(Arc::new(Frame {
                 key,
                 lifestyle,
@@ -404,6 +469,7 @@ impl Composer {
             stack: None,
             batch: self.batch.clone(),
             stash: self.stash.clone(),
+            filters: self.filters.clone(),
         }
     }
 

@@ -1,0 +1,11 @@
+error: `single`, `scoped` and `rooted` are mutually exclusive
+ --> tests/ui/lifestyle_conflict.rs:6:19
+  |
+6 | #[handler(scoped, rooted)]
+  |                   ^^^^^^
+
+error: `single`, `scoped` and `rooted` are mutually exclusive
+  --> tests/ui/lifestyle_conflict.rs:13:24
+   |
+13 |     #[provides(single, rooted)]
+   |                        ^^^^^^
