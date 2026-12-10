@@ -1,0 +1,5 @@
+error: an open provider returns `Instance` or `Vec<Instance>` (optionally in Option / Result)
+ --> tests/ui/open_provider_wrong_return.rs:8:35
+  |
+8 |     fn make(&self, _key: &Key) -> u32 {
+  |                                   ^^^

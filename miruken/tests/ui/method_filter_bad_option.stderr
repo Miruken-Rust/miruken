@@ -1,0 +1,5 @@
+error: expected `required` or `order = N`
+  --> tests/ui/method_filter_bad_option.rs:10:19
+   |
+10 |     #[filter(Log, bogus)]
+   |                   ^^^^^

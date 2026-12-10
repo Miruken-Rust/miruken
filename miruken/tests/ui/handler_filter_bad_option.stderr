@@ -1,0 +1,5 @@
+error: expected `required` or `order = N`
+ --> tests/ui/handler_filter_bad_option.rs:6:39
+  |
+6 | #[handler(no_constructor, filter(Log, bogus))]
+  |                                       ^^^^^

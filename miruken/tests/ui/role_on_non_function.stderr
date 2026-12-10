@@ -1,0 +1,5 @@
+error: #[handles] applies to a free function, or to a method of an impl block marked #[handler]
+ --> tests/ui/role_on_non_function.rs:4:1
+  |
+4 | struct NotAFunction;
+  | ^^^^^^

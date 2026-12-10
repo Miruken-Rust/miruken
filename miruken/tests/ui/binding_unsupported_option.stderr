@@ -1,0 +1,5 @@
+error: unsupported option; expected one of: skip_filters
+ --> tests/ui/binding_unsupported_option.rs:8:15
+  |
+8 |     #[handles(bogus)]
+  |               ^^^^^
