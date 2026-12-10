@@ -98,8 +98,8 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] C6 | Rooted scoped lifestyle: core | — |
 | [x] C7 | Rooted scoped lifestyle: macro option and tests | C6 |
 | [x] C8 | Decode untyped json arrays into `Vec<Instance>` | — |
-| [ ] V1 | Validation adapter for the `validator` crate | — |
-| [ ] V2 | Validation adapter for the `garde` crate | — |
+| [x] V1 | Validation adapter for the `validator` crate | — |
+| [x] V2 | Validation adapter for the `garde` crate | — |
 | [ ] L1 | `logs`: tracing filter and feature | — |
 | [ ] L2 | `logs`: tests | L1 |
 | [ ] G1 | `config`: provider trait, `Load<T>` dependency, feature | — |
@@ -351,7 +351,7 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
   handler's own `tracing::info!` calls nest inside the span.
 - **Read first:**
   - `miruken/src/filter.rs` (`Filter`, `HandleContext`, `Next`, `FilterSpec::instance`);
-  - `miruken/src/validates.rs` (`Required`, a filter shipped as a `Feature`-style helper);
+  - `miruken/src/validates/mod.rs` (`Required`, a filter shipped as a `Feature`-style helper);
   - `miruken/src/setup.rs` (`Feature`, `filter_spec`).
   - Go: `logs/filter.go`, `logs/feature.go`.
 - **Steps:**
@@ -490,7 +490,7 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
   `!require_policy` when no handler answers.
 - **Read first:**
   - `miruken/src/policy.rs` (defining a `Policy`, `PolicyCall`);
-  - `miruken/src/validates.rs` (a policy plus `Composer` methods plus a callback attachment);
+  - `miruken/src/validates/mod.rs` (a policy plus `Composer` methods plus a callback attachment);
   - README → Guide → Custom policies.
 - **Design:**
   - `pub struct Authorizes;` with `Contravariant` variance.
@@ -519,7 +519,7 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
     - The subject must have every principal listed on the filter (`Required::principals([Role::new(..)])`).
     - Then call `composer.authorize(input)`. Access is denied unless it returns `true`.
     - The input is erased (`ctx.callback.input_any()`), so you need an erased variant of `authorize`
-      taking `(Key, &dyn Any)`. Use `Callback::with_input_any`, as `validates.rs` does.
+      taking `(Key, &dyn Any)`. Use `Callback::with_input_any`, as `validates/mod.rs` does.
   - `security::filter()` returns a `FilterSpec` for global use.
 - **Tests:**
   - a command is denied without a policy grant;

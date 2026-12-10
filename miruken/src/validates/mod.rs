@@ -1,6 +1,11 @@
 //! Validation (Go's `validates` package): a [`Validates`] policy, structured
 //! [`Outcome`]s, validation groups, and a [`filter`] that rejects invalid commands.
 //!
+//! Types that derive their rules can be validated too: the `validator` module (feature
+//! `validator`) adapts the `validator` crate and the `garde` module (feature `garde`)
+//! the `garde` crate. Register the adapter per type, e.g.
+//! `Setup::new().install(validates::validator::register::<Player>())`.
+//!
 //! ```
 //! use miruken::{block_on, handler, Setup};
 //! use miruken::validates::{self, Validation};
@@ -36,6 +41,11 @@
 //! assert_eq!(outcome.fields(), ["Age", "FirstName"]);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+
+#[cfg(feature = "garde")]
+pub mod garde;
+#[cfg(feature = "validator")]
+pub mod validator;
 
 use std::any::Any;
 use std::borrow::Cow;

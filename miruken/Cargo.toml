@@ -12,6 +12,10 @@ default = ["discover", "json"]
 discover = ["dep:inventory"]
 # JSON mapping for the api package (Go's api/json + api/json/stdjson), on serde_json.
 json = ["dep:serde", "dep:serde_json"]
+# Validation adapter for types that `#[derive(validator::Validate)]`.
+validator = ["dep:validator"]
+# Validation adapter for types that `#[derive(garde::Validate)]`.
+garde = ["dep:garde"]
 
 [dependencies]
 miruken-macros = { path = "../miruken-macros" }
@@ -19,6 +23,8 @@ futures = { version = "0.3", default-features = false, features = ["std", "execu
 inventory = { version = "0.3", optional = true }
 serde = { version = "1.0.197", features = ["derive"], optional = true }
 serde_json = { version = "1.0.114", features = ["preserve_order"], optional = true }
+validator = { version = "0.21", optional = true, features = ["derive"] }
+garde = { version = "0.23", optional = true, features = ["derive"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

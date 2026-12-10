@@ -56,7 +56,7 @@ assert_eq!(reply, "Hello World");
 | Custom policies; built-in `Maps` and `Creates` | Done |
 | Effects and cascades | Done |
 | Batching | Done |
-| Validation (`validates`) | Done |
+| Validation (`validates`); adapters for the `validator` and `garde` crates | Done (`validator`, `garde` features) |
 | Role attributes on free functions (`#[handles]`, `#[provides]`, `#[maps]`, `#[validates]`, ..) | Done |
 | Link-time discovery (Go's `go:generate miruken`) | Done (`discover` feature) |
 | `api`: messaging, stash, scheduling, routing | Done |
@@ -64,7 +64,7 @@ assert_eq!(reply, "Hello World");
 | `api`: mime parts, multipart | Not started (belongs with `http`) |
 | Outer packages: `api/http`, `security`, `config`, `logs` | Not started |
 
-There are 168 integration tests (one of them runs the compile-fail cases) and 10 doctests (2 more are `ignore`d illustrations). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 178 integration tests (168 with the default features; one of them runs the compile-fail cases) and 12 doctests (10 with the default features; 2 more are `ignore`d illustrations). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -87,7 +87,10 @@ miruken-rs/
 │   │   ├── setup.rs        Setup builder, Registry
 │   │   ├── effect.rs       Effect, Effects<T>, Cascade
 │   │   ├── batch.rs        Composer::batch, Batcher, Deferred/Fulfill
-│   │   ├── validates.rs    Validates policy, Validation, Outcome, filter
+│   │   ├── validates/      Go's validates package
+│   │   │   ├── mod.rs      Validates policy, Validation, Outcome, filter
+│   │   │   ├── validator.rs adapter for the validator crate (validator feature)
+│   │   │   └── garde.rs    adapter for the garde crate (garde feature)
 │   │   ├── api/            messaging (Go's api package)
 │   │   │   ├── mod.rs      Message, post/send/publish, Feature, Panicked
 │   │   │   ├── stash.rs    per-call stash
@@ -106,6 +109,7 @@ Dependencies:
   panic catching, an async mutex and one-shot channels;
 - `inventory` (optional, default `discover` feature);
 - `serde` and `serde_json` with `preserve_order` (optional, default `json` feature);
+- `validator` 0.21 and `garde` 0.23 (optional, `validator` and `garde` features);
 - `tokio` as a dev-dependency only, for the tests in `tests/tokio.rs`.
 
 There is no dependency on a particular async runtime.
@@ -443,6 +447,32 @@ Setup::new()....filter_spec(validates::filter()).build();            // or filte
 - The filter validates each command's input before the handler runs, and with `filter_output()` the result
   as well. If validation fails, the request fails with `Error::Validation(outcome)`.
 
+**Derived rules (`validator` and `garde` features).** Types that `#[derive(validator::Validate)]` or
+`#[derive(garde::Validate)]` can be validated by registering an adapter per type (Rust can't discover the
+trait at runtime):
+
+```rust
+#[derive(validator::Validate)]
+struct Order {
+    #[validate(length(min = 1))] name: String,
+    #[validate(nested)] address: Address,
+    #[validate(nested)] lines: Vec<Line>,
+}
+
+Setup::new()
+    .install(validates::validator::register::<Order>()) // or validates::garde::register::<T>()
+    .filter_spec(validates::filter())
+    .build();
+```
+
+- The adapter is a raw `Handler` under the `Validates` policy, so it runs alongside `#[validates]` methods
+  for the same type and with `ctx.validate`, `validate_groups` (it has no group, so it always runs) and the
+  filter.
+- Errors land at their paths: `name`, `address.city`, `lines[1].quantity`. `validator` errors use their
+  `message`, falling back to their `code` (`length`, `range`, ..); struct-level (`schema`) errors are
+  recorded on the struct itself (`""` at the top level). `garde` errors use garde's message and path.
+- `garde` types are validated with `T::Context::default()`.
+
 ### The `api` package: messaging, stash, scheduling, routing
 
 ```rust
@@ -543,7 +573,7 @@ let items: Vec<Instance> = Json::new(&ctx).decode_slice_many_any(bytes).await?; 
 | `Batch` returns batcher completion results | `batch` returns the closure's value | simpler, typed |
 | `effect.Async`, `effect.Group` | not ported | effects already run in order and are awaited |
 | `SetValidationOutcome` on the source | outcome returned (or carried in `Error::Validation`) | sources are shared references |
-| govalidator / play-validator adapters | not ported | `validator`/`garde` crates weren't available offline |
+| govalidator / play-validator adapters | `validates::validator` and `validates::garde` adapters (features), registered per type | Rust's validation crates are `validator` and `garde`; traits can't be detected at runtime |
 | `context.AddHandlers(handlers...)` | `ctx.add_handler(h)` / `add_shared_handler(arc)`, one `#[handler]` instance at a time | |
 | Constraints in general | `named` (callback-required) and `group` (binding-required) | covers the tested uses |
 | `api.Send(h, msg)` returns a value *or* a promise | `ctx.send(&msg)` is async; routed sends return `Deferred<Instance>` | Rust has no transparent promises |
@@ -597,6 +627,8 @@ let items: Vec<Instance> = Json::new(&ctx).decode_slice_many_any(bytes).await?; 
 | `tests/effects.rs` (9) | port of Go's cascade test (reservations), publish, custom effects, skipping, failures, provider cascades, `Cascade::with_handler` |
 | `tests/batch.rs` (13) | port of Go's batch test, deferred results, failures, no batch after completion, await-inside guard, `no_batch`, batch tags, batchers that are also handlers |
 | `tests/validates.rs` (14) | port of Go's validates test: `Outcome` paths and formatting, groups, the filter, output validation |
+| `tests/validates_validator.rs` (5) | `validator` adapter (feature): field, nested and list paths, message/code, alongside `#[validates]`, other types ignored, the filter |
+| `tests/validates_garde.rs` (5) | `garde` adapter (feature): the same cases as `validates_validator.rs` |
 | `tests/api.rs` (25) | port of Go's api tests: post/send/publish (panics, publish to all), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes) |
 | `tests/json.rs` (22) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding, untyped arrays into `Vec<Instance>`) and the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes) |
 | `tests/tokio.rs` (5) | tokio multi-threaded runtime: handlers awaiting tokio timers, a `single` built once across 32 spawned tasks, batch `Deferred`s awaited after the batch, the await-inside-batch guard after the task may have moved threads, overlapping `concurrent` requests |
@@ -673,7 +705,7 @@ detail in the source before relying on it for something subtle.
 | add a dependency (parameter) type | `dependency.rs` (`Dependency`, `DepSpec`, `Lazy` as a model) |
 | add a lifestyle or change caching | `binding.rs` (`Lifestyle`, invoke), `context.rs` (`Scope::cell`), `rt.rs` (`InstanceCell`) |
 | add a policy or `Composer` call shape | `policy.rs` (`Policy`, `Variance`, `PolicyRef`), `composer.rs` (`PolicyCall`) |
-| add a filter | `filter.rs` (`Filter`, `DynFilter`, `FilterSpec`); `validates.rs` (`Required`) and `api/route.rs` (`Routes`) as models |
+| add a filter | `filter.rs` (`Filter`, `DynFilter`, `FilterSpec`); `validates/mod.rs` (`Required`) and `api/route.rs` (`Routes`) as models |
 | add an error | `error.rs` (`Error` + `Display` + `source`) |
 | add a feature module | `setup.rs` (`Feature`), `api/json.rs` (`Feature` + `JsonTypes`) as a model, `Cargo.toml` `[features]` |
 | change attributes or generated code | `miruken-macros/src/lib.rs` |
@@ -800,7 +832,7 @@ The macro is in `miruken-macros/src/lib.rs`:
   To add one, put its name in `METHOD_ATTRS` and in `collect_method`'s match, then in the `role_attribute!`
   list and the `pub use miruken_macros::{..}` line in `lib.rs`, so it also works on free functions.
 - **A `Composer` method in a feature module:** write an inherent `impl Composer { .. }` block in that
-  module. That's allowed within the same crate; see `api/mod.rs`, `validates.rs` and `batch.rs`.
+  module. That's allowed within the same crate; see `api/mod.rs`, `validates/mod.rs` and `batch.rs`.
 - **A shared service for a feature:** register it with `Setup::instance` as a `#[handler(no_constructor)]`
   type with a `#[provides] fn x(&self) -> Arc<X>`, as `api/json.rs` (`JsonTypes`) does. Wrap it in a
   `Feature` whose `install` adds it, plus any handlers and filters. A feature can install another
@@ -815,7 +847,7 @@ The macro is in `miruken-macros/src/lib.rs`:
 - **Erased dispatch** (sending a value whose type is only known at runtime): use
   `Callback::with_input_any(PolicyRef::of::<P>(), key, &dyn Any)`. Add `.attach(&ctx)` to pass context to
   methods, and `.group(..)` to select grouped bindings. Then call `composer.dispatch_callback(cb,
-  greedy)`, which is `pub(crate)`, or `composer.handle(&mut cb, greedy)`. See `validates.rs` (`run`) and
+  greedy)`, which is `pub(crate)`, or `composer.handle(&mut cb, greedy)`. See `validates/mod.rs` (`run`) and
   `api/mod.rs` (`dispatch`).
 - **Trait objects of a user trait:** keep the public trait `async fn`-shaped
   (`-> impl Future<Output = ..> + Send`). Add a private `Dyn*` twin with a blanket impl that boxes, as
@@ -1419,6 +1451,35 @@ C7 (rooted scoped lifestyle: core, then macro option and tests) and C8 (decode u
 - **Verification:** `cargo fmt --all --check`, clippy `--workspace --all-features --all-targets -D warnings`,
   `cargo test --workspace` with all features and with no default features, and `cargo doc --no-deps -p
   miruken` (no warnings) all pass.
+
+### 26. V1–V2: validation adapters for `validator` and `garde`
+
+**Request:** TASKS.md V1 (validation adapter for the `validator` crate) and V2 (validation adapter for the
+`garde` crate).
+
+- `validates.rs` became `validates/mod.rs` with `validator.rs` and `garde.rs` submodules, gated by the new
+  `validator` (`validator` 0.21 with `derive`) and `garde` (`garde` 0.23 with `derive`) features.
+- **Shape.** `ValidatorAdapter<T>` / `GardeAdapter<T>` (`PhantomData<fn() -> T>`, so they are `Send + Sync`
+  whatever `T` is) implement `Handler`: under `Validates`, when the input is a `T` and the callback carries a
+  `Validation` attachment, they run the crate's `validate()` and add each error to the outcome, then return
+  `Handled`. Go's govalidator adapter returns `HandledAndStop` on failure; here other validators still run, so
+  `#[validates]` methods and the adapter both report. The adapters also implement `Feature` (installing
+  themselves with `Setup::raw`), and `validates::{validator,garde}::register::<T>()` returns them, so setup
+  reads `.install(validates::validator::register::<T>())`.
+- **Paths.** `validator` nests `ValidationErrorsKind::{Field, Struct, List}`; the adapter walks it, joining
+  `parent.field` and `field[i]`, and maps the `__all__` key (struct-level `schema` errors) to the parent path.
+  Messages fall back to the error `code`. `garde`'s `Path` already displays as `a.b[0].c`, which
+  `Outcome::add_error` parses, so the garde adapter just stringifies it. garde types need
+  `T::Context: Default`.
+- **Naming.** The submodules are called `validator` and `garde`, the same as the crates, so they refer to the
+  crates as `::validator` / `::garde`.
+- **Tests:** `tests/validates_validator.rs` and `tests/validates_garde.rs` (5 each, `#![cfg(feature = ..)]`):
+  valid values; `name`, `address.city` and `lines[1].quantity` errors (and none at `lines[0]`); running
+  alongside a `#[validates]` method; other types ignored; the filter accepting a valid command and rejecting
+  an invalid one with `Error::Validation`. Each module has a doctest.
+- **Verification:** `cargo fmt --all --check`, clippy `--workspace --all-features --all-targets -D warnings`,
+  `cargo test --workspace` with all features and with no default features, and `cargo doc --no-deps -p
+  miruken` (no warnings; also with `--all-features`) all pass.
 
 ### Possible next steps
 
