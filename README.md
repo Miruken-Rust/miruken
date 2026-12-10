@@ -491,6 +491,26 @@ let late: Instance = Json::new(&ctx).decode_slice_any(bytes).await?;  // type fr
 
 ---
 
+## Development
+
+Before committing, code must pass the same checks CI runs:
+
+```
+cargo fmt --all --check
+cargo clippy --workspace --all-features --all-targets -- -D warnings
+cargo test --workspace --all-features
+```
+
+A pre-commit hook rejects unformatted code. Enable it once per clone:
+
+```
+git config core.hooksPath .githooks
+```
+
+Fix formatting with `cargo fmt --all`. `git commit --no-verify` skips the hook.
+
+---
+
 ## Development log
 
 This port was built in one conversation. The notes below record what was asked, what was decided, and

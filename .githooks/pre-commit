@@ -1,0 +1,6 @@
+#!/bin/sh
+# Refuses a commit when the code is not formatted with rustfmt (CI checks this too).
+if ! cargo fmt --all --check >/dev/null 2>&1; then
+    echo "pre-commit: code is not formatted. Run: cargo fmt --all" >&2
+    exit 1
+fi
