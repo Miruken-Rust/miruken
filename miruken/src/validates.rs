@@ -1,0 +1,363 @@
+//! Validation (Go's `validates` package): a [`Validates`] policy, structured
+//! [`Outcome`]s, validation groups, and a [`filter`] that rejects invalid commands.
+//!
+//! ```
+//! use miruken::{block_on, handler, Setup};
+//! use miruken::validates::{self, Validation};
+//!
+//! struct Player { first_name: String, age: u32 }
+//!
+//! #[derive(Default)]
+//! struct PlayerValidator;
+//!
+//! #[handler]
+//! impl PlayerValidator {
+//!     #[validates]
+//!     fn must_have_name(&self, player: &Player, it: &Validation) {
+//!         if player.first_name.is_empty() {
+//!             it.add_error("FirstName", "\"First Name\" is required");
+//!         }
+//!     }
+//!
+//!     /// Runs only when the "Recreational" group is requested.
+//!     #[validates(group = "Recreational")]
+//!     fn ten_or_under(&self, player: &Player, it: &Validation) {
+//!         if player.age > 10 {
+//!             it.add_error("Age", "player must be 10 years old or younger");
+//!         }
+//!     }
+//! }
+//!
+//! let ctx = Setup::new().handler::<PlayerValidator>().build();
+//! let player = Player { first_name: "".into(), age: 12 };
+//! let outcome = block_on(ctx.validate(&player))?;
+//! assert_eq!(outcome.to_string(), r#"FirstName: "First Name" is required"#);
+//! let outcome = block_on(ctx.validate_groups(&player, ["Recreational"]))?;
+//! assert_eq!(outcome.fields(), ["Age", "FirstName"]);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+
+use std::any::Any;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::{Mutex, MutexGuard};
+
+use crate::{
+    BoxFuture, Callback, Composer, Error, Filter, FilterSpec, HandleContext, Handles, Key, Next,
+    Outcome as BindingOutcome, Policy, PolicyRef, Variance,
+};
+
+/// The validation policy (Go's `validates.It`): contravariant on the validated
+/// source; every matching validator runs. Methods: `#[validates]`.
+pub struct Validates;
+
+impl Policy for Validates {
+    const VARIANCE: Variance = Variance::Contravariant;
+}
+
+/// Requests every validation group.
+pub const ALL_GROUPS: &str = "*";
+
+/// Order of the validation [`filter`]: before filters with the default order.
+pub const FILTER_ORDER: i32 = 1_000;
+
+/// The validation in progress, given to `#[validates]` methods as a `&Validation`
+/// parameter (Go passes the `*validates.It` callback).
+pub struct Validation {
+    groups: Vec<Cow<'static, str>>,
+    outcome: Mutex<Outcome>,
+}
+
+impl Validation {
+    fn new(groups: Vec<Cow<'static, str>>) -> Self {
+        Validation {
+            groups,
+            outcome: Mutex::new(Outcome::default()),
+        }
+    }
+
+    /// Records an error for a field path such as `"Name"`, `"Coach.License"` or
+    /// `"Players[0]"` (`""` for the source itself).
+    pub fn add_error(&self, path: &str, message: impl fmt::Display) {
+        self.outcome().add_error(path, message);
+    }
+
+    /// The outcome so far, for richer edits.
+    pub fn outcome(&self) -> MutexGuard<'_, Outcome> {
+        self.outcome.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Whether `group` was requested (`false` when no groups were).
+    pub fn in_group(&self, group: &str) -> bool {
+        self.groups.iter().any(|g| g == group || g == ALL_GROUPS)
+    }
+
+    pub fn groups(&self) -> &[Cow<'static, str>] {
+        &self.groups
+    }
+
+    fn into_outcome(self) -> Outcome {
+        self.outcome.into_inner().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Entry {
+    Message(String),
+    Nested(Outcome),
+}
+
+/// Structured validation errors keyed by field path (Go's `validates.Outcome`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Outcome {
+    errors: BTreeMap<String, Vec<Entry>>,
+}
+
+/// Splits `Company.Name`, `Players[0]`, `Players.0` into segments.
+fn segments(path: &str) -> Vec<String> {
+    let mut segs = Vec::new();
+    let mut current = String::new();
+    let mut chars = path.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '.' => {
+                if !current.is_empty() {
+                    segs.push(std::mem::take(&mut current));
+                }
+            }
+            '[' => {
+                if !current.is_empty() {
+                    segs.push(std::mem::take(&mut current));
+                }
+                let index: String = chars.by_ref().take_while(|&c| c != ']').collect();
+                assert!(!index.is_empty(), "missing property index in {path:?}");
+                segs.push(index);
+            }
+            _ => current.push(c),
+        }
+    }
+    if !current.is_empty() || segs.is_empty() {
+        segs.push(current);
+    }
+    segs
+}
+
+impl Outcome {
+    pub fn is_valid(&self) -> bool {
+        self.errors.is_empty()
+    }
+
+    /// The top-level fields with errors, sorted.
+    pub fn fields(&self) -> Vec<&str> {
+        self.errors.keys().map(String::as_str).collect()
+    }
+
+    /// Adds an error at `path`, creating nested outcomes for `a.b` / `a[0]`.
+    pub fn add_error(&mut self, path: &str, message: impl fmt::Display) {
+        let segs = segments(path);
+        let (last, parents) = segs.split_last().expect("at least one segment");
+        let mut target = self;
+        for seg in parents {
+            target = target.require_child(seg);
+        }
+        target
+            .errors
+            .entry(last.clone())
+            .or_default()
+            .push(Entry::Message(message.to_string()));
+    }
+
+    /// The error messages at `path` (not including nested ones).
+    pub fn field_errors(&self, path: &str) -> Vec<&str> {
+        let segs = segments(path);
+        let (last, parents) = segs.split_last().expect("at least one segment");
+        let mut target = self;
+        for seg in parents {
+            match target.child(seg) {
+                Some(child) => target = child,
+                None => return Vec::new(),
+            }
+        }
+        target
+            .errors
+            .get(last)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| match e {
+                Entry::Message(m) => Some(m.as_str()),
+                Entry::Nested(_) => None,
+            })
+            .collect()
+    }
+
+    /// The nested outcome at `path`, if it has errors.
+    pub fn path(&self, path: &str) -> Option<&Outcome> {
+        let mut target = self;
+        for seg in segments(path) {
+            target = target.child(&seg)?;
+        }
+        Some(target)
+    }
+
+    /// The nested outcome at `path`, created if needed.
+    pub fn require_path(&mut self, path: &str) -> &mut Outcome {
+        let mut target = self;
+        for seg in segments(path) {
+            target = target.require_child(&seg);
+        }
+        target
+    }
+
+    /// Adds every error of `other` to this outcome.
+    pub fn merge(&mut self, other: Outcome) {
+        for (key, entries) in other.errors {
+            for entry in entries {
+                match entry {
+                    Entry::Message(m) => self.errors.entry(key.clone()).or_default().push(Entry::Message(m)),
+                    Entry::Nested(nested) => self.require_child(&key).merge(nested),
+                }
+            }
+        }
+    }
+
+    fn child(&self, key: &str) -> Option<&Outcome> {
+        self.errors.get(key)?.iter().find_map(|e| match e {
+            Entry::Nested(o) => Some(o),
+            Entry::Message(_) => None,
+        })
+    }
+
+    fn require_child(&mut self, key: &str) -> &mut Outcome {
+        let entries = self.errors.entry(key.to_string()).or_default();
+        let index = match entries.iter().position(|e| matches!(e, Entry::Nested(_))) {
+            Some(i) => i,
+            None => {
+                entries.push(Entry::Nested(Outcome::default()));
+                entries.len() - 1
+            }
+        };
+        match &mut entries[index] {
+            Entry::Nested(o) => o,
+            Entry::Message(_) => unreachable!(),
+        }
+    }
+}
+
+/// Formats like Go: `Company: (Name: "Name" can't be empty); Name: ...`.
+impl fmt::Display for Outcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, (key, entries)) in self.errors.iter().enumerate() {
+            if i > 0 {
+                f.write_str("; ")?;
+            }
+            write!(f, "{key}: ")?;
+            for (j, entry) in entries.iter().enumerate() {
+                if j > 0 {
+                    f.write_str(", ")?;
+                }
+                match entry {
+                    Entry::Message(m) => f.write_str(m)?,
+                    Entry::Nested(o) => write!(f, "({o})")?,
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for Outcome {}
+
+async fn run(
+    composer: &Composer,
+    key: Key,
+    source: &(dyn Any + Send + Sync),
+    groups: Vec<Cow<'static, str>>,
+) -> Result<Outcome, Error> {
+    let validation = Validation::new(groups.clone());
+    let result = {
+        let mut cb =
+            Callback::with_input_any(PolicyRef::of::<Validates>(), key, source).attach(&validation);
+        for group in groups {
+            cb = cb.group(group);
+        }
+        composer.handle(&mut cb, true).await
+    };
+    match result.err() {
+        Some(e) => Err(e.clone()),
+        None => Ok(validation.into_outcome()),
+    }
+}
+
+impl Composer {
+    /// Runs every validator for `source` that has no group (Go's
+    /// `validates.Constraints(handler, source)`). Nothing to validate means valid.
+    pub async fn validate<T: Any + Send + Sync>(&self, source: &T) -> Result<Outcome, Error> {
+        run(self, Key::of::<T>(), source, Vec::new()).await
+    }
+
+    /// Also runs validators in the given groups (`"*"` for all).
+    pub async fn validate_groups<T: Any + Send + Sync, G: Into<Cow<'static, str>>>(
+        &self,
+        source: &T,
+        groups: impl IntoIterator<Item = G>,
+    ) -> Result<Outcome, Error> {
+        let groups = groups.into_iter().map(Into::into).collect();
+        run(self, Key::of::<T>(), source, groups).await
+    }
+}
+
+/// Validates each command before its handler runs and, optionally, the result after
+/// (Go's `validates.Required` installed by `validates.Feature(..)`). Invalid input
+/// fails with [`Error::Validation`] and the handler is not called.
+pub struct Required {
+    output: bool,
+}
+
+/// The validation filter for [`Setup::filter_spec`](crate::Setup::filter_spec):
+/// validates `#[handles]` inputs.
+pub fn filter() -> FilterSpec {
+    FilterSpec::instance(Required { output: false })
+}
+
+/// Like [`filter`], also validating handler results (Go's `validates.Output`).
+pub fn filter_output() -> FilterSpec {
+    FilterSpec::instance(Required { output: true })
+}
+
+fn check(outcome: Outcome) -> Result<(), Error> {
+    if outcome.is_valid() {
+        Ok(())
+    } else {
+        Err(Error::Validation(Box::new(outcome)))
+    }
+}
+
+impl Filter for Required {
+    fn order(&self) -> i32 {
+        FILTER_ORDER
+    }
+
+    fn next<'a>(
+        &'a self,
+        ctx: &'a HandleContext<'a>,
+        next: Next<'a>,
+    ) -> BoxFuture<'a, Result<BindingOutcome, Error>> {
+        Box::pin(async move {
+            let cb = ctx.callback;
+            let Some(input) = cb.input_any().filter(|_| cb.policy().is::<Handles>()) else {
+                return next.pipe().await;
+            };
+            check(run(ctx.composer, cb.key().clone(), input, Vec::new()).await?)?;
+            let out = next.pipe().await?;
+            if self.output {
+                if let BindingOutcome::Value(result) = &out {
+                    if let Some(value) = result.value_any() {
+                        check(run(ctx.composer, result.key(), value, Vec::new()).await?)?;
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+}

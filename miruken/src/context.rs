@@ -1,0 +1,239 @@
+use std::collections::HashMap;
+use std::fmt;
+use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+
+use crate::rt::SingleCell;
+use crate::{
+    BoxFuture, Callback, Composer, DepSpec, Dependency, Error, HandleResult, Instance, Key, Outcome,
+};
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+type ScopedCache = HashMap<(usize, Key), Arc<SingleCell<Outcome>>>;
+
+/// The state behind one [`Context`]: `scoped` instances and stored values.
+pub(crate) struct Scope {
+    parent: Option<Arc<Scope>>,
+    values: Mutex<Vec<(Key, Instance)>>,
+    /// Scoped binding caches, keyed by binding address (bindings live as long as the
+    /// registry, which every scope keeps alive through its composer) and requested key
+    /// (one binding answers many keys when it is an open provider).
+    cache: Mutex<ScopedCache>,
+    children: Mutex<Vec<Weak<Scope>>>,
+    ended: AtomicBool,
+}
+
+impl Scope {
+    pub(crate) fn root() -> Arc<Scope> {
+        Arc::new(Scope {
+            parent: None,
+            values: Mutex::new(Vec::new()),
+            cache: Mutex::new(HashMap::new()),
+            children: Mutex::new(Vec::new()),
+            ended: AtomicBool::new(false),
+        })
+    }
+
+    fn child(self: &Arc<Self>) -> Arc<Scope> {
+        let child = Arc::new(Scope {
+            parent: Some(self.clone()),
+            values: Mutex::new(Vec::new()),
+            cache: Mutex::new(HashMap::new()),
+            children: Mutex::new(Vec::new()),
+            ended: AtomicBool::new(self.is_ended()),
+        });
+        let mut children = lock(&self.children);
+        children.retain(|c| c.strong_count() > 0);
+        children.push(Arc::downgrade(&child));
+        child
+    }
+
+    pub(crate) fn is_ended(&self) -> bool {
+        self.ended.load(Ordering::Acquire)
+    }
+
+    /// The cache cell for a scoped binding in this scope.
+    pub(crate) fn cell(&self, binding: usize, key: &Key) -> Arc<SingleCell<Outcome>> {
+        lock(&self.cache)
+            .entry((binding, key.clone()))
+            .or_insert_with(|| Arc::new(SingleCell::new()))
+            .clone()
+    }
+
+    /// Replaces (or adds) the value stored under `key` in this scope.
+    pub(crate) fn put(&self, key: Key, instance: Instance) {
+        let mut values = lock(&self.values);
+        values.retain(|(k, _)| k != &key);
+        values.push((key, instance));
+    }
+
+    /// Removes values stored under `key` in this scope; whether any were.
+    pub(crate) fn remove(&self, key: &Key) -> bool {
+        let mut values = lock(&self.values);
+        let before = values.len();
+        values.retain(|(k, _)| k != key);
+        values.len() != before
+    }
+
+    /// The nearest value stored under `key` in this scope or an ancestor.
+    pub(crate) fn get(&self, key: &Key) -> Option<Instance> {
+        let mut scope = Some(self);
+        while let Some(s) = scope {
+            if let Some((_, i)) = lock(&s.values).iter().rev().find(|(k, _)| k == key) {
+                return Some(i.clone());
+            }
+            scope = s.parent.as_deref();
+        }
+        None
+    }
+
+    /// Offers values stored in this scope and its ancestors (nearest first).
+    pub(crate) fn provide_stored(&self, cb: &mut Callback<'_>, greedy: bool) -> HandleResult {
+        let mut result = HandleResult::not_handled();
+        if cb.name_constraint().is_some() {
+            return result;
+        }
+        let mut scope = Some(self);
+        while let Some(s) = scope {
+            let matches: Vec<Instance> = lock(&s.values)
+                .iter()
+                .filter(|(key, _)| key == cb.key())
+                .map(|(_, i)| i.clone())
+                .collect();
+            for instance in matches {
+                if result.is_handled() && !greedy {
+                    return result;
+                }
+                if cb.receive(Outcome::Value(instance)) {
+                    result = result.or(HandleResult::handled());
+                }
+            }
+            scope = s.parent.as_deref();
+        }
+        result
+    }
+
+    fn end(&self) {
+        if self.ended.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let children = std::mem::take(&mut *lock(&self.children));
+        for child in children.iter().filter_map(Weak::upgrade) {
+            child.end();
+        }
+        // Drop the instances outside the locks: their Drop impls may use the context.
+        let values = std::mem::take(&mut *lock(&self.values));
+        let cache = std::mem::take(&mut *lock(&self.cache));
+        drop(values);
+        drop(cache);
+    }
+}
+
+/// A scope in the handler graph (Go's `context.Context`). Dereferences to its
+/// [`Composer`].
+///
+/// [`Setup::build`](crate::Setup::build) creates the root context; [`child`](Context::child)
+/// creates nested ones, for example one per request. All contexts share the
+/// registered handlers, but each has its own:
+///
+/// - `scoped` instances (`#[handler(scoped)]`, `#[provides(scoped)]`,
+///   `#[constructor(scoped)]`): one per context, shared by everything resolved
+///   through it;
+/// - stored values ([`store`](Context::store)): visible to the context and its
+///   descendants, never to its parent or siblings.
+///
+/// Scoped instances and stored values are released when the context is
+/// [ended](Context::end) or its last clone is dropped. Ending a context also ends its
+/// descendants. A scoped instance that keeps its own `Context` alive is a reference
+/// cycle: call `end()` to break it.
+#[derive(Clone)]
+pub struct Context {
+    composer: Composer,
+}
+
+impl Context {
+    pub(crate) fn from_composer(composer: Composer) -> Self {
+        Context { composer }
+    }
+
+    /// A child context sharing this context's handlers and stored values.
+    pub fn child(&self) -> Context {
+        Context {
+            composer: self.composer.with_scope(self.composer.scope().child()),
+        }
+    }
+
+    /// The parent context, if any.
+    pub fn parent(&self) -> Option<Context> {
+        self.composer
+            .scope()
+            .parent
+            .clone()
+            .map(|scope| Context {
+                composer: self.composer.with_scope(scope),
+            })
+    }
+
+    /// Makes `value` resolvable (as `T`) from this context and its descendants
+    /// (Go's `context.Store`).
+    pub fn store<T: Send + Sync + 'static>(&self, value: T) {
+        self.store_shared(Arc::new(value));
+    }
+
+    /// Like [`store`](Context::store) for a value already in an `Arc`; `T` may be a
+    /// trait object.
+    pub fn store_shared<T: ?Sized + Send + Sync + 'static>(&self, value: Arc<T>) {
+        lock(&self.composer.scope().values).push((Key::of::<T>(), Instance::of(value)));
+    }
+
+    /// Ends this context and its descendants: their scoped instances and stored
+    /// values are released, and further callbacks fail.
+    pub fn end(&self) {
+        self.composer.scope().end();
+    }
+
+    pub fn is_ended(&self) -> bool {
+        self.composer.scope().is_ended()
+    }
+
+    /// The composer for this context.
+    pub fn composer(&self) -> &Composer {
+        &self.composer
+    }
+}
+
+impl Deref for Context {
+    type Target = Composer;
+
+    fn deref(&self) -> &Composer {
+        &self.composer
+    }
+}
+
+impl fmt::Debug for Context {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut depth = 0;
+        let mut scope = self.composer.scope().parent.as_deref();
+        while let Some(s) = scope {
+            depth += 1;
+            scope = s.parent.as_deref();
+        }
+        f.debug_struct("Context")
+            .field("depth", &depth)
+            .field("ended", &self.is_ended())
+            .finish()
+    }
+}
+
+/// Injects the context the callback is being handled in, e.g. to create a child.
+impl Dependency for Context {
+    fn resolve<'a>(composer: &'a Composer, _: &'a DepSpec) -> BoxFuture<'a, Result<Self, Error>> {
+        Box::pin(std::future::ready(Ok(Context {
+            composer: composer.detached(),
+        })))
+    }
+}

@@ -1,0 +1,1291 @@
+//! `#[handler]`: the compile-time replacement for miruken-go's reflection over
+//! spec-struct parameters and struct tags.
+
+use proc_macro::TokenStream;
+use proc_macro2::{Span, TokenStream as TokenStream2};
+use quote::{format_ident, quote, quote_spanned, ToTokens};
+use syn::parse::{Parse, ParseStream};
+use syn::punctuated::Punctuated;
+use syn::spanned::Spanned;
+use syn::{
+    parenthesized, Attribute, Expr, FnArg, GenericArgument, Ident, ImplItem, ImplItemFn,
+    ItemImpl, LitStr, PathArguments, ReturnType, Token, Type,
+};
+
+/// Turns an annotated `impl` block into a miruken handler.
+///
+/// See the `miruken` crate docs for the attribute reference.
+#[proc_macro_attribute]
+pub fn handler(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let mut item = syn::parse_macro_input!(item as ItemImpl);
+    let mut errors = Errors::default();
+    let opts = match syn::parse::Parser::parse2(HandlerOpts::parser, attr.into()) {
+        Ok(opts) => opts,
+        Err(e) => {
+            errors.push(e);
+            HandlerOpts::default()
+        }
+    };
+    // Always strip our helper attributes, even on error, so rustc doesn't pile
+    // "unknown attribute" errors on top of the real one.
+    let methods = collect_methods(&mut item, &mut errors);
+    let describe = expand(&opts, &item, &methods, &mut errors);
+    match errors.0 {
+        Some(err) => {
+            let err = err.to_compile_error();
+            quote!(#item #err).into()
+        }
+        None => quote!(#item #describe).into(),
+    }
+}
+
+#[derive(Default)]
+struct Errors(Option<syn::Error>);
+
+impl Errors {
+    fn push(&mut self, e: syn::Error) {
+        match &mut self.0 {
+            Some(existing) => existing.combine(e),
+            None => self.0 = Some(e),
+        }
+    }
+
+    /// Consumes the collected errors, appending `last`, and yields a single error.
+    fn finish_with(self, last: syn::Error) -> syn::Error {
+        match self.0 {
+            Some(mut existing) => {
+                existing.combine(last);
+                existing
+            }
+            None => last,
+        }
+    }
+}
+
+// ---------------------------------------------------------------- options
+
+#[derive(Default)]
+struct HandlerOpts {
+    single: bool,
+    scoped: bool,
+    no_constructor: bool,
+    implements: Vec<Type>,
+    filters: Vec<FilterArg>,
+}
+
+impl HandlerOpts {
+    fn parser(input: ParseStream) -> syn::Result<Self> {
+        let mut opts = HandlerOpts::default();
+        let items = Punctuated::<HandlerOpt, Token![,]>::parse_terminated(input)?;
+        for item in items {
+            match item {
+                HandlerOpt::Single(span) => {
+                    if opts.scoped {
+                        return Err(syn::Error::new(span, LIFESTYLE_CONFLICT));
+                    }
+                    opts.single = true
+                }
+                HandlerOpt::Scoped(span) => {
+                    if opts.single {
+                        return Err(syn::Error::new(span, LIFESTYLE_CONFLICT));
+                    }
+                    opts.scoped = true
+                }
+                HandlerOpt::NoConstructor => opts.no_constructor = true,
+                HandlerOpt::Implements(tys) => opts.implements.extend(tys),
+                HandlerOpt::Filter(f) => opts.filters.push(*f),
+            }
+        }
+        Ok(opts)
+    }
+}
+
+const LIFESTYLE_CONFLICT: &str = "`single` and `scoped` are mutually exclusive";
+
+enum HandlerOpt {
+    Single(Span),
+    Scoped(Span),
+    NoConstructor,
+    Implements(Vec<Type>),
+    Filter(Box<FilterArg>),
+}
+
+impl Parse for HandlerOpt {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let ident: Ident = input.parse()?;
+        match ident.to_string().as_str() {
+            "single" => Ok(HandlerOpt::Single(ident.span())),
+            "scoped" => Ok(HandlerOpt::Scoped(ident.span())),
+            "no_constructor" => Ok(HandlerOpt::NoConstructor),
+            "implements" => {
+                let content;
+                parenthesized!(content in input);
+                let tys = Punctuated::<Type, Token![,]>::parse_terminated(&content)?;
+                Ok(HandlerOpt::Implements(tys.into_iter().collect()))
+            }
+            "filter" => {
+                let content;
+                parenthesized!(content in input);
+                Ok(HandlerOpt::Filter(Box::new(content.parse()?)))
+            }
+            _ => Err(syn::Error::new(
+                ident.span(),
+                "expected `single`, `scoped`, `no_constructor`, `implements(..)` or `filter(..)`",
+            )),
+        }
+    }
+}
+
+/// `F`, `F, required`, `F, order = 3`, `instance = expr, ..`
+struct FilterArg {
+    source: FilterSource,
+    required: bool,
+    order: Option<Expr>,
+}
+
+enum FilterSource {
+    /// Resolved through the composer: `FilterSpec::of::<F>()`.
+    Type(Type),
+    /// A configured instance: `FilterSpec::instance(expr)`.
+    Instance(Expr),
+}
+
+impl Parse for FilterArg {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let source = if input.peek(Ident) && input.peek2(Token![=]) {
+            let ident: Ident = input.parse()?;
+            if ident != "instance" {
+                return Err(syn::Error::new(ident.span(), "expected a filter type or `instance = expr`"));
+            }
+            input.parse::<Token![=]>()?;
+            FilterSource::Instance(input.parse()?)
+        } else {
+            FilterSource::Type(input.parse()?)
+        };
+        let mut arg = FilterArg {
+            source,
+            required: false,
+            order: None,
+        };
+        while input.peek(Token![,]) {
+            input.parse::<Token![,]>()?;
+            if input.is_empty() {
+                break;
+            }
+            let ident: Ident = input.parse()?;
+            match ident.to_string().as_str() {
+                "required" => arg.required = true,
+                "order" => {
+                    input.parse::<Token![=]>()?;
+                    arg.order = Some(input.parse()?);
+                }
+                _ => {
+                    return Err(syn::Error::new(
+                        ident.span(),
+                        "expected `required` or `order = N`",
+                    ))
+                }
+            }
+        }
+        Ok(arg)
+    }
+}
+
+impl FilterArg {
+    fn spec(&self) -> TokenStream2 {
+        let required = self.required.then(|| quote!(.required()));
+        let order = self.order.as_ref().map(|o| quote!(.order(#o)));
+        match &self.source {
+            FilterSource::Type(ty) => {
+                quote_spanned!(ty.span()=> ::miruken::FilterSpec::of::<#ty>() #required #order)
+            }
+            FilterSource::Instance(expr) => {
+                quote_spanned!(expr.span()=> ::miruken::FilterSpec::instance(#expr) #required #order)
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct BindingOpts {
+    key: Option<LitStr>,
+    named: Option<LitStr>,
+    single: bool,
+    scoped: bool,
+    strict: bool,
+    skip_filters: bool,
+    /// `#[provides(any)]`: an open provider.
+    open: bool,
+    /// `group = ".."` (repeatable): only match callbacks requesting the group.
+    groups: Vec<LitStr>,
+}
+
+impl BindingOpts {
+    fn lifestyle(&self) -> Option<TokenStream2> {
+        lifestyle(self.single, self.scoped)
+    }
+}
+
+fn lifestyle(single: bool, scoped: bool) -> Option<TokenStream2> {
+    if single {
+        Some(quote!(.single()))
+    } else if scoped {
+        Some(quote!(.scoped()))
+    } else {
+        None
+    }
+}
+
+fn parse_binding_opts(attr: &Attribute, allowed: &[&str]) -> syn::Result<BindingOpts> {
+    let mut opts = BindingOpts::default();
+    if matches!(attr.meta, syn::Meta::Path(_)) {
+        return Ok(opts);
+    }
+    attr.parse_nested_meta(|meta| {
+        let name = meta
+            .path
+            .get_ident()
+            .map(|i| i.to_string())
+            .unwrap_or_default();
+        if !allowed.contains(&name.as_str()) {
+            return Err(meta.error(format!(
+                "unsupported option; expected one of: {}",
+                allowed.join(", ")
+            )));
+        }
+        match name.as_str() {
+            "key" => opts.key = Some(meta.value()?.parse()?),
+            "named" => opts.named = Some(meta.value()?.parse()?),
+            "single" | "scoped" if opts.single || opts.scoped => {
+                return Err(meta.error(LIFESTYLE_CONFLICT))
+            }
+            "single" => opts.single = true,
+            "scoped" => opts.scoped = true,
+            "strict" => opts.strict = true,
+            "skip_filters" => opts.skip_filters = true,
+            "any" => opts.open = true,
+            "group" => opts.groups.push(meta.value()?.parse()?),
+            _ => unreachable!(),
+        }
+        Ok(())
+    })?;
+    if opts.open && (opts.key.is_some() || opts.strict) {
+        return Err(syn::Error::new(
+            attr.span(),
+            "`any` (open provider) cannot be combined with `key` or `strict`: it answers every key",
+        ));
+    }
+    Ok(opts)
+}
+
+// ---------------------------------------------------------------- methods
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Handles,
+    Provides,
+    Constructor,
+    Init,
+    /// `#[policy(P)]`, `#[maps]`, `#[creates]`.
+    Policy,
+}
+
+/// `#[policy(P)]`, `#[policy(P, key = "..", skip_filters)]`
+struct PolicyAttr {
+    ty: Type,
+    key: Option<LitStr>,
+    skip_filters: bool,
+    groups: Vec<LitStr>,
+}
+
+impl Parse for PolicyAttr {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let mut attr = PolicyAttr {
+            ty: input.parse()?,
+            key: None,
+            skip_filters: false,
+            groups: Vec::new(),
+        };
+        while input.peek(Token![,]) {
+            input.parse::<Token![,]>()?;
+            if input.is_empty() {
+                break;
+            }
+            let ident: Ident = input.parse()?;
+            match ident.to_string().as_str() {
+                "key" => {
+                    input.parse::<Token![=]>()?;
+                    attr.key = Some(input.parse()?);
+                }
+                "skip_filters" => attr.skip_filters = true,
+                "group" => {
+                    input.parse::<Token![=]>()?;
+                    attr.groups.push(input.parse()?);
+                }
+                _ => {
+                    return Err(syn::Error::new(
+                        ident.span(),
+                        "unsupported option; expected one of: key, group, skip_filters",
+                    ))
+                }
+            }
+        }
+        Ok(attr)
+    }
+}
+
+struct MethodInfo {
+    ident: Ident,
+    role: Role,
+    /// The policy type for `Role::Policy`.
+    policy: Option<Type>,
+    opts: BindingOpts,
+    filters: Vec<FilterArg>,
+    params: Vec<ParamInfo>,
+    output: ReturnType,
+    is_async: bool,
+    span: Span,
+}
+
+impl MethodInfo {
+    fn await_(&self) -> Option<TokenStream2> {
+        self.is_async.then(|| quote!(.await))
+    }
+}
+
+struct ParamInfo {
+    name: String,
+    ty: Type,
+    key: Option<LitStr>,
+    named: Option<LitStr>,
+    strict: bool,
+    resolver: Option<Type>,
+    meta: Vec<Expr>,
+    span: Span,
+}
+
+const METHOD_ATTRS: &[&str] = &[
+    "handles",
+    "provides",
+    "policy",
+    "maps",
+    "creates",
+    "validates",
+    "constructor",
+    "init",
+    "filter",
+    "skip_filters",
+];
+const PARAM_ATTRS: &[&str] = &["key", "named", "strict", "resolver", "meta"];
+
+fn is_ours(attr: &Attribute, names: &[&str]) -> bool {
+    attr.path()
+        .get_ident()
+        .is_some_and(|i| names.contains(&i.to_string().as_str()))
+}
+
+fn collect_methods(item: &mut ItemImpl, errors: &mut Errors) -> Vec<MethodInfo> {
+    let mut methods = Vec::new();
+    for impl_item in &mut item.items {
+        if let ImplItem::Fn(f) = impl_item {
+            match collect_method(f) {
+                Ok(Some(m)) => methods.push(m),
+                Ok(None) => {}
+                Err(e) => errors.push(e),
+            }
+        }
+    }
+    methods
+}
+
+fn collect_method(f: &mut ImplItemFn) -> syn::Result<Option<MethodInfo>> {
+    let attrs = std::mem::take(&mut f.attrs);
+    let (ours, theirs): (Vec<_>, Vec<_>) = attrs.into_iter().partition(|a| is_ours(a, METHOD_ATTRS));
+    f.attrs = theirs;
+    if ours.is_empty() {
+        return Ok(None);
+    }
+
+    let mut role: Option<(Role, Span)> = None;
+    let mut opts = BindingOpts::default();
+    let mut filters = Vec::new();
+    let mut skip_filters = false;
+    let mut policy: Option<Type> = None;
+    let mut errors = Errors::default();
+
+    for attr in &ours {
+        let Some(ident) = attr.path().get_ident() else {
+            errors.push(syn::Error::new(attr.span(), "expected a simple attribute name"));
+            continue;
+        };
+        let name = ident.to_string();
+        let mut set_role = |r: Role| {
+            if let Some((_, prev)) = role {
+                let mut e = syn::Error::new(attr.span(), "a method can have only one of #[handles], #[provides], #[policy], #[maps], #[creates], #[constructor] or #[init]");
+                e.combine(syn::Error::new(prev, "first declared here"));
+                Err(e)
+            } else {
+                role = Some((r, attr.span()));
+                Ok(())
+            }
+        };
+        let result = match name.as_str() {
+            "handles" => set_role(Role::Handles)
+                .and_then(|_| parse_binding_opts(attr, &["skip_filters"]))
+                .map(|o| opts = o),
+            "provides" => set_role(Role::Provides)
+                .and_then(|_| {
+                    parse_binding_opts(
+                        attr,
+                        &["any", "key", "named", "single", "scoped", "strict", "skip_filters"],
+                    )
+                })
+                .map(|o| opts = o),
+            "constructor" => set_role(Role::Constructor)
+                .and_then(|_| parse_binding_opts(attr, &["single", "scoped"]))
+                .map(|o| opts = o),
+            "policy" => set_role(Role::Policy)
+                .and_then(|_| attr.parse_args::<PolicyAttr>())
+                .map(|pa| {
+                    policy = Some(pa.ty);
+                    opts.key = pa.key;
+                    opts.skip_filters = pa.skip_filters;
+                    opts.groups = pa.groups;
+                }),
+            "maps" => set_role(Role::Policy)
+                .and_then(|_| parse_binding_opts(attr, &["key", "skip_filters"]))
+                .map(|o| {
+                    policy = Some(syn::parse_quote!(::miruken::Maps));
+                    opts = o;
+                }),
+            "validates" => set_role(Role::Policy)
+                .and_then(|_| parse_binding_opts(attr, &["group", "skip_filters"]))
+                .map(|o| {
+                    policy = Some(syn::parse_quote!(::miruken::validates::Validates));
+                    opts = o;
+                }),
+            "creates" => set_role(Role::Policy)
+                .and_then(|_| parse_binding_opts(attr, &["skip_filters"]))
+                .map(|o| {
+                    policy = Some(syn::parse_quote!(::miruken::Creates));
+                    opts = o;
+                }),
+            "init" => set_role(Role::Init),
+            "filter" => attr.parse_args::<FilterArg>().map(|fa| filters.push(fa)),
+            "skip_filters" => {
+                skip_filters = true;
+                Ok(())
+            }
+            _ => unreachable!(),
+        };
+        if let Err(e) = result {
+            errors.push(e);
+        }
+    }
+    opts.skip_filters |= skip_filters;
+
+    let Some((role, _)) = role else {
+        return Err(errors.finish_with(syn::Error::new(
+            ours[0].span(),
+            "#[filter] / #[skip_filters] require #[handles], #[provides] or a policy attribute on the same method",
+        )));
+    };
+    if (role == Role::Constructor || role == Role::Init) && (!filters.is_empty() || opts.skip_filters) {
+        errors.push(syn::Error::new(
+            f.sig.ident.span(),
+            "filters apply only to #[handles] and #[provides] methods",
+        ));
+    }
+
+    let sig = &mut f.sig;
+    if !sig.generics.params.is_empty() {
+        errors.push(syn::Error::new(
+            sig.generics.span(),
+            "handler methods cannot be generic: bindings are keyed by concrete types",
+        ));
+    }
+
+    let mut has_receiver = false;
+    let mut receiver_mut = false;
+    let mut params = Vec::new();
+    for input in &mut sig.inputs {
+        match input {
+            FnArg::Receiver(r) => {
+                has_receiver = true;
+                receiver_mut = r.mutability.is_some();
+                if r.reference.is_none() {
+                    errors.push(syn::Error::new(r.span(), "handler methods must take `&self`"));
+                }
+            }
+            FnArg::Typed(pt) => {
+                let attrs = std::mem::take(&mut pt.attrs);
+                let (ours, theirs): (Vec<_>, Vec<_>) =
+                    attrs.into_iter().partition(|a| is_ours(a, PARAM_ATTRS));
+                pt.attrs = theirs;
+                let name = match &*pt.pat {
+                    syn::Pat::Ident(i) => i.ident.to_string(),
+                    _ => "_".into(),
+                };
+                let mut param = ParamInfo {
+                    name,
+                    ty: (*pt.ty).clone(),
+                    key: None,
+                    named: None,
+                    strict: false,
+                    resolver: None,
+                    meta: Vec::new(),
+                    span: pt.span(),
+                };
+                for attr in ours {
+                    let Some(ident) = attr.path().get_ident() else {
+                        errors.push(syn::Error::new(attr.span(), "expected a simple attribute name"));
+                        continue;
+                    };
+                    let name = ident.to_string();
+                    let r = match name.as_str() {
+                        "key" => attr.parse_args().map(|k| param.key = Some(k)),
+                        "named" => attr.parse_args().map(|n| param.named = Some(n)),
+                        "strict" => attr.meta.require_path_only().map(|_| param.strict = true),
+                        "resolver" => attr.parse_args().map(|t| param.resolver = Some(t)),
+                        "meta" => attr.parse_args().map(|m| param.meta.push(m)),
+                        _ => unreachable!(),
+                    };
+                    if let Err(e) = r {
+                        errors.push(e);
+                    }
+                }
+                params.push(param);
+            }
+        }
+    }
+
+    match role {
+        Role::Constructor if has_receiver => errors.push(syn::Error::new(
+            sig.ident.span(),
+            "#[constructor] must be an associated function without `self`",
+        )),
+        Role::Handles | Role::Provides | Role::Policy | Role::Init if !has_receiver => errors.push(
+            syn::Error::new(sig.ident.span(), "this method needs a `&self` receiver"),
+        ),
+        Role::Handles | Role::Provides | Role::Policy if receiver_mut => errors.push(syn::Error::new(
+            sig.ident.span(),
+            "handlers are shared (`Arc<Self>`): use `&self` with interior mutability; only #[init] may take `&mut self`",
+        )),
+        _ => {}
+    }
+    if role == Role::Handles && params.is_empty() {
+        errors.push(syn::Error::new(
+            sig.ident.span(),
+            "#[handles] needs the message as its first parameter, e.g. `cmd: &MyCommand`",
+        ));
+    }
+
+    if let Some(e) = errors.0 {
+        return Err(e);
+    }
+    Ok(Some(MethodInfo {
+        ident: sig.ident.clone(),
+        role,
+        policy,
+        opts,
+        filters,
+        params,
+        output: sig.output.clone(),
+        is_async: sig.asyncness.is_some(),
+        span: sig.ident.span(),
+    }))
+}
+
+// ---------------------------------------------------------------- codegen
+
+/// Dependency resolution code for a list of parameters.
+#[derive(Default)]
+struct Args {
+    /// Run once when the descriptor is built (captured by the binding closure).
+    setup: Vec<TokenStream2>,
+    /// `Arc`s created by `setup`, cloned into each invocation's future.
+    captures: Vec<Ident>,
+    /// Run on every invocation.
+    resolve: Vec<TokenStream2>,
+    /// Expressions passed to the method.
+    call: Vec<TokenStream2>,
+}
+
+fn gen_dependencies(params: &[ParamInfo], prefix: &str, args: &mut Args) {
+    for (i, p) in params.iter().enumerate() {
+        let spec = format_ident!("__{}_spec{}", prefix, i);
+        let arg = format_ident!("__{}_arg{}", prefix, i);
+        let ty = &p.ty;
+        let name = &p.name;
+        let key = p.key.as_ref().map(|k| quote!(.key(#k)));
+        let named = p.named.as_ref().map(|n| quote!(.named(#n)));
+        let strict = p.strict.then(|| quote!(.strict()));
+        let meta = p.meta.iter().map(|m| quote!(.meta(#m)));
+        args.setup.push(quote_spanned! {p.span=>
+            let #spec = ::std::sync::Arc::new(::miruken::DepSpec::new(#name) #key #named #strict #(#meta)*);
+        });
+        args.captures.push(spec.clone());
+        if let (Type::Reference(r), None) = (&p.ty, &p.resolver) {
+            if r.mutability.is_none() {
+                // `&T` after the input: the callback's attachment (e.g. `&Validation`).
+                let elem = &r.elem;
+                args.resolve.push(quote_spanned! {ty.span()=>
+                    let #arg: &#elem = __inv.attachment::<#elem>()?;
+                });
+                args.call.push(quote!(#arg));
+                continue;
+            }
+        }
+        match &p.resolver {
+            Some(resolver) => {
+                let res = format_ident!("__{}_resolver{}", prefix, i);
+                args.setup.push(quote_spanned! {resolver.span()=>
+                    let #res = ::std::sync::Arc::new(<#resolver as ::core::default::Default>::default());
+                });
+                args.captures.push(res.clone());
+                args.resolve.push(quote_spanned! {resolver.span()=>
+                    let #arg: #ty = <#resolver as ::miruken::Resolver<#ty>>::resolve(
+                        &*#res, __inv.composer(), &*#spec).await?;
+                });
+            }
+            None => args.resolve.push(quote_spanned! {ty.span()=>
+                let #arg: #ty = <#ty as ::miruken::Dependency>::resolve(__inv.composer(), &*#spec).await?;
+            }),
+        }
+        args.call.push(quote!(#arg));
+    }
+}
+
+fn last_segment(ty: &Type) -> Option<&syn::PathSegment> {
+    match ty {
+        Type::Path(p) if p.qself.is_none() => p.path.segments.last(),
+        Type::Paren(p) => last_segment(&p.elem),
+        Type::Group(g) => last_segment(&g.elem),
+        _ => None,
+    }
+}
+
+fn generic_arg(seg: &syn::PathSegment, n: usize) -> Option<&Type> {
+    match &seg.arguments {
+        PathArguments::AngleBracketed(a) => a
+            .args
+            .iter()
+            .filter_map(|a| match a {
+                GenericArgument::Type(t) => Some(t),
+                _ => None,
+            })
+            .nth(n),
+        _ => None,
+    }
+}
+
+fn is_unit(ty: &Type) -> bool {
+    matches!(ty, Type::Tuple(t) if t.elems.is_empty())
+}
+
+fn is_dyn_any(ty: &Type) -> bool {
+    match ty {
+        Type::TraitObject(t) => t.bounds.iter().any(|b| match b {
+            syn::TypeParamBound::Trait(t) => t.path.segments.last().is_some_and(|s| s.ident == "Any"),
+            _ => false,
+        }),
+        Type::Paren(p) => is_dyn_any(&p.elem),
+        _ => false,
+    }
+}
+
+/// How a method's return value becomes an `Outcome`, plus the key type it provides.
+struct Conversion {
+    expr: TokenStream2,
+    key: Option<TokenStream2>,
+}
+
+struct ConvCtx<'a> {
+    role: Role,
+    strict: bool,
+    /// Open provider: the value is already an `Instance` (or `Vec<Instance>`).
+    open: bool,
+    /// Statements run on the freshly constructed value (init methods).
+    construct: &'a TokenStream2,
+    depth: usize,
+}
+
+fn convert(ty: &Type, value: TokenStream2, cx: &mut ConvCtx<'_>) -> syn::Result<Conversion> {
+    cx.depth += 1;
+    let inner = format_ident!("__v{}", cx.depth);
+    if let Some(seg) = last_segment(ty) {
+        let name = seg.ident.to_string();
+        match name.as_str() {
+            "Result" => {
+                if let Some(ok) = generic_arg(seg, 0) {
+                    let c = convert(ok, quote!(#inner), cx)?;
+                    let expr = c.expr;
+                    return Ok(Conversion {
+                        expr: quote! {
+                            match #value {
+                                ::core::result::Result::Ok(#inner) => #expr,
+                                ::core::result::Result::Err(__e) => ::core::result::Result::Err(::miruken::Error::failed(__e)),
+                            }
+                        },
+                        key: c.key,
+                    });
+                }
+            }
+            "Option" => {
+                if let Some(some) = generic_arg(seg, 0) {
+                    let c = convert(some, quote!(#inner), cx)?;
+                    let expr = c.expr;
+                    return Ok(Conversion {
+                        expr: quote! {
+                            match #value {
+                                ::core::option::Option::Some(#inner) => #expr,
+                                ::core::option::Option::None => ::core::result::Result::Ok(::miruken::Outcome::NotHandled),
+                            }
+                        },
+                        key: c.key,
+                    });
+                }
+            }
+            "Effects" => {
+                let unit: Type = syn::parse_quote!(());
+                let value_ty = generic_arg(seg, 0).unwrap_or(&unit);
+                let c = convert(value_ty, quote!(#inner), cx)?;
+                let expr = c.expr;
+                return Ok(Conversion {
+                    expr: quote! {{
+                        let (#inner, __effects) = ::miruken::Effects::into_parts(#value);
+                        let __handled: ::core::result::Result<::miruken::Outcome, ::miruken::Error> = #expr;
+                        match __handled {
+                            ::core::result::Result::Ok(__o) if __o.is_handled() => {
+                                ::miruken::__private::apply_effects(__inv, __effects).await?;
+                                ::core::result::Result::Ok(__o)
+                            }
+                            __other => __other,
+                        }
+                    }},
+                    key: c.key,
+                });
+            }
+            "HandleResult" if cx.role == Role::Handles => {
+                return Ok(Conversion {
+                    expr: quote!(::miruken::HandleResult::into_outcome(#value)),
+                    key: None,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    match cx.role {
+        Role::Handles => Ok(if is_unit(ty) {
+            Conversion {
+                expr: quote!(::core::result::Result::Ok(::miruken::Outcome::Unit)),
+                key: None,
+            }
+        } else {
+            Conversion {
+                expr: quote!(::core::result::Result::Ok(::miruken::Outcome::Value(::miruken::Instance::new(#value)))),
+                key: Some(ty.to_token_stream()),
+            }
+        }),
+        Role::Provides => {
+            if is_unit(ty) {
+                return Err(syn::Error::new(ty.span(), "#[provides] must return a value"));
+            }
+            let seg = last_segment(ty);
+            let seg_name = seg.map(|s| s.ident.to_string());
+            if cx.open {
+                let elem_is_instance = seg
+                    .and_then(|s| generic_arg(s, 0))
+                    .and_then(last_segment)
+                    .is_some_and(|s| s.ident == "Instance");
+                return match seg_name.as_deref() {
+                    Some("Instance") => Ok(Conversion {
+                        expr: quote!(::core::result::Result::Ok(::miruken::Outcome::Value(#value))),
+                        key: None,
+                    }),
+                    Some("Vec") if elem_is_instance => Ok(Conversion {
+                        expr: quote!(::core::result::Result::Ok(::miruken::Outcome::Many(#value))),
+                        key: None,
+                    }),
+                    _ => Err(syn::Error::new(
+                        ty.span(),
+                        "an open provider returns `Instance` or `Vec<Instance>` (optionally in Option / Result)",
+                    )),
+                };
+            }
+            if !cx.strict {
+                if let (Some("Arc"), Some(t)) = (seg_name.as_deref(), seg.and_then(|s| generic_arg(s, 0))) {
+                    return Ok(Conversion {
+                        expr: quote!(::core::result::Result::Ok(::miruken::Outcome::Value(::miruken::Instance::of::<#t>(#value)))),
+                        key: Some(t.to_token_stream()),
+                    });
+                }
+                if let (Some("Vec"), Some(elem)) = (seg_name.as_deref(), seg.and_then(|s| generic_arg(s, 0))) {
+                    let elem_seg = last_segment(elem);
+                    if let (Some("Arc"), Some(t)) = (
+                        elem_seg.map(|s| s.ident.to_string()).as_deref(),
+                        elem_seg.and_then(|s| generic_arg(s, 0)),
+                    ) {
+                        return Ok(Conversion {
+                            expr: quote!(::core::result::Result::Ok(::miruken::Outcome::Many(
+                                ::core::iter::IntoIterator::into_iter(#value).map(::miruken::Instance::of::<#t>).collect()))),
+                            key: Some(t.to_token_stream()),
+                        });
+                    }
+                    return Ok(Conversion {
+                        expr: quote!(::core::result::Result::Ok(::miruken::Outcome::Many(
+                            ::core::iter::IntoIterator::into_iter(#value).map(::miruken::Instance::new::<#elem>).collect()))),
+                        key: Some(elem.to_token_stream()),
+                    });
+                }
+            }
+            Ok(Conversion {
+                expr: quote!(::core::result::Result::Ok(::miruken::Outcome::Value(::miruken::Instance::new::<#ty>(#value)))),
+                key: Some(ty.to_token_stream()),
+            })
+        }
+        Role::Constructor => {
+            let construct = cx.construct;
+            Ok(Conversion {
+                expr: quote! {{
+                    #[allow(unused_mut)]
+                    let mut __value: Self = #value;
+                    #construct
+                    ::core::result::Result::Ok(::miruken::Outcome::Value(::miruken::Instance::new::<Self>(__value)))
+                }},
+                key: Some(quote!(Self)),
+            })
+        }
+        Role::Init | Role::Policy => unreachable!(),
+    }
+}
+
+/// Statements that run every `#[init]` method against `__value`.
+fn gen_inits(inits: &[&MethodInfo], args: &mut Args) -> syn::Result<TokenStream2> {
+    let mut stmts = Vec::new();
+    for (j, init) in inits.iter().enumerate() {
+        let mut init_args = Args::default();
+        gen_dependencies(&init.params, &format!("init{j}"), &mut init_args);
+        args.setup.extend(init_args.setup);
+        args.captures.extend(init_args.captures);
+        let resolve = init_args.resolve;
+        let call = init_args.call;
+        let ident = &init.ident;
+        let handle_result = match &init.output {
+            ReturnType::Default => quote!(;),
+            ReturnType::Type(_, ty) if is_unit(ty) => quote!(;),
+            ReturnType::Type(_, ty) if last_segment(ty).is_some_and(|s| s.ident == "Result") => {
+                quote!(.map_err(::miruken::Error::failed)?;)
+            }
+            ReturnType::Type(_, ty) => {
+                return Err(syn::Error::new(ty.span(), "#[init] must return () or Result<(), E>"))
+            }
+        };
+        let await_ = init.await_();
+        stmts.push(quote_spanned! {init.span=>
+            #(#resolve)*
+            __value.#ident(#(#call),*) #await_ #handle_result
+        });
+    }
+    Ok(quote!(#(#stmts)*))
+}
+
+fn binding_modifiers(m: &MethodInfo) -> TokenStream2 {
+    let mut mods = Vec::new();
+    mods.extend(m.opts.lifestyle());
+    if m.opts.strict {
+        mods.push(quote!(.strict()));
+    }
+    if m.opts.skip_filters {
+        mods.push(quote!(.skip_filters()));
+    }
+    if let Some(n) = &m.opts.named {
+        mods.push(quote!(.named(#n)));
+    }
+    for g in &m.opts.groups {
+        mods.push(quote!(.group(#g)));
+    }
+    for f in &m.filters {
+        let spec = f.spec();
+        mods.push(quote!(.filter(#spec)));
+    }
+    quote!(#(#mods)*)
+}
+
+fn gen_method_binding(m: &MethodInfo) -> syn::Result<TokenStream2> {
+    let mut args = Args::default();
+    let (policy, key, input);
+
+    match m.role {
+        Role::Handles => {
+            let first = &m.params[0];
+            let elem = match &first.ty {
+                Type::Reference(r) if r.mutability.is_none() => &*r.elem,
+                other => {
+                    return Err(syn::Error::new(
+                        other.span(),
+                        "the message parameter must be a shared reference, e.g. `cmd: &MyCommand`",
+                    ))
+                }
+            };
+            policy = quote!(::miruken::PolicyRef::of::<::miruken::Handles>());
+            if is_dyn_any(elem) {
+                key = quote!(::miruken::Key::Any);
+                input = quote!(let __input = __inv.input_any()?;);
+            } else {
+                key = quote_spanned!(elem.span()=> ::miruken::Key::of::<#elem>());
+                input = quote!(let __input = __inv.input::<#elem>()?;);
+            }
+            args.call.push(quote!(__input));
+            gen_dependencies(&m.params[1..], "m", &mut args);
+        }
+        Role::Provides if m.opts.open => {
+            let is_key_ref = m.params.first().is_some_and(|p| {
+                matches!(&p.ty, Type::Reference(r)
+                    if r.mutability.is_none() && last_segment(&r.elem).is_some_and(|s| s.ident == "Key"))
+            });
+            if !is_key_ref {
+                return Err(syn::Error::new(
+                    m.params.first().map_or(m.span, |p| p.span),
+                    "an open provider takes the requested key first, e.g. `key: &Key`",
+                ));
+            }
+            policy = quote!(::miruken::PolicyRef::of::<::miruken::Provides>());
+            key = quote!(::miruken::Key::Any);
+            input = quote!(let __key: &::miruken::Key = __inv.callback().key(););
+            args.call.push(quote!(__key));
+            gen_dependencies(&m.params[1..], "m", &mut args);
+        }
+        Role::Provides => {
+            policy = quote!(::miruken::PolicyRef::of::<::miruken::Provides>());
+            key = TokenStream2::new(); // filled from the return type below
+            input = TokenStream2::new();
+            gen_dependencies(&m.params, "m", &mut args);
+        }
+        _ => unreachable!(),
+    }
+
+    let ReturnType::Type(_, out_ty) = &m.output else {
+        if m.role == Role::Provides {
+            return Err(syn::Error::new(m.span, "#[provides] must return a value"));
+        }
+        return Ok(finish_method(m, &policy, &key, &input, &args, quote!(::core::result::Result::Ok(::miruken::Outcome::Unit)), true));
+    };
+
+    let empty = TokenStream2::new();
+    let mut cx = ConvCtx {
+        role: m.role,
+        strict: m.opts.strict,
+        open: m.opts.open,
+        construct: &empty,
+        depth: 0,
+    };
+    let conv = convert(out_ty, quote!(__out), &mut cx)?;
+    let key = match (m.role, &m.opts.key, conv.key) {
+        (Role::Provides, Some(k), _) => quote!(::miruken::Key::name(#k)),
+        (Role::Provides, None, Some(t)) => quote_spanned!(out_ty.span()=> ::miruken::Key::of::<#t>()),
+        _ => key,
+    };
+    Ok(finish_method(m, &policy, &key, &input, &args, conv.expr, is_unit(out_ty)))
+}
+
+/// A `#[policy(P)]` method. Its shape (input? output?) is checked against `P`'s
+/// variance at compile time; the key and conversion follow the variance: covariant
+/// policies key by the provided type (like `#[provides]`), the others by the whole
+/// return type (like `#[handles]` requests).
+fn gen_policy_binding(m: &MethodInfo) -> syn::Result<TokenStream2> {
+    let p = m.policy.as_ref().expect("policy role has a policy");
+    let mut args = Args::default();
+    let first_ref = m.params.first().and_then(|p| match &p.ty {
+        Type::Reference(r) if r.mutability.is_none() => Some(&*r.elem),
+        _ => None,
+    });
+    let (in_key, input) = match first_ref {
+        Some(elem) if is_dyn_any(elem) => (
+            quote!(::core::option::Option::Some(::miruken::Key::Any)),
+            quote!(let __input = __inv.input_any()?;),
+        ),
+        Some(elem) => (
+            quote_spanned!(elem.span()=> ::core::option::Option::Some(::miruken::Key::of::<#elem>())),
+            quote!(let __input = __inv.input::<#elem>()?;),
+        ),
+        None => (quote!(::core::option::Option::None), TokenStream2::new()),
+    };
+    let has_input = first_ref.is_some();
+    if has_input {
+        args.call.push(quote!(__input));
+        gen_dependencies(&m.params[1..], "m", &mut args);
+    } else {
+        gen_dependencies(&m.params, "m", &mut args);
+    }
+
+    let none = quote!(::core::option::Option::None);
+    let out_ty = match &m.output {
+        ReturnType::Type(_, ty) if !is_unit(ty) => Some(&**ty),
+        _ => None,
+    };
+    let empty = TokenStream2::new();
+    let (conv, out_co, out_req, has_output) = match out_ty {
+        None => (quote!(::core::result::Result::Ok(::miruken::Outcome::Unit)), none.clone(), none.clone(), false),
+        Some(ty) => {
+            let mut cx = ConvCtx { role: Role::Handles, strict: false, open: false, construct: &empty, depth: 0 };
+            let req = convert(ty, quote!(__out), &mut cx)?;
+            let has_output = req.key.is_some();
+            let mut cx = ConvCtx { role: Role::Provides, strict: false, open: false, construct: &empty, depth: 0 };
+            let co = if has_output { Some(convert(ty, quote!(__out), &mut cx)?) } else { None };
+            let key_of = |k: Option<TokenStream2>| match (&m.opts.key, k) {
+                (Some(name), _) => quote!(::core::option::Option::Some(::miruken::Key::name(#name))),
+                (None, Some(t)) => quote_spanned!(ty.span()=> ::core::option::Option::Some(::miruken::Key::of::<#t>())),
+                (None, None) => quote!(::core::option::Option::None),
+            };
+            let out_req = key_of(req.key);
+            let (co_expr, out_co) = match co {
+                Some(co) => (co.expr, key_of(co.key)),
+                None => (req.expr.clone(), none.clone()),
+            };
+            let req_expr = req.expr;
+            let conv = quote! {
+                if <#p as ::miruken::Policy>::VARIANCE == ::miruken::Variance::Covariant {
+                    #co_expr
+                } else {
+                    #req_expr
+                }
+            };
+            (conv, out_co, out_req, has_output)
+        }
+    };
+    let policy = quote_spanned!(p.span()=> ::miruken::PolicyRef::of::<#p>());
+    let name = m.ident.to_string();
+    let key = quote! {{
+        const _: () = ::miruken::__private::check_shape::<#p>(#has_input, #has_output);
+        let __output = if <#p as ::miruken::Policy>::VARIANCE == ::miruken::Variance::Covariant {
+            #out_co
+        } else {
+            #out_req
+        };
+        ::miruken::PolicyRef::of::<#p>()
+            .key(#in_key, __output)
+            .expect(concat!("policy shape of ", #name, " is checked at compile time"))
+    }};
+    Ok(finish_method(m, &policy, &key, &input, &args, conv, out_ty.is_none()))
+}
+
+fn finish_method(
+    m: &MethodInfo,
+    policy: &TokenStream2,
+    key: &TokenStream2,
+    input: &TokenStream2,
+    args: &Args,
+    conv: TokenStream2,
+    unit: bool,
+) -> TokenStream2 {
+    let ident = &m.ident;
+    let name = ident.to_string();
+    let resolve = &args.resolve;
+    let call = &args.call;
+    let await_ = m.await_();
+    let mods = binding_modifiers(m);
+    let call = if unit {
+        quote!(__this.#ident(#(#call),*) #await_;)
+    } else {
+        quote!(let __out = __this.#ident(#(#call),*) #await_;)
+    };
+    let body = quote! {
+        let __this = __inv.handler::<Self>().await?;
+        #input
+        #(#resolve)*
+        #call
+    };
+    let binding = gen_binding(policy, key, &name, args, body, conv);
+    quote_spanned! {m.span=> #binding #mods }
+}
+
+/// `Binding::new(..)` whose invoker clones the captured setup state into a boxed
+/// future running `body` and then evaluating `conv` (the `Outcome`).
+fn gen_binding(
+    policy: &TokenStream2,
+    key: &TokenStream2,
+    name: &str,
+    args: &Args,
+    body: TokenStream2,
+    conv: TokenStream2,
+) -> TokenStream2 {
+    let setup = &args.setup;
+    let captures = &args.captures;
+    quote! {
+        {
+            #(#setup)*
+            ::miruken::Binding::new(#policy, #key, #name, move |__inv| {
+                #(let #captures = ::std::sync::Arc::clone(&#captures);)*
+                ::miruken::__private::boxed(async move {
+                    #body
+                    let __outcome: ::core::result::Result<::miruken::Outcome, ::miruken::Error> = #conv;
+                    __outcome
+                })
+            })
+        }
+    }
+}
+
+fn gen_constructor(
+    opts: &HandlerOpts,
+    self_ty: &Type,
+    ctor: Option<&MethodInfo>,
+    inits: &[&MethodInfo],
+) -> syn::Result<TokenStream2> {
+    let mut args = Args::default();
+    let construct = gen_inits(inits, &mut args)?;
+    let mut ctor_args = Args::default();
+    let (call, out_ty, lifestyle) = match ctor {
+        Some(c) => {
+            gen_dependencies(&c.params, "ctor", &mut ctor_args);
+            let ident = &c.ident;
+            let call = &ctor_args.call;
+            let await_ = c.await_();
+            let out_ty = match &c.output {
+                ReturnType::Type(_, ty) => (**ty).clone(),
+                ReturnType::Default => {
+                    return Err(syn::Error::new(c.span, "#[constructor] must return Self (or Result<Self, E> / Option<Self>)"))
+                }
+            };
+            if (opts.single || opts.scoped) && (c.opts.single || c.opts.scoped) {
+                return Err(syn::Error::new(
+                    c.span,
+                    "lifestyle given on both #[handler(..)] and #[constructor(..)]; keep one",
+                ));
+            }
+            let lifestyle = lifestyle(opts.single || c.opts.single, opts.scoped || c.opts.scoped);
+            (quote!(Self::#ident(#(#call),*) #await_), out_ty, lifestyle)
+        }
+        None => (
+            quote_spanned!(self_ty.span()=> <Self as ::core::default::Default>::default()),
+            syn::parse_quote!(Self),
+            lifestyle(opts.single, opts.scoped),
+        ),
+    };
+    let mut cx = ConvCtx {
+        role: Role::Constructor,
+        strict: false,
+        open: false,
+        construct: &construct,
+        depth: 0,
+    };
+    let conv = convert(&out_ty, quote!(__out), &mut cx)?;
+    let resolve = &ctor_args.resolve;
+    ctor_args.setup.extend(args.setup);
+    ctor_args.captures.extend(args.captures);
+    let body = quote! {
+        #(#resolve)*
+        let __out = #call;
+    };
+    let binding = gen_binding(
+        &quote!(::miruken::PolicyRef::of::<::miruken::Provides>()),
+        &quote!(::miruken::Key::of::<Self>()),
+        "constructor",
+        &ctor_args,
+        body,
+        conv.expr,
+    );
+    Ok(quote! {
+        #binding
+        .kind(::miruken::BindingKind::Constructor)
+        #lifestyle
+    })
+}
+
+fn expand(
+    opts: &HandlerOpts,
+    item: &ItemImpl,
+    methods: &[MethodInfo],
+    errors: &mut Errors,
+) -> TokenStream2 {
+    if let Some((_, path, _)) = &item.trait_ {
+        errors.push(syn::Error::new(
+            path.span(),
+            "#[handler] goes on an inherent impl block, not a trait impl",
+        ));
+        return TokenStream2::new();
+    }
+    if !item.generics.params.is_empty() {
+        errors.push(syn::Error::new(
+            item.generics.span(),
+            "#[handler] types cannot be generic",
+        ));
+        return TokenStream2::new();
+    }
+    let self_ty = &item.self_ty;
+
+    let ctors: Vec<_> = methods.iter().filter(|m| m.role == Role::Constructor).collect();
+    let inits: Vec<_> = methods.iter().filter(|m| m.role == Role::Init).collect();
+    if ctors.len() > 1 {
+        errors.push(syn::Error::new(ctors[1].span, "only one #[constructor] is allowed"));
+    }
+    if opts.no_constructor {
+        if let Some(c) = ctors.first() {
+            errors.push(syn::Error::new(
+                c.span,
+                "handler has both #[constructor] and `no_constructor`",
+            ));
+        }
+        if let Some(i) = inits.first() {
+            errors.push(syn::Error::new(i.span, "#[init] requires a constructor"));
+        }
+        if let Some(t) = opts.implements.first() {
+            errors.push(syn::Error::new(
+                t.span(),
+                "`implements` requires a constructor (remove `no_constructor`)",
+            ));
+        }
+    }
+
+    let mut bindings = Vec::new();
+    for m in methods {
+        if matches!(m.role, Role::Handles | Role::Provides | Role::Policy) {
+            let binding = if m.role == Role::Policy {
+                gen_policy_binding(m)
+            } else {
+                gen_method_binding(m)
+            };
+            match binding {
+                Ok(b) => bindings.push(b),
+                Err(e) => errors.push(e),
+            }
+        }
+    }
+    if !opts.no_constructor {
+        match gen_constructor(opts, self_ty, ctors.first().copied(), &inits) {
+            Ok(b) => bindings.push(b),
+            Err(e) => errors.push(e),
+        }
+        for ty in &opts.implements {
+            let binding = gen_binding(
+                &quote!(::miruken::PolicyRef::of::<::miruken::Provides>()),
+                &quote_spanned!(ty.span()=> ::miruken::Key::of::<#ty>()),
+                "implements",
+                &Args::default(),
+                quote_spanned! {ty.span()=>
+                    let __this: ::std::sync::Arc<#ty> = __inv.handler::<Self>().await?;
+                },
+                quote!(::core::result::Result::Ok(::miruken::Outcome::Value(::miruken::Instance::of::<#ty>(__this)))),
+            );
+            bindings.push(quote!(#binding .kind(::miruken::BindingKind::Implements)));
+        }
+    }
+
+    let filters = opts.filters.iter().map(|f| {
+        let spec = f.spec();
+        quote!(.filter(#spec))
+    });
+
+    quote! {
+        impl ::miruken::Describe for #self_ty {
+            fn describe() -> ::miruken::HandlerDescriptor {
+                ::miruken::HandlerDescriptor::new::<Self>()
+                    #(#filters)*
+                    #(.binding(#bindings))*
+            }
+        }
+        ::miruken::__register!(#self_ty);
+    }
+}

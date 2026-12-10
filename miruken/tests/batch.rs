@@ -1,0 +1,275 @@
+//! Batching. Ports miruken-go `test/batch_test.go`.
+
+use std::sync::{Arc, Mutex};
+
+use miruken::{
+    block_on, handler, Batcher, BoxFuture, Composer, Deferred, Error, Fulfill, Setup,
+};
+
+struct SendEmail(&'static str);
+
+struct ConfirmSend(&'static str);
+
+struct FailConfirm(&'static str);
+
+/// `Sent(None)` = queued in a batch. (A bare `Option` return would mean "not handled".)
+#[derive(Debug, PartialEq)]
+struct Sent(Option<String>);
+
+/// What actually goes out: one message per send, or one aggregate per batch.
+struct DeliverEmails(Vec<String>);
+
+#[derive(Default)]
+struct EmailHandler;
+
+#[handler]
+impl EmailHandler {
+    /// Go: `Send(_ *handles.It, send SendEmail, composer miruken.Handler) any`
+    #[handles]
+    async fn send(&self, send: &SendEmail, composer: Composer) -> Result<Sent, Error> {
+        if let Some(batch) = composer.batcher::<EmailBatcher>() {
+            batch.send(send.0);
+            return Ok(Sent(None)); // queued
+        }
+        composer.command(&DeliverEmails(vec![send.0.into()])).await?;
+        Ok(Sent(Some(send.0.into())))
+    }
+
+    /// Go: `ConfirmSend(..) *promise.Promise[any]`
+    #[handles]
+    fn confirm(&self, confirm: &ConfirmSend, composer: Composer) -> Deferred<String> {
+        match composer.batcher::<EmailBatcher>() {
+            Some(batch) => batch.confirm(confirm.0),
+            None => Deferred::ready(confirm.0.into()),
+        }
+    }
+
+    #[handles]
+    fn fail_confirm(&self, fail: &FailConfirm, composer: Composer) -> Deferred<String> {
+        match composer.batcher::<EmailBatcher>() {
+            Some(batch) => batch.fail(fail.0),
+            None => Deferred::ready(fail.0.into()),
+        }
+    }
+}
+
+/// A pending confirmation and how it will be settled.
+type Confirmation = (Fulfill<String>, Result<String, String>);
+
+#[derive(Default)]
+struct EmailBatcher {
+    messages: Mutex<Vec<String>>,
+    confirms: Mutex<Vec<Confirmation>>,
+}
+
+impl EmailBatcher {
+    fn send(&self, message: &str) {
+        self.messages.lock().unwrap().push(format!("{message} batch"));
+    }
+
+    fn confirm(&self, message: &str) -> Deferred<String> {
+        self.messages.lock().unwrap().push(message.into());
+        let (fulfill, deferred) = Deferred::new();
+        self.confirms
+            .lock()
+            .unwrap()
+            .push((fulfill, Ok(format!("{message} batch"))));
+        deferred
+    }
+
+    fn fail(&self, _message: &str) -> Deferred<String> {
+        let (fulfill, deferred) = Deferred::new();
+        self.confirms
+            .lock()
+            .unwrap()
+            .push((fulfill, Err("can't send message".into())));
+        deferred
+    }
+}
+
+impl Batcher for EmailBatcher {
+    /// Go: `CompleteBatch(composer)`: settle the promises and send one aggregate.
+    fn complete<'a>(&'a self, composer: &'a Composer) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(async move {
+            let mut failed = None;
+            for (fulfill, outcome) in std::mem::take(&mut *self.confirms.lock().unwrap()) {
+                match outcome {
+                    Ok(value) => fulfill.resolve(value),
+                    Err(e) => {
+                        failed.get_or_insert_with(|| e.clone());
+                        fulfill.reject(Error::Invalid(e));
+                    }
+                }
+            }
+            let messages = std::mem::take(&mut *self.messages.lock().unwrap());
+            composer.command(&DeliverEmails(messages)).await?;
+            failed.map_or(Ok(()), |e| Err(Error::Invalid(e)))
+        })
+    }
+}
+
+#[derive(Default)]
+struct Mailbox(Mutex<Vec<Vec<String>>>);
+
+#[handler(single)]
+impl Mailbox {
+    #[handles]
+    fn deliver(&self, deliver: &DeliverEmails) {
+        self.0.lock().unwrap().push(deliver.0.clone());
+    }
+}
+
+fn setup() -> miruken::Context {
+    Setup::new()
+        .handler::<EmailHandler>()
+        .handler::<Mailbox>()
+        .build()
+}
+
+async fn deliveries(ctx: &Composer) -> Vec<Vec<String>> {
+    ctx.require::<Mailbox>().await.unwrap().0.lock().unwrap().clone()
+}
+
+#[test]
+fn uses_same_batcher() {
+    block_on(async {
+        let ctx = setup();
+        assert!(ctx.batcher::<EmailBatcher>().is_none(), "no batch outside");
+        ctx.batch(|batch| async move {
+            let a = batch.batcher::<EmailBatcher>().unwrap();
+            let b = batch.batcher::<EmailBatcher>().unwrap();
+            assert!(Arc::ptr_eq(&a, &b));
+            assert!(batch.is_batching());
+        })
+        .await
+        .unwrap();
+    })
+}
+
+#[test]
+fn batches_sends_into_one_delivery() {
+    block_on(async {
+        let ctx = setup();
+        let sent: Sent = ctx.request(&SendEmail("hello")).await.unwrap();
+        assert_eq!(sent, Sent(Some("hello".into())));
+        assert_eq!(deliveries(&ctx).await, [vec!["hello".to_string()]]);
+
+        ctx.batch(|batch| async move {
+            for msg in ["hello", "world"] {
+                let queued: Sent = batch.request(&SendEmail(msg)).await.unwrap();
+                assert_eq!(queued, Sent(None));
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            deliveries(&ctx).await[1],
+            ["hello batch".to_string(), "world batch".to_string()]
+        );
+    })
+}
+
+#[test]
+fn batched_results_settle_on_completion() {
+    block_on(async {
+        let ctx = setup();
+        let unbatched: Deferred<String> = ctx.request(&ConfirmSend("hello")).await.unwrap();
+        assert_eq!(unbatched.await.unwrap(), "hello");
+
+        let pending = ctx
+            .batch(|batch| async move {
+                let pending: Deferred<String> = batch.request(&ConfirmSend("hello")).await.unwrap();
+                assert!(!pending.is_settled());
+                pending
+            })
+            .await
+            .unwrap();
+        assert_eq!(pending.await.unwrap(), "hello batch");
+        assert_eq!(deliveries(&ctx).await, [vec!["hello".to_string()]]);
+    })
+}
+
+#[test]
+fn batch_fails_when_completion_fails() {
+    block_on(async {
+        let ctx = setup();
+        let mut pending = None;
+        let slot = &mut pending;
+        let result = ctx
+            .batch(|batch| async move {
+                *slot = Some(
+                    batch
+                        .request::<Deferred<String>>(&FailConfirm("hello"))
+                        .await
+                        .unwrap(),
+                );
+            })
+            .await;
+        assert_eq!(result.unwrap_err().to_string(), "can't send message");
+        let err = pending.unwrap().await.unwrap_err();
+        assert_eq!(err.to_string(), "can't send message");
+    })
+}
+
+#[test]
+fn no_batch_after_completed() {
+    block_on(async {
+        let ctx = setup();
+        let mut kept = None;
+        let slot = &mut kept;
+        ctx.batch(|batch| async move {
+            *slot = Some(batch);
+        })
+        .await
+        .unwrap();
+        // The batch composer outlives the batch but no longer batches.
+        let batch = kept.unwrap();
+        assert!(!batch.is_batching());
+        let reply: Deferred<String> = batch.request(&ConfirmSend("hello")).await.unwrap();
+        assert_eq!(reply.await.unwrap(), "hello");
+    })
+}
+
+#[test]
+fn awaiting_inside_the_batch_fails_instead_of_hanging() {
+    block_on(async {
+        let ctx = setup();
+        let inner = ctx
+            .batch(|batch| async move {
+                let pending: Deferred<String> = batch.request(&ConfirmSend("hello")).await.unwrap();
+                pending.await
+            })
+            .await
+            .unwrap();
+        let err = inner.unwrap_err();
+        assert!(err.to_string().contains("awaited inside its batch"), "{err}");
+    })
+}
+
+#[test]
+fn no_batch_bypasses_the_batch() {
+    block_on(async {
+        let ctx = setup();
+        ctx.batch(|batch| async move {
+            let direct = batch.no_batch();
+            assert!(!direct.is_batching());
+            let reply: Deferred<String> = direct.request(&ConfirmSend("now")).await.unwrap();
+            assert_eq!(reply.await.unwrap(), "now", "settled immediately");
+        })
+        .await
+        .unwrap();
+        assert_eq!(deliveries(&ctx).await, Vec::<Vec<String>>::new(), "no batcher used");
+    })
+}
+
+#[test]
+fn dropped_fulfill_fails_the_deferred() {
+    block_on(async {
+        let (fulfill, deferred) = Deferred::<u32>::new();
+        drop(fulfill);
+        assert!(deferred.await.is_err());
+        let (fulfill, deferred) = Deferred::new();
+        std::thread::spawn(move || fulfill.resolve(5));
+        assert_eq!(deferred.await.unwrap(), 5);
+    })
+}

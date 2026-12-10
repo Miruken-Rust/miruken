@@ -1,0 +1,217 @@
+//! A Rust port of [miruken-go](https://github.com/miruken-go/miruken)'s core:
+//! callback-driven handlers, dependency injection and filter pipelines.
+//!
+//! Go miruken discovers handlers by reflecting over method signatures whose first
+//! parameter is a policy spec (`*handles.It`, `*struct{ provides.It; provides.Single }`)
+//! and reads options from struct tags. Rust has no runtime reflection, so the same
+//! information is written as attributes and the [`handler`] macro turns it into a
+//! [`HandlerDescriptor`] at compile time:
+//!
+//! ```
+//! use std::sync::Arc;
+//! use miruken::{block_on, handler, Setup};
+//!
+//! struct Greet(String);
+//!
+//! #[derive(Default)]
+//! struct Greeter;
+//!
+//! #[handler]
+//! impl Greeter {
+//!     #[handles]
+//!     async fn greet(&self, cmd: &Greet, prefix: Arc<Prefix>) -> String {
+//!         format!("{} {}", prefix.0, cmd.0)
+//!     }
+//! }
+//!
+//! struct Prefix(&'static str);
+//!
+//! #[derive(Default)]
+//! struct Config;
+//!
+//! #[handler]
+//! impl Config {
+//!     #[provides(single)]
+//!     fn prefix(&self) -> Prefix {
+//!         Prefix("Hello")
+//!     }
+//! }
+//!
+//! let ctx = Setup::new().handler::<Greeter>().handler::<Config>().build();
+//! let reply: String = block_on(ctx.request(&Greet("World".into())))?;
+//! assert_eq!(reply, "Hello World");
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! # Async
+//!
+//! The core is async and runtime-agnostic: every [`Composer`] operation returns a
+//! future, and any handler, provider, constructor or `#[init]` method may be an
+//! `async fn` (Go returns `*promise.Promise[T]` for the same purpose). Plain `fn`s
+//! still work and are wrapped. Futures are `Send`, so messages and handler state must
+//! be `Send + Sync`. Await from a runtime (tokio, async-std, smol, ...) or call
+//! [`block_on`] from synchronous code. [`Filter`]s, [`Dependency`], [`Resolver`] and
+//! raw [`Handler`]s return a [`BoxFuture`]. A [`Lazy<T>`] parameter defers a
+//! dependency until `.get().await`.
+//!
+//! # Batching
+//!
+//! [`Composer::batch`] runs a closure with a batching composer. Handlers fetch the
+//! batch's [`Batcher`] with [`Composer::batcher`], queue work on it and return
+//! [`Deferred`] results; when the closure ends every batcher's
+//! [`complete`](Batcher::complete) flushes the work and settles them.
+//!
+//! # Validation
+//!
+//! The [`validates`] module ports Go's `validates` package: `#[validates]` methods,
+//! structured [`validates::Outcome`]s with field paths, validation groups, and
+//! [`validates::filter`] to reject invalid commands with [`Error::Validation`].
+//!
+//! # Lifestyles and contexts
+//!
+//! Provided instances are transient by default. `single` keeps one for the whole
+//! application; `scoped` keeps one per [`Context`]. [`Setup::build`] returns the root
+//! context and [`Context::child`] creates nested ones (for example per request), which
+//! can also hold per-request values via [`Context::store`]. A `single` that depends,
+//! directly or through transients, on a scoped or stored value fails with
+//! [`Error::Invalid`] instead of silently capturing it. Ending or dropping a context
+//! releases its instances; ending also ends its descendants.
+//!
+//! # Attribute reference
+//!
+//! On the impl block — `#[handler(single | scoped, no_constructor, implements(dyn Trait, ..), filter(F, ..))]`
+//!
+//! On methods:
+//! Any of these methods may be `async fn`.
+//!
+//! - `#[handles]` — first parameter `&T` is the message (`&dyn Any` handles everything)
+//! - `#[provides(key = "..", named = "..", single | scoped, strict)]`
+//! - `#[provides(any, ..)]` — an open provider: first parameter `key: &Key`, returns
+//!   [`Instance`] or `Vec<Instance>` (optionally in `Option` / `Result`) and is offered
+//!   every key. `single` / `scoped` cache per requested key. Returning an instance of
+//!   another type than requested fails with [`Error::Invalid`].
+//! - `#[maps]`, `#[maps(key = "format")]` — first parameter `&Src` is the source, the
+//!   return value the target ([`Composer::map`], [`Composer::map_to`])
+//! - `#[creates]` — returns a new instance ([`Composer::create`])
+//! - `#[validates(group = "..")]` — first parameter `&Src` is validated; take
+//!   `it: &Validation` to record errors ([`validates`], [`Composer::validate`])
+//! - `#[policy(P, key = "..", group = "..")]` — a method for your own [`Policy`]; its shape must fit
+//!   the policy's [`Variance`] (checked at compile time). Send with
+//!   [`Composer::policy`].
+//! - `#[constructor(single | scoped)]` — replaces the implicit `Default` constructor
+//! - `#[init]` — run after construction; may take `&mut self` and dependencies
+//! - `#[filter(F, required, order = N)]`, `#[skip_filters]`
+//!
+//! On parameters: `#[key("..")]`, `#[named("..")]`, `#[strict]`, `#[resolver(R)]`, `#[meta(expr)]`.
+//! A `&T` parameter after the input receives the callback's attachment
+//! ([`Callback::attach`]), such as `&Validation`.
+//! Parameter types are any [`Dependency`]: `Arc<T>`, `Option<Arc<T>>`, `Vec<Arc<T>>`,
+//! [`Lazy<T>`], [`Composer`].
+//!
+//! Return types: `()`, `T`, `Arc<T>`, `Vec<Arc<T>>` (many), `Option<_>` (`None` = not
+//! handled), `Result<_, E>`, [`HandleResult`], and [`Effects<_>`](Effects): a result
+//! plus [`Effect`]s (such as a [`Cascade`] of follow-up commands) applied after the
+//! method succeeds. These nest, e.g. `Result<Option<Effects<Arc<T>>>, E>`.
+//!
+//! Return shapes are recognized from how the type is written, so a type alias such
+//! as `type Response = Result<..>` is treated as a plain value: spell the wrapper out.
+
+// Lets the crate use its own `#[handler]` macro (which emits `::miruken::..` paths).
+extern crate self as miruken;
+
+pub mod api;
+mod batch;
+mod binding;
+mod callback;
+mod composer;
+mod context;
+mod dependency;
+mod effect;
+mod error;
+mod filter;
+mod instance;
+mod key;
+mod policy;
+mod rt;
+mod setup;
+pub mod validates;
+
+pub use batch::{Batcher, Deferred, Fulfill, Settled};
+pub use binding::{Binding, BindingKind, Describe, HandlerDescriptor, Invocation, Lifestyle};
+pub use callback::{Callback, Outcome};
+pub use composer::{Composer, Handler, PolicyCall};
+pub use context::Context;
+pub use dependency::{DepSpec, Dependency, Lazy, Resolver};
+pub use effect::{Cascade, Effect, Effects};
+pub use error::{Error, HandleResult};
+pub use filter::{Filter, FilterSpec, HandleContext, Next};
+pub use instance::Instance;
+pub use key::Key;
+pub use policy::{Creates, Handles, Maps, Policy, PolicyRef, Provides, Variance};
+pub use rt::{block_on, BoxFuture};
+pub use setup::{Feature, Setup};
+
+pub use miruken_macros::handler;
+
+#[doc(hidden)]
+pub mod __private {
+    #[cfg(feature = "discover")]
+    pub use inventory;
+
+    pub struct Registration {
+        pub type_id: fn() -> std::any::TypeId,
+        pub describe: fn() -> crate::HandlerDescriptor,
+    }
+
+    impl Registration {
+        pub const fn new<T: crate::Describe>() -> Self {
+            Registration {
+                type_id: type_id_of::<T>,
+                describe: T::describe,
+            }
+        }
+    }
+
+    fn type_id_of<T: 'static>() -> std::any::TypeId {
+        std::any::TypeId::of::<T>()
+    }
+
+    pub use crate::policy::check_shape;
+
+    /// Applies a handler's returned effects (generated code, after a handled result).
+    pub async fn apply_effects(
+        inv: crate::Invocation<'_>,
+        effects: Vec<Box<dyn crate::Effect>>,
+    ) -> Result<(), crate::Error> {
+        crate::effect::apply(&inv.context(), &effects).await
+    }
+
+    /// Boxes a generated binding body, fixing its output type.
+    pub fn boxed<'a, F>(future: F) -> crate::BoxFuture<'a, Result<crate::Outcome, crate::Error>>
+    where
+        F: std::future::Future<Output = Result<crate::Outcome, crate::Error>> + Send + 'a,
+    {
+        Box::pin(future)
+    }
+
+    #[cfg(feature = "discover")]
+    inventory::collect!(Registration);
+}
+
+#[cfg(feature = "discover")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __register {
+    ($ty:ty) => {
+        $crate::__private::inventory::submit! {
+            $crate::__private::Registration::new::<$ty>()
+        }
+    };
+}
+
+#[cfg(not(feature = "discover"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __register {
+    ($ty:ty) => {};
+}

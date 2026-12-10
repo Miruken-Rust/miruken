@@ -1,0 +1,20 @@
+[package]
+name = "miruken"
+description = "Callback-driven handlers, dependency injection and filter pipelines (Rust port of miruken-go)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["discover", "json"]
+# Collect every `#[handler]` type at link time so `Setup::discover()` can register them
+# (the Rust stand-in for miruken-go's `go:generate miruken` code generator).
+discover = ["dep:inventory"]
+# JSON mapping for the api package (Go's api/json + api/json/stdjson), on serde_json.
+json = ["dep:serde", "dep:serde_json"]
+
+[dependencies]
+miruken-macros = { path = "../miruken-macros" }
+inventory = { version = "0.3", optional = true }
+serde = { version = "1.0.197", features = ["derive"], optional = true }
+serde_json = { version = "1.0.114", features = ["preserve_order"], optional = true }
