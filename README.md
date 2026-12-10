@@ -66,9 +66,9 @@ assert_eq!(reply, "Hello World");
 | `config`: typed configuration as `Load<T>` dependencies; provider over the `config` crate | Done (`config`, `config-rs` features) |
 | `security`: subjects and principals, `Authorizes` policy, authorization filter, login modules, callbacks and the login context; password module | Done (`security` feature) |
 | `security/jwt` and `security/jwt/jwks`: JWT login module, JWKS documents over http(s) | Done (`jwt`, `jwks` features) |
-| Outer packages: `api/http` | Not started |
+| `api/http` (`miruken-http` crate): server `/process` and `/publish` with mapped error status codes; client router for `http(s)` routes | In progress (H1–H4 done; end-to-end tests, client policies, request contexts, authentication and OpenAPI remain) |
 
-There are 296 integration tests (168 with the default features; one of them runs the compile-fail cases) and 26 doctests (10 with the default features; 2 more are `ignore`d illustrations). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 327 integration tests: 296 in `miruken` (168 with the default features; one of them runs the compile-fail cases) and 31 in `miruken-http`. There are 29 doctests: 26 in `miruken` (10 with the default features; 2 more are `ignore`d illustrations) and 3 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -119,7 +119,13 @@ miruken-rs/
 │   │   ├── error.rs        Error, HandleResult
 │   │   └── rt.rs           re-exports of futures' BoxFuture/block_on; the single/scoped/rooted instance cell
 │   └── tests/              one file per feature area (see "Tests")
-└── miruken-macros/         the #[handler] proc-macro (syn 2 / quote)
+├── miruken-macros/         the #[handler] proc-macro (syn 2 / quote)
+└── miruken-http/           Go's api/http: http transport on axum and reqwest
+    ├── src/
+    │   ├── lib.rs          crate docs, Feature (json registry, status mapper, router)
+    │   ├── server.rs       router(ctx): POST /process and /publish, StatusCodeMapper, STATUS_CODE
+    │   └── client.rs       HttpRouter for http(s) routes, HttpOptions, HttpError
+    └── tests/              feature.rs, server.rs, client.rs (and common/ fixtures)
 ```
 
 Dependencies:
@@ -143,6 +149,10 @@ Dependencies:
 
 There is no dependency on a particular async runtime, except that the `jwks` feature fetches with
 `reqwest`, which needs tokio.
+
+`miruken-http` depends on `miruken` (with `json`), `axum` 0.8, `reqwest` 0.13 (`json`), `tokio` 1
+(`rt-multi-thread`, `macros`, `net`), `serde`, `serde_json`, `futures` and, behind its `tracing` feature,
+`tracing` 0.1 (logs server failures). `tower` 0.5 (`util`, for `oneshot`) is a dev-dependency.
 
 ```bash
 cargo test
@@ -782,6 +792,55 @@ let photo = &read.parts()["photo"][0];                              // body: Vec
   `start` one, or the first; a json main part is decoded with `decode_slice_any`, other bodies stay
   `Vec<u8>`. Keys come from the form name, `Content-Id`, or are generated.
 
+### HTTP (`miruken-http` crate)
+
+```rust
+fn feature() -> miruken_http::Feature {
+    miruken_http::Feature::new()               // wraps a json::Feature (also api::Feature)
+        .register::<GetQuote>("test.GetQuote")
+        .register::<StockQuote>("test.StockQuote")
+}
+
+// Server: POST /process and POST /publish
+let server = Setup::new().install(feature()).handler::<Quotes>().build();
+axum::serve(listener, miruken_http::router(server)).await?;
+
+// Client: Routed messages with an http(s) route
+let client = Setup::new().install(feature()).build();
+client.store(HttpOptions::new().timeout(Duration::from_secs(5)));   // optional
+let routed = Routed::new(GetQuote { symbol: "MSFT".into() }, "http://quotes.example");
+let quote = client.send_routed(&routed).await?.await?;   // POST http://quotes.example/process
+client.publish(&routed).await?;                            // POST http://quotes.example/publish
+```
+
+- **The crate.** The http layer is a separate workspace crate, so `miruken` stays runtime-agnostic. It
+  needs tokio. `miruken_http::Feature` installs json support (register message and response types on it,
+  or pass a `json::Feature` to `Feature::with_json`), the `StatusCodeMapper` and the `HttpRouter`. Install
+  one json feature per context: each has its own registry.
+- **Server.** `router(ctx)` is an axum `Router` with `POST /process` (send: request/response) and
+  `POST /publish` (publish to every handler; none is fine), and the same under `/process/..` and
+  `/publish/..`. The body is Go's envelope `{"payload": {"@type": .., ..}}`. The answer is
+  `{"payload": <response with type info>}`, or `{}` for a `()` response and for publish. A missing
+  `Content-Type` is 400, one other than `application/json` (parameters such as `charset` are fine) is 415,
+  and other methods are 405.
+- **Errors.** Failures answer `{"payload": <error>}` with Go's surrogates: `json.Outcome` for
+  `Error::Validation`, `json.Error {"Message"}` for the rest (`Json::encode_error_message`). The status
+  code is mapped through miruken: `ctx.map_to::<u16>(&error, "http:status-code")`, answered by
+  `#[maps(key = "http:status-code")] fn status(e: &Error) -> Option<u16>` methods. The built-in
+  `StatusCodeMapper` gives 404 for `NotHandled`, 400 for an unknown type id, a body that isn't the envelope
+  and malformed json, and 422 for validation; anything no mapper answers is 500 (handler panics too).
+  Return `None` for errors a mapper doesn't know so the next one is asked. Mappers are asked in
+  registration order: to override a built-in code, register the application's mapper before installing
+  the feature (or add it to the context).
+- **Client.** `HttpRouter` handles `Routed` messages whose scheme is `http` or `https`. A sent message is
+  posted to `<route>/process`, a published one to `<route>/publish`; `HttpOptions` (stored in the context)
+  changes the paths and the timeout (default 30 s). Inside `ctx.batch(..)` routed messages are grouped per
+  route into one `ConcurrentBatch`, posted to `/process`, as for every route. Responses: 2xx decodes the
+  payload (no payload is `()`); 415 is `Error::NotHandled`; other statuses decode the error payload into
+  `Error::Validation` or `Error::Failed(RemoteError)`, or `Error::Failed(HttpError { status, body })` when
+  the body isn't one. Outside a batch a failure is returned by `send_routed` itself, inside one by the
+  `Deferred`.
+
 ### Hand-written handlers and discovery
 
 - `impl Handler for X` gives you full control over dispatch, like Go's `Handle(callback, greedy, composer)`.
@@ -850,6 +909,13 @@ let photo = &read.parts()["photo"][0];                              // body: Vec
 | jwt `groups` claims parsed as `Role` | parsed as `Group` | looks like a Go bug |
 | jwt `scp` claim only | `scp` or `scope`, split on whitespace; string claims (`roles: "a b"`) are split too | OAuth's `scope` is space-separated |
 | `KeySet.At(uri)` / `From(json)` returning a `jwt.Keyfunc` (keyfunc library) | `async fn key(kid) -> DecodingKey` on `jwt::KeySet`; `jwks::JwksCache` caches by url with a ttl | `jsonwebtoken` takes a key, not a callback |
+| `httpsrv.PolyHandler` (an `http.Handler`) | `miruken_http::router(ctx)`, an axum `Router` with `/process` and `/publish` routes | axum is the Rust idiom |
+| `/publish` sets `publish = false`, so it is handled like `/process` | `/publish` publishes | looks like a Go bug |
+| `StatusCodeMapper` methods per Go error type (`*NotHandledError`, `*validates.Outcome`, `*json.SyntaxError`, ..) | one `#[maps(key = "http:status-code")]` method on `&Error` returning `Option<u16>`; unmapped is 500 | errors are values of one enum, not distinct types |
+| response format negotiated from `Accept`; `api.Content` payloads and multipart bodies | json only; `Content-Type` must be `application/json` | only json has a mapper so far |
+| a nil payload is `400 missing payload` | a body without `payload` is 400 (`JsonError::Malformed`); `"payload": null` decodes as `()` | |
+| `http.Router` decides process or publish by `HandleContext.Greedy` | a private filter on the router's binding sees `greedy` and posts published messages | handler methods can't see `greedy` |
+| `http.Options` from `miruken.BuildUp(h, http.Format(..))` | `HttpOptions` stored in the context (paths, timeout) | no `BuildUp(Options)` in the port |
 | `logs.Feature(logr.Logger)`: a `logr.Logger` provided per handler, named after its type, with `verbosity` | `logs::Feature` installs a filter that opens a `tracing` span per handled callback; handlers log with `tracing` macros and their events nest in the span; `.level(..)` sets the span level | `tracing` spans are the Rust idiom for contextual loggers |
 
 ## Known limitations
@@ -880,6 +946,9 @@ let photo = &read.parts()["photo"][0];                              // body: Vec
   tokio runtime; `block_on` alone panics there.
 - Under the `login.pwd` module, a wrong password isn't an error (as in Go): check
   `subject.authenticated()` after `login`.
+- **`miruken-http`:** messages and responses must serialize as json objects (a unit struct such as
+  `struct Ping;` is `null`, which has no room for `@type`; use `struct Ping {}`), and a server handler that
+  answers with a `Deferred` (a routed message, say) isn't awaited: its response can't be encoded (500).
 - `read_multipart` takes the whole body in memory (`multer` streams, but the port feeds it one chunk), and a
   media type with backslash-escaped quotes in a parameter can't be parsed (the `mime` crate rejects them;
   `format_media_type` writes them correctly).
@@ -914,6 +983,9 @@ let photo = &read.parts()["photo"][0];                              // body: Vec
 | `tests/jwt.rs` (15) | `jwt` feature: principals and claims from a token, expired token, wrong audience, wrong issuer, wrong signature, key choice by `kid`, a `Token` credential with `login_with`, missing and empty tokens, a module over a `DecodingKey`, invalid options; with `jwks`, against a local http server: key by `kid` and caching, refetch for an unknown `kid`, refetch after the ttl, an unreachable url, login with `jwks.uri` |
 | `tests/content.rs` (16) | `content` feature: parsing, formatting and json detection of media types, headers from metadata, part and container builders (filenames, metadata strings, errors), write builder defaults and boundaries; the multipart writer (exact form-data output, mixed with `Content-Id` and `start`, json values, empty containers, errors) and reader (form-data and mixed round trips, a handwritten `multipart/related` body, an empty main part, errors) |
 | `tests/discover.rs` (1) | link-time discovery |
+| `miruken-http/tests/feature.rs` (2) | the feature installs json (its own or a given `json::Feature`), the status mapper and the router |
+| `miruken-http/tests/server.rs` (18) | `/process` (response, `{}` for commands, `charset`, sub-paths, one handler), `/publish` (every handler, none), missing (400) and other (415) content types, 405; errors: unhandled (404), unknown type id (400), validation (422 with the outcome surrogate), malformed json, missing payload and a wrongly typed field (400), handler failure and panic (500), an application's own status mapper |
+| `miruken-http/tests/client.rs` (11) | against local axum servers: requests, commands, publish to `/publish`, custom paths, validation errors, remote errors, 415 as not handled, non-json failures as `HttpError`, timeouts, unreachable servers, other schemes, a batch sent as one `ConcurrentBatch` |
 | `tests/ui.rs` (1) | `trybuild` compile-fail cases in `tests/ui/`: `#[init]` without a receiver, `&mut self` and `self` by value on `#[handles]`, conflicting lifestyles |
 
 ---
@@ -1961,6 +2033,48 @@ reader).
 - **Verification:** `cargo fmt --all --check`, clippy `--workspace --all-features --all-targets -D warnings`
   (and with only `content`), `cargo test --workspace` with all features and with no default features, and
   `cargo doc --no-deps -p miruken` (no warnings; also with `--all-features`) all pass.
+
+### 32. H1–H4: the `miruken-http` crate, server and client
+
+**Request:** TASKS.md H1 (`miruken-http` crate skeleton), H2 (HTTP server: `/process` and `/publish`), H3
+(error responses and status-code mapping) and H4 (HTTP client: route messages over http(s)).
+
+- **Crate.** New workspace member `miruken-http` on axum 0.8, reqwest 0.13 and tokio, with the same lint
+  attributes as `miruken`. `Feature` *wraps* a `json::Feature` rather than installing a fresh one: each
+  `json::Feature` provides its own `TypeRegistry`, so a second one would hide the application's
+  registrations. `Feature::register` forwards to it and `with_json` takes one. It installs both the server's
+  `StatusCodeMapper` and the client's `HttpRouter` (Go has separate client and server features; one is
+  simpler and both are cheap). An optional `tracing` feature logs 5xx failures.
+- **Core change.** `Json::encode_error_message` and `decode_error_message` (`{"payload": <error
+  surrogate>}`) are new public methods over the codec's existing `encode_error`/`decode_error`, which
+  `ScheduledResult` already used, so single errors and batched errors share one wire format.
+- **Server.** `router(ctx)` takes the `Context` as axum state. The `Content-Type` check is a plain
+  essence comparison (no `mime` dependency). `/publish` really publishes (Go sets `publish = false` there,
+  which looks like a bug). Unit responses and publish answer `{}`. The whole dispatch runs under
+  `catch_unwind` (Go's `handlePanic`); `send_message` already turns handler panics into errors, this covers
+  serializers and mappers.
+- **Status codes.** Errors are one enum, so the mapper is a single `#[maps(key = "http:status-code")]`
+  method on `&Error`. It returns `Option<u16>` so unknown errors fall through to other mappers (`None` is
+  "not handled") and finally 500; to override a code it does give, an application registers its mapper
+  first (registration order) — documented and tested. Malformed json is a `serde_json::Error` inside
+  `Error::Failed`, detected by downcasting (syntax, eof and data errors; not io). `JsonError::Malformed`
+  (no `payload`) is 400 too, while `Unregistered`/`NotInstalled` are server faults and stay 500.
+- **Client.** Publish vs process: handler methods can't see `greedy`, and the `Published` wrapper only
+  exists inside batches. Of the task's two options, extending `Invocation` would need a macro change for
+  one user, so the router's binding instead carries a private, required filter ordered after `Routes`
+  (order 1) that sees `HandleContext::greedy` and posts published messages to the publish path itself;
+  sent messages continue to the handler method. Batched messages never reach it (`Routes` groups them
+  first). A shared `reqwest::Client` (30 s timeout) lives in a `OnceLock`; `HttpOptions` (non-exhaustive,
+  builder setters) is resolved as `Option<Arc<HttpOptions>>`. A non-json error body becomes `HttpError`.
+- **Problems hit:** a unit struct test message (`struct Explode;`) serialized as `null`, so its envelope
+  had no `@type`; messages must be json objects (now a known limitation). The client tests first expected
+  failures from the `Deferred`, but outside a batch the `Routes` filter returns them from `send_routed`
+  itself (as for the pass-through route); the tests and docs now say so.
+- **Tests:** `miruken-http/tests/feature.rs` (2), `server.rs` (18, with `tower::ServiceExt::oneshot`) and
+  `client.rs` (11, against axum servers on `127.0.0.1:0`), plus 3 doctests.
+- **Verification:** `cargo fmt --all --check`, `cargo clippy --workspace --all-features --all-targets -- -D
+  warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features`, and
+  `cargo doc --no-deps` for `miruken` and `miruken-http` (no warnings) all pass.
 
 ### Possible next steps
 

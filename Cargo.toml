@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["miruken", "miruken-macros"]
+members = ["miruken", "miruken-macros", "miruken-http"]
 
 [workspace.package]
 version = "0.1.0"

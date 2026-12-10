@@ -117,10 +117,10 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] P1 | `api`: media types, `Content`, parts | — |
 | [x] P2 | `api`: multipart writer | P1 |
 | [x] P3 | `api`: multipart reader | P1 |
-| [ ] H1 | `miruken-http` crate skeleton | — |
-| [ ] H2 | HTTP server: `/process` and `/publish` (success path) | H1 |
-| [ ] H3 | HTTP server: error responses and status-code mapping | H2 |
-| [ ] H4 | HTTP client: route messages over http(s) | H1 |
+| [x] H1 | `miruken-http` crate skeleton | — |
+| [x] H2 | HTTP server: `/process` and `/publish` (success path) | H1 |
+| [x] H3 | HTTP server: error responses and status-code mapping | H2 |
+| [x] H4 | HTTP client: route messages over http(s) | H1 |
 | [ ] H5 | HTTP end-to-end tests (port Go `poly_test`) | H3, H4 |
 | [ ] H6 | HTTP client policies (pipeline, basic auth) | H4 |
 | [ ] H7 | Request-scoped context for axum handlers | H2 |

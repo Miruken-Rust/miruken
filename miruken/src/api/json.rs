@@ -798,6 +798,33 @@ impl<'c> Json<'c> {
         .decode_message(payload)
     }
 
+    /// `{"payload": <error surrogate>}`: Go's `json.Outcome` for [`Error::Validation`],
+    /// else `json.Error` with the error's message (as `ScheduledResult` writes errors).
+    pub async fn encode_error_message(&self, error: &Error) -> Result<Vec<u8>, Error> {
+        let registry = self.require_registry().await?;
+        let payload = Codec {
+            registry: &registry,
+        }
+        .encode_error(error)?;
+        self.write(&serde_json::json!({ "payload": payload }))
+    }
+
+    /// Decodes an error written by [`encode_error_message`](Json::encode_error_message):
+    /// `json.Outcome` becomes [`Error::Validation`], `json.Error` an [`Error::Failed`]
+    /// holding a [`RemoteError`], and any other payload a `RemoteError` naming its type.
+    pub async fn decode_error_message(&self, bytes: &[u8]) -> Result<Error, Error> {
+        let json: Value = serde_json::from_slice(bytes).map_err(serde_err)?;
+        let payload = json
+            .get("payload")
+            .cloned()
+            .ok_or_else(|| malformed("error has no payload"))?;
+        let registry = self.require_registry().await?;
+        Codec {
+            registry: &registry,
+        }
+        .decode_error(payload)
+    }
+
     async fn type_info<T: Any + Send + Sync>(&self, value: &T) -> Result<TypeFieldInfo, Error> {
         let format = self
             .options
