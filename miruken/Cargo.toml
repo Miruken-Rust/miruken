@@ -18,6 +18,10 @@ validator = ["dep:validator"]
 garde = ["dep:garde"]
 # Logs handled callbacks as `tracing` spans and events (Go's `logs` package).
 logs = ["dep:tracing"]
+# Configuration loaded into typed settings (Go's `config` package), on serde_json.
+config = ["json"]
+# A `config::Provider` over the `config` crate (files, environment): Go's `config/koanf`.
+config-rs = ["config", "dep:config_rs"]
 
 [dependencies]
 miruken-macros = { path = "../miruken-macros" }
@@ -28,6 +32,7 @@ serde_json = { version = "1.0.114", features = ["preserve_order"], optional = tr
 validator = { version = "0.21", optional = true, features = ["derive"] }
 garde = { version = "0.23", optional = true, features = ["derive"] }
 tracing = { version = "0.1", optional = true }
+config_rs = { package = "config", version = "0.15", optional = true, default-features = false, features = ["json", "toml"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

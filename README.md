@@ -63,9 +63,10 @@ assert_eq!(reply, "Hello World");
 | `api/json` + `api/json/stdjson`: serde_json mapping, polymorphism, Go-compatible surrogates | Done (`json` feature) |
 | `api`: mime parts, multipart | Not started (belongs with `http`) |
 | `logs`: `tracing` spans and events around handled callbacks | Done (`logs` feature) |
-| Outer packages: `api/http`, `security`, `config` | Not started |
+| `config`: typed configuration as `Load<T>` dependencies; provider over the `config` crate | Done (`config`, `config-rs` features) |
+| Outer packages: `api/http`, `security` | Not started |
 
-There are 185 integration tests (168 with the default features; one of them runs the compile-fail cases) and 14 doctests (10 with the default features; 2 more are `ignore`d illustrations). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 207 integration tests (168 with the default features; one of them runs the compile-fail cases) and 16 doctests (10 with the default features; 2 more are `ignore`d illustrations). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -93,6 +94,9 @@ miruken-rs/
 │   │   │   ├── validator.rs adapter for the validator crate (validator feature)
 │   │   │   └── garde.rs    adapter for the garde crate (garde feature)
 │   │   ├── logs.rs         Emit filter and Feature: tracing spans per handled callback (logs feature)
+│   │   ├── config.rs       Provider, Settings, Load<T>, ConfigFactory, Feature (config feature)
+│   │   ├── config/
+│   │   │   └── config_rs.rs ConfigRsProvider over the config crate (config-rs feature)
 │   │   ├── api/            messaging (Go's api package)
 │   │   │   ├── mod.rs      Message, post/send/publish, Feature, Panicked
 │   │   │   ├── stash.rs    per-call stash
@@ -113,6 +117,8 @@ Dependencies:
 - `serde` and `serde_json` with `preserve_order` (optional, default `json` feature);
 - `validator` 0.21 and `garde` 0.23 (optional, `validator` and `garde` features);
 - `tracing` 0.1 (optional, `logs` feature);
+- `config` 0.15 (optional, `config-rs` feature; renamed `config_rs`, without default features, with the
+  `json` and `toml` formats);
 - `tokio` as a dev-dependency only, for the tests in `tests/tokio.rs`; `tracing` and `tracing-subscriber`
   (`registry`) as dev-dependencies for `tests/logs.rs`.
 
@@ -501,6 +507,57 @@ let ctx = Setup::new()
   command rejected by validation is logged as failed. Install a `tracing` subscriber (for example
   `tracing-subscriber`'s `fmt`) to see the output; without one the filter costs almost nothing.
 
+### Configuration (`config` feature)
+
+```rust
+use miruken::config::{self, Load, Settings, ValueProvider};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Services { event_store_url: String, customer_url: String }
+
+impl Settings for Services {}                      // or override `validate`
+
+#[handler]
+impl Gateway {
+    #[handles]
+    fn create(&self, _: &CreateCustomer,
+              #[meta(config::Path("services"))] urls: Load<Services>) { /* urls.customer_url */ }
+}
+
+let ctx = Setup::new()
+    .handler::<Gateway>()
+    .install(config::Feature::new(ValueProvider::new(json!({ "services": { .. } }))))
+    .build();
+let urls = ctx.config::<Services>("services").await?;   // Arc<Services>, outside a handler
+```
+
+- A `Load<T>` parameter (or constructor parameter) loads `T: Settings` from the installed `Provider` and
+  derefs to it. Without metadata it loads the root; `#[meta(config::Path("a.b"))]` loads a dotted path
+  (array indices work too: `databases.1.name`); `#[meta(config::Flat)]` flattens the objects into dotted
+  keys, so a struct can name nested values with `#[serde(rename = "services.customerUrl")]` (Go's
+  `path:",flat"`).
+- `Settings` is a `DeserializeOwned` type with an optional `validate(&self) -> Result<(), String>` (Go's
+  `Validate()`). It is implemented for strings, numbers, `bool`, `serde_json::Value` and json maps, and
+  for `Option`, `Vec`, `HashMap<String, _>` and `BTreeMap<String, _>` of settings.
+- Loaded configurations are cached per type, path and flatness: every `Load<T>` of the same configuration
+  shares one `Arc<T>`.
+- **Failures:** a configuration that doesn't deserialize or validate fails with `Error::Config(msg)`
+  (displayed as `config: msg`), a hard error that fails the handler. A path that doesn't exist reads as
+  `null`, so it is also `Error::Config`, unless `T` accepts `null` (`Load<Option<T>>` gives `None`). It is
+  not `Error::Unresolved`: a missing configuration is a deployment mistake that should surface, not make
+  the binding silently not match. Only when the feature isn't installed is `Load<T>` unresolved (a soft
+  error); `ctx.config` then fails with `Error::NotHandled`.
+- `ctx.config::<T>(path)` and `ctx.config_flat::<T>(path)` load without a handler (`""` is the root), like
+  Go's `provides.Type[T](h, &config.Load{Path: ..})`.
+- Providers implement `config::Provider::get(path, flat) -> Result<serde_json::Value, Error>`.
+  `ValueProvider` serves an in-memory json value.
+- **`config-rs` feature:** `ConfigRsProvider::new(config)` serves a `config::Config` from the `config`
+  crate (files, environment, ..), Go's `config/koanf`. It converts objects whose keys are all integers into
+  arrays (`config::convert_slices`, Go's `ConvertSlices`), so `APP__DATABASES__0__NAME` loads into a `Vec`.
+  The `config` crate lowercases environment keys, and reads environment values as strings unless
+  `Environment::try_parsing(true)` is set.
+
 ### The `api` package: messaging, stash, scheduling, routing
 
 ```rust
@@ -615,6 +672,11 @@ let items: Vec<Instance> = Json::new(&ctx).decode_slice_many_any(bytes).await?; 
 | nil slices encode as `null` | empty `Vec`s encode as `[]` | |
 | decoding `[]any` into typed elements | `Json::decode_slice_many_any` returns `Vec<Instance>` | `decode_slice_any` still returns a `serde_json::Value` for an untyped array |
 | mime parts, multipart, `Scheduler.New` | not ported | belong with `http` |
+| `config.Load` with `path:"x"` / `path:",flat"` struct tags | `Load<T>` with `#[meta(config::Path("x"))]` / `#[meta(config::Flat)]` | metadata instead of tags |
+| `config.Provider.Unmarshal(path, flat, out)` | `Provider::get(path, flat)` returns a `serde_json::Value` that the factory deserializes | serde does the unmarshaling |
+| `Validate() error` found by reflection | `Settings::validate`, implemented per type (a default no-op) | traits can't be detected at runtime |
+| A missing config path unmarshals into a zero value | `null`: `Error::Config` unless the type accepts `null` (`Option<T>`) | serde has no zero values |
+| `config/koanf` | `config::ConfigRsProvider` over the `config` crate (`config-rs` feature); slices converted on every load | the `config` crate is Rust's koanf |
 | `logs.Feature(logr.Logger)`: a `logr.Logger` provided per handler, named after its type, with `verbosity` | `logs::Feature` installs a filter that opens a `tracing` span per handled callback; handlers log with `tracing` macros and their events nest in the span; `.level(..)` sets the span level | `tracing` spans are the Rust idiom for contextual loggers |
 
 ## Known limitations
@@ -664,6 +726,8 @@ let items: Vec<Instance> = Json::new(&ctx).decode_slice_many_any(bytes).await?; 
 | `tests/functions.rs` (8) | role attributes on free functions: handles with injection, provides with `single`, async, `#[maps]`, `#[validates]`, `#[filter]` stacking, calling the function through its type, discovery |
 | `tests/stateless.rs` (6) | methods without `&self`: handles, provides, `#[maps]` and `#[creates]`, async, and the same construction and `single` lifestyle behaviour as with `&self` |
 | `tests/logs.rs` (7) | `logs` feature: "handling"/"completed" inside a `miruken.handle` span with the handler and callback fields, "failed" with the error, handler events nested in the span, no span for `provides`, configurable span level, nothing without the feature installed |
+| `tests/config.rs` (18) | `config` feature, port of Go's koanf provider test over `ValueProvider`: load (resolve, constructor, method with a nested command, validation), partial (path, array index, flat, method with `Flat` and `Path` metadata), flattening, caching per type/path/flatness and across `Load` parameters, unknown paths and `Option`, no feature installed, `convert_slices` (Go's Nothing, Simple, Sparse, Nested, plus mixed keys) |
+| `tests/config_rs.rs` (4) | `config-rs` feature: an environment source with a `__` separator, Go's `Env` scenario with indexed arrays, a json file overridden by the environment with a `Load` provider and flat loading, missing paths |
 | `tests/discover.rs` (1) | link-time discovery |
 | `tests/ui.rs` (1) | `trybuild` compile-fail cases in `tests/ui/`: `#[init]` without a receiver, `&mut self` and `self` by value on `#[handles]`, conflicting lifestyles |
 
@@ -1536,6 +1600,47 @@ C7 (rooted scoped lifestyle: core, then macro option and tests) and C8 (decode u
   handler's own `info!` nested in the span; `provides` producing no span or events; `.level(TRACE)`; and
   nothing recorded without the feature installed. Two doctests (module and `Feature`).
   `tracing` and `tracing-subscriber` (no default features; `registry`, `std`) are dev-dependencies.
+- **Verification:** `cargo fmt --all --check`, clippy `--workspace --all-features --all-targets -D warnings`,
+  `cargo test --workspace` with all features and with no default features, and `cargo doc --no-deps -p
+  miruken` (no warnings; also with `--all-features`) all pass.
+
+### 28. G1–G3: `config`
+
+**Request:** TASKS.md G1 (`config`: provider trait, `Load<T>` dependency, feature), G2 (port the Go provider
+tests) and G3 (adapter for the `config` crate).
+
+- New `config` feature (`= ["json"]`, reusing `serde_json`) and `miruken/src/config.rs`: `Provider`,
+  `ValueProvider`, `Settings`, the `Path` / `Flat` metadata, `Load<T>`, `ConfigFactory` and `Feature`. The
+  factory is provided by a private `Configs` handler instance, like `JsonTypes`. `Error::Config(String)` is
+  new, behind the feature.
+- **Metadata.** The task suggested `config::Path("server")`; Go's `,flat` option became a separate `Flat`
+  marker, since `#[meta]` values stack. An empty path is the root, as in Go.
+- **Flat** flattens nested objects into dotted keys and keeps arrays as values, which is what koanf's
+  `FlatPaths` does with the `path` tag; Go's flat test and its `Repository` method port directly.
+- **Unknown paths** read as `null` and fail with `Error::Config` (naming the type and path) unless the type
+  accepts `null`. G2 asked to choose between `Unresolved` and `Config`: `Unresolved` is soft, so a missing
+  configuration would silently make a handler not match and surface as `NotHandled`, far from the cause. Go's
+  `Validate` scenario loads a missing path into a zero `AppConfig` and fails validation; serde has no zero
+  values, so the port fails validation on a present path without `env` (`services`) and tests the missing
+  path separately.
+- **Caching** keys on `(TypeId, Option<String>, flat)` and stores `Instance`s. The lock is a std `Mutex`
+  that is never held across `.await` (providers are synchronous). Two racing first loads both deserialize;
+  the first cached wins, so callers still share one `Arc`.
+- `Settings` has impls for the primitive and json types so that Go's `env string` and `map[string]any`
+  parameters port as `Load<String>` / `Load<Value>`, plus `Option`, `Vec` and string-keyed maps.
+- `Composer::config` / `config_flat` load outside a handler (Go's `provides.Type[T](h, &config.Load{..})`),
+  defined in `config.rs`.
+- **`config-rs`** (`= ["config", "dep:config_rs"]`, `config` 0.15 without default features, with `json` and
+  `toml`): `ConfigRsProvider` reads the root with `try_deserialize::<Value>()` and paths with
+  `get::<Value>(path)`, maps `ConfigError::NotFound` to `null`, then applies `convert_slices` and flattening.
+  Go applies `ConvertSlices` only through its koanf merge function; the adapter applies it to every load,
+  since the `config` crate has no merge hook. The submodule is `config/config_rs.rs` and refers to the crate
+  as `::config_rs`.
+- **Problems hit:** the `config` crate lowercases environment keys (and its `convert_case` runs after
+  that), so Go's `Env` scenario uses lowercase field names; environment values are strings unless
+  `try_parsing(true)`. Tests use `Environment::source(Some(map))` instead of the real environment.
+- **Tests:** `tests/config.rs` (18) and `tests/config_rs.rs` (4), see the Tests table; doctests on the
+  module and on `ConfigRsProvider`.
 - **Verification:** `cargo fmt --all --check`, clippy `--workspace --all-features --all-targets -D warnings`,
   `cargo test --workspace` with all features and with no default features, and `cargo doc --no-deps -p
   miruken` (no warnings; also with `--all-features`) all pass.

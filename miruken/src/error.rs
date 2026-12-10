@@ -56,6 +56,9 @@ pub enum Error {
     /// Json encoding or decoding failed.
     #[cfg(feature = "json")]
     Json(crate::api::json::JsonError),
+    /// A configuration could not be loaded, deserialized or validated.
+    #[cfg(feature = "config")]
+    Config(String),
     /// A handler, constructor, init method or filter failed.
     Failed(Arc<dyn StdError + Send + Sync>),
     /// A request or state the handler rejects. For handler authors; the library
@@ -140,6 +143,8 @@ impl fmt::Display for Error {
             Error::BatchCanceled(cause) => write!(f, "batch canceled: {cause}"),
             #[cfg(feature = "json")]
             Error::Json(e) => write!(f, "{e}"),
+            #[cfg(feature = "config")]
+            Error::Config(msg) => write!(f, "config: {msg}"),
             Error::Failed(e) => write!(f, "{e}"),
             Error::Invalid(msg) => f.write_str(msg),
             Error::Validation(outcome) => write!(f, "{outcome}"),

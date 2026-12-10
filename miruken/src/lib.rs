@@ -104,6 +104,13 @@
 //! With the `logs` feature, installing `logs::Feature` wraps every handled callback in
 //! a `tracing` span and logs when it starts, completes and fails (Go's `logs` package).
 //!
+//! # Configuration
+//!
+//! With the `config` feature, installing `config::Feature` with a `config::Provider`
+//! lets handlers take typed, validated configuration as `config::Load<T>` parameters
+//! (Go's `config` package). The `config-rs` feature adds a provider over the `config`
+//! crate (files, environment).
+//!
 //! # Lifestyles and contexts
 //!
 //! Provided instances are transient by default. `single` keeps one for the whole
@@ -167,6 +174,8 @@ mod batch;
 mod binding;
 mod callback;
 mod composer;
+#[cfg(feature = "config")]
+pub mod config;
 mod context;
 mod dependency;
 mod effect;

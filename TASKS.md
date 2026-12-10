@@ -102,9 +102,9 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] V2 | Validation adapter for the `garde` crate | — |
 | [x] L1 | `logs`: tracing filter and feature | — |
 | [x] L2 | `logs`: tests | L1 |
-| [ ] G1 | `config`: provider trait, `Load<T>` dependency, feature | — |
-| [ ] G2 | `config`: port the Go provider tests | G1 |
-| [ ] G3 | `config`: adapter for the `config` crate (files, env, slices) | G1 |
+| [x] G1 | `config`: provider trait, `Load<T>` dependency, feature | — |
+| [x] G2 | `config`: port the Go provider tests | G1 |
+| [x] G3 | `config`: adapter for the `config` crate (files, env, slices) | G1 |
 | [ ] S1 | `security`: `Subject` and principals | — |
 | [ ] S2 | `security`: `Authorizes` policy and `Composer::authorize` | S1 |
 | [ ] S3 | `security`: authorization filter and `Error::AccessDenied` | S2 |
