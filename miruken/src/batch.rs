@@ -157,7 +157,10 @@ impl Composer {
                 first_error.get_or_insert(e);
             }
         }
-        first_error.map_or(Ok(output), Err)
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(output),
+        }
     }
 
     /// The current batch's `B`, created on first use; `None` outside a batch or after

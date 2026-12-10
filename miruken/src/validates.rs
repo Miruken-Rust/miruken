@@ -216,9 +216,10 @@ impl Outcome {
                 None => return Vec::new(),
             }
         }
-        target.errors.get(&last).map_or_else(Vec::new, |field| {
-            field.messages.iter().map(String::as_str).collect()
-        })
+        match target.errors.get(&last) {
+            Some(field) => field.messages.iter().map(String::as_str).collect(),
+            None => Vec::new(),
+        }
     }
 
     /// The nested outcome at `path`, if it has errors.
@@ -305,9 +306,10 @@ async fn run(
         }
         composer.handle(&mut cb, true).await
     };
-    result
-        .err()
-        .map_or_else(|| Ok(validation.into_outcome()), |e| Err(e.clone()))
+    match result.err() {
+        Some(e) => Err(e.clone()),
+        None => Ok(validation.into_outcome()),
+    }
 }
 
 impl Composer {

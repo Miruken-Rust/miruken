@@ -33,13 +33,13 @@ pub fn handler(attr: TokenStream, item: TokenStream) -> TokenStream {
     // "unknown attribute" errors on top of the real one.
     let methods = collect_methods(&mut item, &mut errors);
     let describe = expand(&opts, &item, &methods, &mut errors);
-    errors.0.map_or_else(
-        || quote!(#item #describe).into(),
-        |err| {
+    match errors.0 {
+        Some(err) => {
             let err = err.to_compile_error();
             quote!(#item #err).into()
-        },
-    )
+        }
+        None => quote!(#item #describe).into(),
+    }
 }
 
 #[derive(Default)]

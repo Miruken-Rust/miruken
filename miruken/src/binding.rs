@@ -186,9 +186,10 @@ impl Binding {
                 .any(|g| g == "*" || self.groups.contains(g));
         key_matches
             && groups_match
-            && cb
-                .name_constraint()
-                .is_none_or(|name| self.named.as_deref() == Some(name))
+            && match cb.name_constraint() {
+                Some(name) => self.named.as_deref() == Some(name),
+                None => true,
+            }
     }
 }
 
@@ -486,16 +487,14 @@ fn check_open_outcome(
         Outcome::Many(all) => all.as_slice(),
         _ => &[],
     };
-    instances
-        .iter()
-        .find(|i| &i.key() != key)
-        .map_or(Ok(()), |wrong| {
-            Err(Error::TypeMismatch {
-                context: format!("open provider {handler}::{method}"),
-                expected: key.to_string(),
-                found: wrong.type_name().into(),
-            })
-        })
+    match instances.iter().find(|i| &i.key() != key) {
+        Some(wrong) => Err(Error::TypeMismatch {
+            context: format!("open provider {handler}::{method}"),
+            expected: key.to_string(),
+            found: wrong.type_name().into(),
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Implemented by `#[handler]` for each annotated type.
