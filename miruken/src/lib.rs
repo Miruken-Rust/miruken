@@ -19,7 +19,7 @@
 //! #[handler]
 //! impl Greeter {
 //!     #[handles]
-//!     async fn greet(&self, cmd: &Greet, prefix: Arc<Prefix>) -> String {
+//!     async fn greet(cmd: &Greet, prefix: Arc<Prefix>) -> String {
 //!         format!("{} {}", prefix.0, cmd.0)
 //!     }
 //! }
@@ -32,7 +32,7 @@
 //! #[handler]
 //! impl Config {
 //!     #[provides(single)]
-//!     fn prefix(&self) -> Prefix {
+//!     fn prefix() -> Prefix {
 //!         Prefix("Hello")
 //!     }
 //! }

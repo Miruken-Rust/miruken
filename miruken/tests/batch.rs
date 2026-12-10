@@ -24,7 +24,7 @@ struct EmailHandler;
 impl EmailHandler {
     /// Go: `Send(_ *handles.It, send SendEmail, composer miruken.Handler) any`
     #[handles]
-    async fn send(&self, send: &SendEmail, composer: Composer) -> Result<Sent, Error> {
+    async fn send(send: &SendEmail, composer: Composer) -> Result<Sent, Error> {
         if let Some(batch) = composer.batcher::<EmailBatcher>() {
             batch.send(send.0);
             return Ok(Sent(None)); // queued
@@ -37,7 +37,7 @@ impl EmailHandler {
 
     /// Go: `ConfirmSend(..) *promise.Promise[any]`
     #[handles]
-    fn confirm(&self, confirm: &ConfirmSend, composer: Composer) -> Deferred<String> {
+    fn confirm(confirm: &ConfirmSend, composer: Composer) -> Deferred<String> {
         match composer.batcher::<EmailBatcher>() {
             Some(batch) => batch.confirm(confirm.0),
             None => Deferred::ready(confirm.0.into()),
@@ -45,7 +45,7 @@ impl EmailHandler {
     }
 
     #[handles]
-    fn fail_confirm(&self, fail: &FailConfirm, composer: Composer) -> Deferred<String> {
+    fn fail_confirm(fail: &FailConfirm, composer: Composer) -> Deferred<String> {
         match composer.batcher::<EmailBatcher>() {
             Some(batch) => batch.fail(fail.0),
             None => Deferred::ready(fail.0.into()),

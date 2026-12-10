@@ -266,7 +266,7 @@ struct Registration;
 impl Registration {
     /// `None` means not handled, so no email is sent.
     #[handles]
-    fn register(&self, cmd: &Register) -> Option<Effects<u32>> {
+    fn register(cmd: &Register) -> Option<Effects<u32>> {
         (!cmd.email.is_empty()).then(|| {
             Effects::new(42).effect(SendEmail {
                 to: cmd.email.into(),
@@ -330,7 +330,7 @@ struct FooWithNotice;
 impl FooWithNotice {
     /// Providers can return effects too: the key is still `Foo`.
     #[provides]
-    fn foo(&self) -> Effects<Foo> {
+    fn foo() -> Effects<Foo> {
         Effects::new(Foo(Counted::new(7))).command(Bar::default())
     }
 }
@@ -377,7 +377,7 @@ fn cascades_can_be_built_directly() {
     #[handler]
     impl Batch {
         #[handles]
-        fn run(&self, baz: &Baz) -> Effects {
+        fn run(baz: &Baz) -> Effects {
             baz.inc();
             Effects::none().effect(
                 Cascade::new()

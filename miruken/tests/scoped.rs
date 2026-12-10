@@ -307,7 +307,7 @@ struct RequestHandler;
 impl RequestHandler {
     /// Each request runs in its own child context.
     #[handles]
-    async fn handle(&self, foo: &Foo, ctx: Context) -> Result<usize, Error> {
+    async fn handle(foo: &Foo, ctx: Context) -> Result<usize, Error> {
         let request = ctx.child();
         request.store(RequestId(foo.inc() as u32));
         let log = request.require::<RequestLog>().await?;

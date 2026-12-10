@@ -14,7 +14,7 @@ struct Greeter;
 #[handler]
 impl Greeter {
     #[handles]
-    fn hello(&self, msg: &Hello, punctuation: Arc<char>) -> String {
+    fn hello(msg: &Hello, punctuation: Arc<char>) -> String {
         format!("hello {}{}", msg.0, punctuation)
     }
 }
@@ -25,7 +25,7 @@ struct Punctuation;
 #[handler]
 impl Punctuation {
     #[provides]
-    fn bang(&self) -> char {
+    fn bang() -> char {
         '!'
     }
 }

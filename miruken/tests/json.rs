@@ -61,7 +61,7 @@ struct PlayerMapper;
 #[handler]
 impl PlayerMapper {
     #[maps(key = "application/json")]
-    fn to_player_json(&self, data: &PlayerData) -> Vec<u8> {
+    fn to_player_json(data: &PlayerData) -> Vec<u8> {
         format!(
             r#"{{"id":{},"name":"{}"}}"#,
             data.id,
@@ -78,7 +78,7 @@ struct TypeIdMapper;
 #[handler]
 impl TypeIdMapper {
     #[maps(key = "type:info:dotnet")]
-    fn player_dotnet(&self, _: &PlayerData) -> TypeFieldInfo {
+    fn player_dotnet(_: &PlayerData) -> TypeFieldInfo {
         TypeFieldInfo {
             type_field: "$type".into(),
             type_value: "Player,TeamApi".into(),
@@ -87,7 +87,7 @@ impl TypeIdMapper {
     }
 
     #[maps(key = "type:info:dotnet")]
-    fn team_dotnet(&self, _: &TeamData) -> TypeFieldInfo {
+    fn team_dotnet(_: &TeamData) -> TypeFieldInfo {
         TypeFieldInfo {
             type_field: "$type".into(),
             type_value: "Team,TeamApi".into(),

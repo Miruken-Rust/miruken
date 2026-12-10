@@ -35,7 +35,7 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 **Key APIs you will use** (read the files for details):
 - `#[handler] impl T { #[handles] fn ..; #[provides] fn ..; #[validates] fn ..; #[policy(P)] fn .. }`.
   See README → Guide → Handlers and policies. `&self` is optional on handles, provides and policy
-  methods: leave it out when the method needs no handler state (the handler isn't constructed then).
+  methods: leave it out when the method needs no handler state. Behaviour is the same either way.
 - `Setup::new().handler::<T>().instance(t).raw(h).filter_spec(spec).install(feature).build()` returns a
   `Context`, which derefs to a `Composer`. See `miruken/src/setup.rs`. `Feature` is the trait for
   reusable setup bundles.

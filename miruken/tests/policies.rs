@@ -33,7 +33,7 @@ struct EntityMapper;
 impl EntityMapper {
     /// Go: `func (m *EntityMapper) ToDto(_ *maps.It, e *Entity) EntityDto`
     #[maps]
-    async fn to_dto(&self, entity: &Entity, locale: Arc<Locale>) -> EntityDto {
+    async fn to_dto(entity: &Entity, locale: Arc<Locale>) -> EntityDto {
         EntityDto {
             id: entity.id.to_string(),
             label: format!("{} ({})", entity.name, locale.0),
@@ -42,18 +42,18 @@ impl EntityMapper {
 
     /// Go: `_ *struct{ maps.It; maps.Format `to:"application/json"` }`
     #[maps(key = "application/json")]
-    fn to_json(&self, entity: &Entity) -> String {
+    fn to_json(entity: &Entity) -> String {
         format!(r#"{{"id":{},"name":"{}"}}"#, entity.id, entity.name)
     }
 
     #[maps(key = "text/csv")]
-    fn to_csv(&self, entity: &Entity) -> Option<String> {
+    fn to_csv(entity: &Entity) -> Option<String> {
         (!entity.name.contains(',')).then(|| format!("{},{}", entity.id, entity.name))
     }
 
     /// Any source to a debug string.
     #[maps(key = "debug")]
-    fn debug(&self, value: &dyn Any) -> String {
+    fn debug(value: &dyn Any) -> String {
         match value.downcast_ref::<Foo>() {
             Some(foo) => format!("Foo({})", foo.count()),
             None => "?".into(),
@@ -67,7 +67,7 @@ struct LocaleProvider;
 #[handler]
 impl LocaleProvider {
     #[provides]
-    fn locale(&self) -> Locale {
+    fn locale() -> Locale {
         Locale("en")
     }
 }
@@ -196,14 +196,14 @@ struct OrderRules;
 #[handler]
 impl OrderRules {
     #[policy(Validates)]
-    fn quantity(&self, order: &Order, violations: Arc<Violations>) {
+    fn quantity(order: &Order, violations: Arc<Violations>) {
         if order.qty == 0 {
             violations.0.lock().unwrap().push("qty".into());
         }
     }
 
     #[policy(Validates)]
-    async fn sku(&self, order: &Order, violations: Arc<Violations>) -> HandleResult {
+    async fn sku(order: &Order, violations: Arc<Violations>) -> HandleResult {
         if order.sku.is_empty() {
             violations.0.lock().unwrap().push("sku".into());
         }
@@ -212,7 +212,7 @@ impl OrderRules {
 
     /// The same message under `handles` is a different binding.
     #[handles]
-    fn place(&self, order: &Order) -> String {
+    fn place(order: &Order) -> String {
         format!("placed {} x {}", order.qty, order.sku)
     }
 }
@@ -276,7 +276,7 @@ struct UiFeatures;
 #[handler]
 impl UiFeatures {
     #[policy(Features)]
-    fn dark_mode(&self) -> Arc<dyn Feature> {
+    fn dark_mode() -> Arc<dyn Feature> {
         Arc::new(DarkMode)
     }
 

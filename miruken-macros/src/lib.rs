@@ -347,7 +347,8 @@ struct MethodInfo {
     output: ReturnType,
     is_async: bool,
     /// Whether the method takes `&self`. Handles, provides and policy methods may omit it
-    /// (an associated function): the handler instance is then not resolved for the call.
+    /// (an associated function). The handler instance is resolved either way, so the
+    /// behaviour (construction, lifestyle, cycle checks) does not depend on it.
     has_receiver: bool,
     span: Span,
 }
@@ -1195,14 +1196,14 @@ fn finish_method(
     let call = &args.call;
     let await_ = m.await_();
     let mods = binding_modifiers(m);
-    // A method without `self` is an associated function: it needs no handler instance.
-    let (this, callee) = if m.has_receiver {
-        (
-            quote!(let __this = __inv.handler::<Self>().await?;),
-            quote!(__this.#ident),
-        )
+    // The handler is resolved for every method, so omitting `&self` changes nothing but the
+    // call: `Self::method(..)` instead of `__this.method(..)`. `__this` lives to the end of
+    // the call either way.
+    let this = quote!(let __this = __inv.handler::<Self>().await?;);
+    let callee = if m.has_receiver {
+        quote!(__this.#ident)
     } else {
-        (quote!(), quote!(Self::#ident))
+        quote!(Self::#ident)
     };
     let call = if unit {
         quote!(#callee(#(#call),*) #await_;)

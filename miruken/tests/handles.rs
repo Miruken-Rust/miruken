@@ -21,7 +21,7 @@ struct BarHandler;
 #[handler]
 impl BarHandler {
     #[handles]
-    fn handle_bar(&self, bar: &Bar) {
+    fn handle_bar(bar: &Bar) {
         bar.inc();
     }
 }
@@ -54,7 +54,7 @@ struct CounterHandler;
 impl CounterHandler {
     /// Go: `HandleCounted(_ *handles.It, counter Counter) (Counter, HandleResult)`
     #[handles]
-    fn handle_foo(&self, foo: &Foo) -> HandleResult {
+    fn handle_foo(foo: &Foo) -> HandleResult {
         match foo.inc() {
             c if c % 3 == 0 => {
                 HandleResult::Failed(Error::Invalid(format!("{c} is divisible by 3")))
@@ -87,7 +87,7 @@ struct OddPong;
 #[handler]
 impl OddPong {
     #[handles]
-    fn pong(&self, ping: &Ping) -> Option<String> {
+    fn pong(ping: &Ping) -> Option<String> {
         (ping.0 % 2 == 1).then(|| format!("odd {}", ping.0))
     }
 }
@@ -98,7 +98,7 @@ struct AnyPong;
 #[handler]
 impl AnyPong {
     #[handles]
-    fn pong(&self, ping: &Ping) -> Result<String, std::fmt::Error> {
+    fn pong(ping: &Ping) -> Result<String, std::fmt::Error> {
         if ping.0 == 0 {
             Err(std::fmt::Error)
         } else {
@@ -136,7 +136,7 @@ struct EverythingHandler;
 impl EverythingHandler {
     /// Go: `HandleEverything(_ *handles.It, callback any)`
     #[handles]
-    fn everything(&self, cb: &dyn Any) -> HandleResult {
+    fn everything(cb: &dyn Any) -> HandleResult {
         if let Some(foo) = cb.downcast_ref::<Foo>() {
             foo.inc();
             HandleResult::Handled
@@ -186,7 +186,7 @@ impl Shared {
     }
 
     #[provides(strict)]
-    fn strict_bars(&self) -> Vec<Arc<Bar>> {
+    fn strict_bars() -> Vec<Arc<Bar>> {
         vec![Arc::new(Bar(Counted::new(100)))]
     }
 }
@@ -198,31 +198,26 @@ struct DependencyHandler;
 impl DependencyHandler {
     /// Go: `RequiredDependency(_ *handles.It, foo *Foo, bar *Bar)`
     #[handles]
-    fn required(&self, boo: &Boo, foo: Arc<Foo>) -> usize {
+    fn required(boo: &Boo, foo: Arc<Foo>) -> usize {
         boo.inc();
         foo.count()
     }
 
     /// Go: `OptionalDependency(_ *handles.It, bar *Bar, _ *struct{ args.Optional }, foo *Foo)`
     #[handles]
-    fn optional(&self, baz: &Baz, missing: Option<Arc<Bam>>) -> bool {
+    fn optional(baz: &Baz, missing: Option<Arc<Bam>>) -> bool {
         baz.inc();
         missing.is_some()
     }
 
     /// Go: `RequiredSliceDependency(_ *handles.It, boo *Boo, bars []*Bar)`
     #[handles]
-    fn slice(
-        &self,
-        _bam: &Bam,
-        bars: Vec<Arc<Bar>>,
-        #[strict] strict: Vec<Arc<Bar>>,
-    ) -> (usize, usize) {
+    fn slice(_bam: &Bam, bars: Vec<Arc<Bar>>, #[strict] strict: Vec<Arc<Bar>>) -> (usize, usize) {
         (bars.len(), strict.len())
     }
 
     #[handles]
-    fn unresolvable(&self, _foo: &Foo, _bam: Arc<Bam>) {
+    fn unresolvable(_foo: &Foo, _bam: Arc<Bam>) {
         unreachable!("Bam is never provided");
     }
 }
@@ -288,7 +283,7 @@ struct KeyProvider;
 impl KeyProvider {
     /// Go: `ProvideKey(_ *struct{ provides.It `key:"Foo"` }) *Foo`
     #[provides(key = "Foo")]
-    fn keyed(&self) -> Arc<Foo> {
+    fn keyed() -> Arc<Foo> {
         Arc::new(Foo(Counted::new(42)))
     }
 }
@@ -300,7 +295,7 @@ struct KeyConsumer;
 impl KeyConsumer {
     /// Go: `_ *struct{ args.Key `of:"Foo"` }, foo *Foo`
     #[handles]
-    fn handle_bar(&self, _bar: &Bar, #[key("Foo")] foo: Arc<Foo>) -> usize {
+    fn handle_bar(_bar: &Bar, #[key("Foo")] foo: Arc<Foo>) -> usize {
         foo.count()
     }
 }
@@ -359,7 +354,6 @@ struct DependencyResolverHandler;
 impl DependencyResolverHandler {
     #[handles]
     fn use_resolver(
-        &self,
         _foo: &Foo,
         #[resolver(Configuration)]
         #[meta(DateFormat("02 Jan 06 15:04 MST"))]

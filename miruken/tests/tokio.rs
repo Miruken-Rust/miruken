@@ -20,7 +20,7 @@ struct PingHandler;
 #[handler]
 impl PingHandler {
     #[handles]
-    async fn ping(&self, ping: &Ping) -> String {
+    async fn ping(ping: &Ping) -> String {
         sleep(Duration::from_millis(ping.0)).await;
         format!("pong after {}ms", ping.0)
     }
@@ -78,7 +78,7 @@ struct ConfirmHandler;
 #[handler]
 impl ConfirmHandler {
     #[handles]
-    async fn confirm(&self, confirm: &Confirm, composer: Composer) -> Deferred<String> {
+    async fn confirm(confirm: &Confirm, composer: Composer) -> Deferred<String> {
         sleep(Duration::from_millis(5)).await;
         match composer.batcher::<ConfirmBatcher>() {
             Some(batch) => batch.confirm(confirm.0),
@@ -167,7 +167,7 @@ struct WorkHandler;
 #[handler]
 impl WorkHandler {
     #[handles]
-    async fn work(&self, work: &Work, finished: Arc<Finished>) -> Done {
+    async fn work(work: &Work, finished: Arc<Finished>) -> Done {
         sleep(Duration::from_millis(work.0)).await;
         finished.0.lock().unwrap().push(work.0);
         Done(work.0)

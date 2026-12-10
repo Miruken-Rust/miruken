@@ -17,7 +17,7 @@
 //! #[handler]
 //! impl Quotes {
 //!     #[handles]
-//!     fn quote(&self, get: &GetQuote) -> Quote {
+//!     fn quote(get: &GetQuote) -> Quote {
 //!         Quote(get.0, get.0.len() as u32)
 //!     }
 //! }

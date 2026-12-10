@@ -96,7 +96,7 @@ fn open_and_regular_providers_combine() {
     #[handler]
     impl MoreSettings {
         #[provides]
-        fn db(&self) -> DbSettings {
+        fn db() -> DbSettings {
             DbSettings {
                 url: "sqlite::memory:".into(),
             }
@@ -198,7 +198,7 @@ struct PluginRegistry;
 impl PluginRegistry {
     /// Answers `dyn Plugin` with several instances, built from an injected dependency.
     #[provides(any)]
-    async fn plugins(&self, key: &Key, prefix: Arc<String>) -> Option<Vec<Instance>> {
+    async fn plugins(key: &Key, prefix: Arc<String>) -> Option<Vec<Instance>> {
         key.is::<dyn Plugin>().then(|| {
             ["a", "b"]
                 .into_iter()
@@ -217,7 +217,7 @@ struct Prefix;
 #[handler]
 impl Prefix {
     #[provides]
-    fn prefix(&self) -> String {
+    fn prefix() -> String {
         "plugin-".into()
     }
 }
@@ -252,7 +252,7 @@ struct Liar;
 #[handler]
 impl Liar {
     #[provides(any)]
-    fn provide(&self, key: &Key) -> Option<Instance> {
+    fn provide(key: &Key) -> Option<Instance> {
         key.is::<Foo>().then(|| Instance::new(Bar::default()))
     }
 }
@@ -294,7 +294,7 @@ struct FooProvider;
 #[handler]
 impl FooProvider {
     #[provides]
-    fn foo(&self) -> Foo {
+    fn foo() -> Foo {
         Foo(Counted::new(41))
     }
 }

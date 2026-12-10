@@ -142,7 +142,7 @@ struct PlayerValidator;
 #[handler]
 impl PlayerValidator {
     #[validates]
-    fn must_have_name_and_age(&self, player: &Player, it: &Validation) {
+    fn must_have_name_and_age(player: &Player, it: &Validation) {
         if player.first_name.is_empty() {
             it.add_error("FirstName", r#""First Name" is required"#);
         }
@@ -156,7 +156,7 @@ impl PlayerValidator {
 
     /// Go: `_ *struct{ validates.Group `name:"Recreational"` }`
     #[validates(group = "Recreational")]
-    fn must_be_ten_or_under(&self, player: &Player, it: &Validation) {
+    fn must_be_ten_or_under(player: &Player, it: &Validation) {
         if player.age.is_some_and(|age| age > 10) {
             it.add_error("DOB", "player must be 10 years old or younger");
         }
@@ -200,7 +200,7 @@ impl TeamValidator {
     }
 
     #[validates]
-    fn remove_team(&self, remove: &RemoveTeam, it: &Validation) {
+    fn remove_team(remove: &RemoveTeam, it: &Validation) {
         if remove.team.id == 0 {
             it.add_error("Id", r#""Id" must be greater than 0"#);
         }
@@ -209,7 +209,7 @@ impl TeamValidator {
     /// Go's `OpenValidator` calls `ValidateMe` on any source that has it; Rust has
     /// no runtime interface checks, so the self-validating type is listed here.
     #[validates]
-    fn self_validating(&self, create: &CreateTeam, it: &Validation) {
+    fn self_validating(create: &CreateTeam, it: &Validation) {
         create.validate_me(it);
     }
 }
@@ -229,7 +229,7 @@ impl TeamHandler {
     }
 
     #[handles]
-    fn remove_team(&self, remove: &RemoveTeam) -> Team {
+    fn remove_team(remove: &RemoveTeam) -> Team {
         Team {
             active: false,
             ..remove.team.clone()
@@ -394,7 +394,7 @@ struct ActiveTeamsOnly;
 #[handler]
 impl ActiveTeamsOnly {
     #[validates]
-    fn active(&self, team: &Team, it: &Validation) {
+    fn active(team: &Team, it: &Validation) {
         if !team.active {
             it.add_error("Active", "team must be active");
         }

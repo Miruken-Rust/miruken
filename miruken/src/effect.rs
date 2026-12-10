@@ -59,7 +59,7 @@ impl fmt::Debug for EffectList {
 ///
 /// ```ignore
 /// #[handles]
-/// fn reserve(&self, cmd: &ReserveSeats) -> Effects<Reservation> {
+/// fn reserve(cmd: &ReserveSeats) -> Effects<Reservation> {
 ///     let reservation = /* .. */;
 ///     Effects::new(reservation)
 ///         .command(SeatReserved { .. })      // cascade to the first handler

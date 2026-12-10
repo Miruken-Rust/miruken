@@ -23,7 +23,7 @@ struct Greeter;
 #[handler]
 impl Greeter {
     #[handles]
-    async fn greet(&self, cmd: &Greet, prefix: Arc<Prefix>) -> String {
+    async fn greet(cmd: &Greet, prefix: Arc<Prefix>) -> String {
         format!("{} {}", prefix.0, cmd.0)
     }
 }
@@ -34,7 +34,7 @@ struct Config;
 #[handler]
 impl Config {
     #[provides(single)]
-    fn prefix(&self) -> Prefix {
+    fn prefix() -> Prefix {
         Prefix("Hello")
     }
 }
@@ -153,10 +153,10 @@ impl Greeter {
 }
 ```
 
-A method without `self` doesn't resolve the handler instance at all, so it doesn't construct the handler
-or run its `#[constructor]`. That also lets a `#[handler(no_constructor)]` type that has no `Default`
-register and handle messages. `&mut self` and `self` by value are still rejected, and `#[init]` still
-needs a receiver, because it runs on a built instance.
+Omitting `&self` changes nothing else: the handler is still resolved and built for the call, so its
+`#[constructor]`, lifestyle (`single`, `scoped`, transient) and cycle checks behave exactly as they do with
+an unused `&self`. `&mut self` and `self` by value are still rejected, and `#[init]` still needs a
+receiver, because it runs on a built instance.
 
 - If there is no `#[constructor]`, the handler is built with `Default`. `no_constructor` means the handler
   can only be registered as an instance.
@@ -297,7 +297,7 @@ struct Validates;
 impl Policy for Validates { const VARIANCE: Variance = Variance::Contravariant; }
 
 #[policy(Validates)]
-fn check(&self, order: &Order) -> Result<(), String> { ... }
+fn check(order: &Order) -> Result<(), String> { ... }
 
 ctx.policy::<Validates>().command_all(&order).await?;
 ```
@@ -322,7 +322,7 @@ ctx.policy::<Validates>().command_all(&order).await?;
 
 ```rust
 #[handles]
-fn reserve(&self, cmd: &ReserveSeats) -> Effects<Reservation> {
+fn reserve(cmd: &ReserveSeats) -> Effects<Reservation> {
     Effects::new(reservation)
         .commands(seats)              // cascade to the first handler (Go's cascade.Post)
         .publish(ReservationMade{..}) // cascade to every handler (Go's cascade.Publish)
@@ -369,12 +369,12 @@ let confirmation = pending.await?;
 
 ```rust
 #[validates]
-fn must_have_name(&self, player: &Player, it: &Validation) {
+fn must_have_name(player: &Player, it: &Validation) {
     if player.first_name.is_empty() { it.add_error("FirstName", "\"First Name\" is required"); }
 }
 
 #[validates(group = "Recreational")]
-fn ten_or_under(&self, player: &Player, it: &Validation) { ... }
+fn ten_or_under(player: &Player, it: &Validation) { ... }
 
 let outcome = ctx.validate(&player).await?;                          // groupless validators only
 let outcome = ctx.validate_groups(&player, ["Recreational"]).await?; // "*" = all groups
@@ -533,7 +533,7 @@ let late: Instance = Json::new(&ctx).decode_slice_any(bytes).await?;  // type fr
 | `tests/api.rs` (25) | port of Go's api tests: post/send/publish (panics, publish to all), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes) |
 | `tests/json.rs` (21) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding) and the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes) |
 | `tests/tokio.rs` (5) | tokio multi-threaded runtime: handlers awaiting tokio timers, a `single` built once across 32 spawned tasks, batch `Deferred`s awaited after the batch, the await-inside-batch guard after the task may have moved threads, overlapping `concurrent` requests |
-| `tests/stateless.rs` (5) | methods without `&self`: handles, provides and `#[maps]`, async, the handler is built only for methods that take `&self`, a handler with no constructor |
+| `tests/stateless.rs` (5) | methods without `&self`: handles, provides and `#[maps]`, async, and the same construction and `single` lifestyle behaviour as with `&self` |
 | `tests/discover.rs` (1) | link-time discovery |
 
 ---
@@ -695,8 +695,8 @@ The macro is in `miruken-macros/src/lib.rs`:
      `gen_inits`.
    - `binding_modifiers` emits builder calls such as `.single()`, `.named(..)`, `.group(..)` and
      `.filter(..)`.
-   - `MethodInfo::has_receiver` records whether the method takes `&self`. `finish_method` then calls
-     `__this.method(..)` after resolving the handler, or `Self::method(..)` with no resolve.
+   - `MethodInfo::has_receiver` records whether the method takes `&self`. `finish_method` always resolves
+     the handler, then calls `__this.method(..)` or, with no receiver, `Self::method(..)`.
 3. **The binding closure.** `gen_binding` emits `Binding::new(policy, key, name, move |__inv| { ..
    __private::boxed(async move { body; conv }) })`.
    - Per-parameter state is created **once per `describe()`** and cloned into each call: an
@@ -1179,13 +1179,17 @@ polymorphic types could be supported, then to add that capability to the end of 
 - `miruken-macros/src/lib.rs`: `MethodInfo` gained `has_receiver`. `#[handles]`, `#[provides]` and the
   policy attributes no longer require `&self`. `#[init]` still does, with the clearer message
   "#[init] needs a `&self` or `&mut self` receiver". `&mut self` and `self` by value are still errors.
-- `finish_method` emits `Self::method(..)` without resolving the handler instance when there is no
-  receiver, so the handler isn't constructed for that call.
+- `finish_method` still resolves the handler for every method, so behaviour is identical. A method
+  without a receiver is called as `Self::method(..)` instead of `__this.method(..)`.
 - New `miruken/tests/stateless.rs` (5 tests): handles and provides without `self` and with a dependency;
-  an async method; a handler whose `#[constructor]` counts calls (built only when a `&self` method runs);
-  a `#[handler(no_constructor)]` type with no `Default`; a `#[maps]` method without `self`.
+  an async method; a transient handler's `#[constructor]` still runs for a method without `self`; a
+  `single` handler is built once across calls; a `#[maps]` method without `self`.
+- **Cleanup:** removed the unused `&self` from the 81 handles/provides/policy methods whose bodies never
+  used it, in the library, the tests and the doc examples. The full suite gives the same results as before
+  (151 passing, with all features and with none), which is what identical behaviour looks like.
 - README: the Guide explains the optional receiver, the attribute table and the cheat sheet mention it,
-  and the Tests table and the test count are updated. TASKS.md's ground rules note it.
+  the examples drop the unused `&self`, and the Tests table and the test count are updated. TASKS.md's
+  ground rules note it.
 - **Verification:** `cargo fmt --all --check`, clippy `--workspace --all-features --all-targets
   -D warnings`, `cargo test --workspace` with all features and with no default features, and
   `cargo doc --no-deps -p miruken` (no warnings) all pass.

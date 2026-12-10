@@ -6,7 +6,7 @@
 //! ```ignore
 //! #[handles]
 //! #[filter(instance = Routes::scheme("trash"))]
-//! fn trash(&self, routed: &Routed) { /* .. */ }
+//! fn trash(routed: &Routed) { /* .. */ }
 //! ```
 //!
 //! Sending a `Routed` always answers with a [`Deferred<Instance>`](Deferred):
@@ -132,7 +132,7 @@ impl PassThroughRouter {
     #[filter(instance = Routes::scheme("pass-through"))]
     // Spelled out: the macro reads return shapes syntactically, so the `Response`
     // alias would hide the `Result` from it.
-    async fn pass(&self, routed: &Routed, composer: Composer) -> Result<Instance, Error> {
+    async fn pass(routed: &Routed, composer: Composer) -> Result<Instance, Error> {
         composer.send_message(&routed.message).await
     }
 }

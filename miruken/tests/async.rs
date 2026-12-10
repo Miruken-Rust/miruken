@@ -92,7 +92,7 @@ struct GreetingProvider;
 #[handler]
 impl GreetingProvider {
     #[provides]
-    async fn greeting(&self) -> Greeting {
+    async fn greeting() -> Greeting {
         yield_now().await;
         Greeting("Hello")
     }
@@ -104,14 +104,14 @@ struct GreetHandler;
 #[handler]
 impl GreetHandler {
     #[handles]
-    async fn greet(&self, cmd: &Greet, db: Arc<Database>) -> Option<String> {
+    async fn greet(cmd: &Greet, db: Arc<Database>) -> Option<String> {
         yield_now().await;
         db.connected
             .then(|| format!("{}, {}!", db.greeting.0, cmd.0))
     }
 
     #[handles]
-    async fn count(&self, bar: &Bar) {
+    async fn count(bar: &Bar) {
         yield_now().await;
         bar.inc();
     }
@@ -184,7 +184,7 @@ struct TimedHandler;
 #[handler(filter(TimingFilter))]
 impl TimedHandler {
     #[handles]
-    async fn handle_foo(&self, foo: &Foo) -> usize {
+    async fn handle_foo(foo: &Foo) -> usize {
         yield_now().await;
         foo.inc()
     }
@@ -258,7 +258,7 @@ struct LazyMissing;
 #[handler]
 impl LazyMissing {
     #[handles]
-    async fn handle_foo(&self, _foo: &Foo, bam: Lazy<Bam>) -> String {
+    async fn handle_foo(_foo: &Foo, bam: Lazy<Bam>) -> String {
         match bam.get().await {
             Ok(_) => "found".into(),
             Err(e) => e.to_string(),

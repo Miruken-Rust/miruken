@@ -27,7 +27,7 @@ struct MissionControlHandler;
 #[handler]
 impl MissionControlHandler {
     #[handles]
-    async fn launch(&self, launch: &Launch) -> String {
+    async fn launch(launch: &Launch) -> String {
         if launch.missile == "Tomahawk" {
             panic!("launch misfire: {}", launch.missile);
         }
@@ -35,7 +35,7 @@ impl MissionControlHandler {
     }
 
     #[handles]
-    fn track(&self, track: &MissileTracked) {
+    fn track(track: &MissileTracked) {
         track.count.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -46,7 +46,7 @@ struct PresidentHandler;
 #[handler]
 impl PresidentHandler {
     #[handles]
-    fn track(&self, track: &MissileTracked) {
+    fn track(track: &MissileTracked) {
         track.count.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -169,7 +169,7 @@ struct OrderHandler;
 impl OrderHandler {
     #[handles]
     #[filter(CancelOrderFilter)]
-    fn cancel(&self, _cancel: &CancelOrder, order: Arc<Order>) -> Arc<Order> {
+    fn cancel(_cancel: &CancelOrder, order: Arc<Order>) -> Arc<Order> {
         *order.status.lock().unwrap() = OrderStatus::Canceled;
         order
     }
@@ -223,7 +223,7 @@ struct StashProbe;
 #[handler]
 impl StashProbe {
     #[handles]
-    fn probe(&self, probe: &InStash, composer: miruken::Composer) {
+    fn probe(probe: &InStash, composer: miruken::Composer) {
         probe.0(&composer);
     }
 }
@@ -317,7 +317,7 @@ struct StockQuoteHandler;
 #[handler]
 impl StockQuoteHandler {
     #[handles]
-    async fn quote(&self, quote: &GetStockQuote) -> Result<StockQuote, Error> {
+    async fn quote(quote: &GetStockQuote) -> Result<StockQuote, Error> {
         if quote.symbol == "EX" {
             return Err(Error::Invalid("stock exchange is down".into()));
         }
@@ -328,7 +328,7 @@ impl StockQuoteHandler {
     }
 
     #[handles]
-    fn sell(&self, sell: &SellStock) -> Result<(), Error> {
+    fn sell(sell: &SellStock) -> Result<(), Error> {
         if sell.symbol == "EX" {
             return Err(Error::Invalid("stock exchange is down".into()));
         }
@@ -464,7 +464,7 @@ impl TrashHandler {
     /// Go: `_ *struct{ handles.It; api.Routes `scheme:"trash"` }, routed api.Routed`
     #[handles]
     #[filter(instance = Routes::scheme("trash"))]
-    fn trash(&self, routed: &Routed, trash: Arc<Trash>) {
+    fn trash(routed: &Routed, trash: Arc<Trash>) {
         trash.0.lock().unwrap().push(routed.message.clone());
     }
 }

@@ -116,7 +116,7 @@ impl FilteringHandler {
     #[filter(LogFilter)]
     #[filter(ExceptionFilter, required)]
     #[filter(AbortFilter)]
-    fn handle_bar(&self, bar: &Bar, trace: Arc<Trace>) {
+    fn handle_bar(bar: &Bar, trace: Arc<Trace>) {
         trace.push("handler");
         bar.inc();
     }
@@ -126,7 +126,7 @@ impl FilteringHandler {
     #[skip_filters]
     #[filter(LogFilter)]
     #[filter(ExceptionFilter, required)]
-    fn handle_boo(&self, boo: &Boo, trace: Arc<Trace>) {
+    fn handle_boo(boo: &Boo, trace: Arc<Trace>) {
         trace.push("handler");
         boo.inc();
     }
@@ -135,7 +135,7 @@ impl FilteringHandler {
     #[handles]
     #[filter(LogFilter, order = 10)]
     #[filter(ExceptionFilter)]
-    fn handle_baz(&self, _baz: &Baz, trace: Arc<Trace>) {
+    fn handle_baz(_baz: &Baz, trace: Arc<Trace>) {
         trace.push("handler");
     }
 }
@@ -220,7 +220,7 @@ struct Audited;
 #[handler(filter(LogFilter))]
 impl Audited {
     #[handles]
-    fn handle_foo(&self, _foo: &Foo, trace: Arc<Trace>) {
+    fn handle_foo(_foo: &Foo, trace: Arc<Trace>) {
         trace.push("handler");
     }
 }

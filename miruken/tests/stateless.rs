@@ -1,5 +1,5 @@
 //! Handler methods without `self`: `#[handles]`, `#[provides]` and policy methods may be
-//! associated functions. The handler instance is not resolved for them.
+//! associated functions. They behave exactly like a method with an unused `&self`.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -63,7 +63,7 @@ struct Stateless(&'static str);
 
 struct Stateful(&'static str);
 
-/// Counts how often the handler itself is constructed.
+/// Counts how often the handler itself is constructed (the default lifestyle is transient).
 struct Counting {
     suffix: &'static str,
 }
@@ -88,36 +88,51 @@ impl Counting {
 }
 
 #[test]
-fn handler_instance_is_only_built_for_methods_with_self() {
+fn omitting_self_does_not_change_how_the_handler_is_built() {
     block_on(async {
         let ctx = Setup::new().handler::<Counting>().build();
 
         assert_eq!(ctx.request::<String>(&Stateless("a")).await.unwrap(), "a");
-        assert_eq!(BUILT.load(Ordering::SeqCst), 0, "no instance needed");
+        assert_eq!(
+            BUILT.load(Ordering::SeqCst),
+            1,
+            "built, as with an unused `&self`"
+        );
 
         assert_eq!(ctx.request::<String>(&Stateful("b")).await.unwrap(), "b!");
-        assert_eq!(BUILT.load(Ordering::SeqCst), 1, "built for `&self` method");
+        assert_eq!(BUILT.load(Ordering::SeqCst), 2, "transient: built per call");
     })
 }
 
-/// A handler type that cannot be constructed at all still works when it has no `self`.
-struct NoConstructor;
+static SINGLES: AtomicUsize = AtomicUsize::new(0);
 
-#[handler(no_constructor)]
-impl NoConstructor {
+struct Ping;
+
+/// A `single` handler is built once, however many methods without `self` run.
+struct Shared;
+
+#[handler(single)]
+impl Shared {
+    #[constructor]
+    fn new() -> Self {
+        SINGLES.fetch_add(1, Ordering::SeqCst);
+        Shared
+    }
+
     #[handles]
-    fn double(cmd: &Double) -> u32 {
-        cmd.0 * 2
+    fn ping(_ping: &Ping) -> u32 {
+        7
     }
 }
 
-struct Double(u32);
-
 #[test]
-fn handler_without_constructor_needs_no_self() {
+fn single_lifestyle_applies_to_methods_without_self() {
     block_on(async {
-        let ctx = Setup::new().handler::<NoConstructor>().build();
-        assert_eq!(ctx.request::<u32>(&Double(21)).await.unwrap(), 42);
+        let ctx = Setup::new().handler::<Shared>().build();
+        for _ in 0..3 {
+            assert_eq!(ctx.request::<u32>(&Ping).await.unwrap(), 7);
+        }
+        assert_eq!(SINGLES.load(Ordering::SeqCst), 1);
     })
 }
 
@@ -126,9 +141,10 @@ struct Celsius(f64);
 #[derive(Debug, PartialEq)]
 struct Fahrenheit(f64);
 
+#[derive(Default)]
 struct Converter;
 
-#[handler(no_constructor)]
+#[handler]
 impl Converter {
     #[maps]
     fn to_fahrenheit(celsius: &Celsius) -> Fahrenheit {

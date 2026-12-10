@@ -45,7 +45,7 @@ struct ListProvider;
 impl ListProvider {
     /// Go: `ProvideFooSlice(*provides.It) []*Foo` provides each element.
     #[provides]
-    fn foos(&self) -> Vec<Arc<Foo>> {
+    fn foos() -> Vec<Arc<Foo>> {
         vec![
             Arc::new(Foo(Counted::new(1))),
             Arc::new(Foo(Counted::new(2))),
@@ -225,12 +225,12 @@ struct Endpoints;
 #[handler]
 impl Endpoints {
     #[provides(named = "primary")]
-    fn primary(&self) -> String {
+    fn primary() -> String {
         "https://primary".into()
     }
 
     #[provides(named = "backup")]
-    fn backup(&self) -> String {
+    fn backup() -> String {
         "https://backup".into()
     }
 }
@@ -241,7 +241,7 @@ struct Client;
 #[handler]
 impl Client {
     #[handles]
-    fn call(&self, _bar: &Bar, #[named("backup")] url: Arc<String>) -> String {
+    fn call(_bar: &Bar, #[named("backup")] url: Arc<String>) -> String {
         (*url).clone()
     }
 }

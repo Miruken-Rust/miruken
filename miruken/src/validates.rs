@@ -13,7 +13,7 @@
 //! #[handler]
 //! impl PlayerValidator {
 //!     #[validates]
-//!     fn must_have_name(&self, player: &Player, it: &Validation) {
+//!     fn must_have_name(player: &Player, it: &Validation) {
 //!         if player.first_name.is_empty() {
 //!             it.add_error("FirstName", "\"First Name\" is required");
 //!         }
@@ -21,7 +21,7 @@
 //!
 //!     /// Runs only when the "Recreational" group is requested.
 //!     #[validates(group = "Recreational")]
-//!     fn ten_or_under(&self, player: &Player, it: &Validation) {
+//!     fn ten_or_under(player: &Player, it: &Validation) {
 //!         if player.age > 10 {
 //!             it.add_error("Age", "player must be 10 years old or younger");
 //!         }

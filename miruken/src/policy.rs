@@ -38,7 +38,7 @@ pub enum Variance {
 /// #[handler]
 /// impl OrderRules {
 ///     #[policy(Validates)]
-///     fn positive(&self, order: &Order) -> Result<(), String> {
+///     fn positive(order: &Order) -> Result<(), String> {
 ///         if order.qty == 0 { Err("quantity must be positive".into()) } else { Ok(()) }
 ///     }
 /// }

@@ -35,7 +35,7 @@ impl Scheduler {
     /// Interleaves the requests on the current task (no executor needed); each gets
     /// its own stash.
     #[handles]
-    async fn concurrent(&self, batch: &ConcurrentBatch, composer: Composer) -> ScheduledResult {
+    async fn concurrent(batch: &ConcurrentBatch, composer: Composer) -> ScheduledResult {
         let requests = batch.requests.iter().map(|m| composer.send_message(m));
         ScheduledResult {
             responses: futures::future::join_all(requests).await,
@@ -43,7 +43,7 @@ impl Scheduler {
     }
 
     #[handles]
-    async fn sequential(&self, batch: &SequentialBatch, composer: Composer) -> ScheduledResult {
+    async fn sequential(batch: &SequentialBatch, composer: Composer) -> ScheduledResult {
         let mut responses = Vec::with_capacity(batch.requests.len());
         for request in &batch.requests {
             let response = composer.send_message(request).await;
@@ -57,7 +57,7 @@ impl Scheduler {
     }
 
     #[handles]
-    async fn publish(&self, published: &Published, composer: Composer) -> Result<(), Error> {
+    async fn publish(published: &Published, composer: Composer) -> Result<(), Error> {
         composer.publish_message(&published.0).await
     }
 }
