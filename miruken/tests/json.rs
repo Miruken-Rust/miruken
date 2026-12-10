@@ -62,7 +62,12 @@ struct PlayerMapper;
 impl PlayerMapper {
     #[maps(key = "application/json")]
     fn to_player_json(&self, data: &PlayerData) -> Vec<u8> {
-        format!(r#"{{"id":{},"name":"{}"}}"#, data.id, data.name.to_uppercase()).into_bytes()
+        format!(
+            r#"{{"id":{},"name":"{}"}}"#,
+            data.id,
+            data.name.to_uppercase()
+        )
+        .into_bytes()
     }
 }
 
@@ -110,8 +115,7 @@ const BREAKAWAY: &str = r#""Id":9,"Name":"Breakaway","Players":[{"Id":1,"Name":"
 #[test]
 fn type_id() {
     let ctx = ctx();
-    let info: TypeFieldInfo =
-        block_on(ctx.map_to(&player(0, ""), "type:info:dotnet")).unwrap();
+    let info: TypeFieldInfo = block_on(ctx.map_to(&player(0, ""), "type:info:dotnet")).unwrap();
     assert_eq!(info.type_field, "$type");
     assert_eq!(info.type_value, "Player,TeamApi");
 }
@@ -124,14 +128,29 @@ fn to_json_struct_primitive_array_map() {
             name: "John Smith".into(),
             age: 23,
         };
-        assert_eq!(json::to_string(&ctx, &person).await.unwrap(), r#"{"Name":"John Smith","Age":23}"#);
+        assert_eq!(
+            json::to_string(&ctx, &person).await.unwrap(),
+            r#"{"Name":"John Smith","Age":23}"#
+        );
         assert_eq!(json::to_string(&ctx, &12).await.unwrap(), "12");
         assert_eq!(json::to_string(&ctx, &"hello").await.unwrap(), r#""hello""#);
-        assert_eq!(json::to_string(&ctx, &vec![1, 2, 3]).await.unwrap(), "[1,2,3]");
-        assert_eq!(json::to_string(&ctx, &vec!["A", "B", "C"]).await.unwrap(), r#"["A","B","C"]"#);
-        assert_eq!(json::to_string(&ctx, &vec![Value::Null]).await.unwrap(), "[null]");
+        assert_eq!(
+            json::to_string(&ctx, &vec![1, 2, 3]).await.unwrap(),
+            "[1,2,3]"
+        );
+        assert_eq!(
+            json::to_string(&ctx, &vec!["A", "B", "C"]).await.unwrap(),
+            r#"["A","B","C"]"#
+        );
+        assert_eq!(
+            json::to_string(&ctx, &vec![Value::Null]).await.unwrap(),
+            "[null]"
+        );
         let map = js!({"Id": 2, "Name": "George Best"});
-        assert_eq!(json::to_string(&ctx, &map).await.unwrap(), r#"{"Id":2,"Name":"George Best"}"#);
+        assert_eq!(
+            json::to_string(&ctx, &map).await.unwrap(),
+            r#"{"Id":2,"Name":"George Best"}"#
+        );
     })
 }
 
@@ -166,7 +185,10 @@ fn to_json_typed() {
             format!(r#"{{"@type":"test.TeamData",{BREAKAWAY}}}"#)
         );
         assert_eq!(poly.to_string(&22i64).await.unwrap(), "22");
-        assert_eq!(poly.to_string(&"World".to_string()).await.unwrap(), r#""World""#);
+        assert_eq!(
+            poly.to_string(&"World".to_string()).await.unwrap(),
+            r#""World""#
+        );
     })
 }
 
@@ -175,9 +197,14 @@ fn to_json_typed_array() {
     block_on(async {
         let ctx = ctx();
         let poly = Json::new(&ctx).polymorphic();
-        assert_eq!(poly.to_string(&vec![2i64, 4, 6]).await.unwrap(), r#"{"@type":"[]int","@values":[2,4,6]}"#);
         assert_eq!(
-            poly.to_string(&vec!["X".to_string(), "Y".into(), "Z".into()]).await.unwrap(),
+            poly.to_string(&vec![2i64, 4, 6]).await.unwrap(),
+            r#"{"@type":"[]int","@values":[2,4,6]}"#
+        );
+        assert_eq!(
+            poly.to_string(&vec!["X".to_string(), "Y".into(), "Z".into()])
+                .await
+                .unwrap(),
             r#"{"@type":"[]string","@values":["X","Y","Z"]}"#
         );
         assert_eq!(
@@ -228,7 +255,10 @@ fn to_json_typed_camel_case() {
     };
     let out = block_on(Json::new(&ctx).polymorphic().camel_case().to_string(&team)).unwrap();
     // Go writes a nil slice as null; an empty Vec is [].
-    assert_eq!(out, r#"{"@type":"test.TeamData","id":14,"name":"Liverpool","players":[]}"#);
+    assert_eq!(
+        out,
+        r#"{"@type":"test.TeamData","id":14,"name":"Liverpool","players":[]}"#
+    );
 }
 
 #[test]
@@ -251,14 +281,25 @@ fn to_json_writer() {
         assert_eq!(s(out), "{\"Name\":\"James Webb\",\"Age\":85}\n");
 
         let mut out = Vec::new();
-        Json::new(&ctx).indent("  ").to_writer(&person, &mut out).await.unwrap();
+        Json::new(&ctx)
+            .indent("  ")
+            .to_writer(&person, &mut out)
+            .await
+            .unwrap();
         assert_eq!(s(out), "{\n  \"Name\": \"James Webb\",\n  \"Age\": 85\n}\n");
 
         let mut out = Vec::new();
-        Json::new(&ctx).polymorphic().to_writer(&breakaway(15), &mut out).await.unwrap();
+        Json::new(&ctx)
+            .polymorphic()
+            .to_writer(&breakaway(15), &mut out)
+            .await
+            .unwrap();
         assert_eq!(
             s(out),
-            format!("{{\"@type\":\"test.TeamData\",{}}}\n", BREAKAWAY.replace("\"Id\":9", "\"Id\":15"))
+            format!(
+                "{{\"@type\":\"test.TeamData\",{}}}\n",
+                BREAKAWAY.replace("\"Id\":9", "\"Id\":15")
+            )
         );
     })
 }
@@ -269,19 +310,41 @@ fn to_json_writer() {
 fn from_json_plain() {
     block_on(async {
         let ctx = ctx();
-        let person: Person = json::from_slice(&ctx, br#"{"Name":"Ralph Hall","Age":84}"#).await.unwrap();
-        assert_eq!(person, Person { name: "Ralph Hall".into(), age: 84 });
-        assert_eq!(json::from_slice::<i32>(&ctx, b"9").await.unwrap(), 9);
-        assert_eq!(json::from_slice::<String>(&ctx, br#""hello""#).await.unwrap(), "hello");
-        assert_eq!(json::from_slice::<Vec<i32>>(&ctx, b"[3,6,9]").await.unwrap(), [3, 6, 9]);
+        let person: Person = json::from_slice(&ctx, br#"{"Name":"Ralph Hall","Age":84}"#)
+            .await
+            .unwrap();
         assert_eq!(
-            json::from_slice::<Vec<String>>(&ctx, br#"["E","F","G"]"#).await.unwrap(),
+            person,
+            Person {
+                name: "Ralph Hall".into(),
+                age: 84
+            }
+        );
+        assert_eq!(json::from_slice::<i32>(&ctx, b"9").await.unwrap(), 9);
+        assert_eq!(
+            json::from_slice::<String>(&ctx, br#""hello""#)
+                .await
+                .unwrap(),
+            "hello"
+        );
+        assert_eq!(
+            json::from_slice::<Vec<i32>>(&ctx, b"[3,6,9]")
+                .await
+                .unwrap(),
+            [3, 6, 9]
+        );
+        assert_eq!(
+            json::from_slice::<Vec<String>>(&ctx, br#"["E","F","G"]"#)
+                .await
+                .unwrap(),
             ["E", "F", "G"]
         );
-        let map: Value = json::from_slice(&ctx, br#"{"Name":"Ralph Hall","Age":84}"#).await.unwrap();
+        let map: Value = json::from_slice(&ctx, br#"{"Name":"Ralph Hall","Age":84}"#)
+            .await
+            .unwrap();
         assert_eq!(map["Age"], 84);
         let reader = Cursor::new(r#"{"Name":"Ralph Hall","Age":84}"#);
-        let person: Person = Json::new(&ctx).from_reader(reader).await.unwrap();
+        let person: Person = Json::new(&ctx).decode_reader(reader).await.unwrap();
         assert_eq!(person.age, 84);
     })
 }
@@ -292,14 +355,24 @@ fn from_json_typed() {
         let ctx = ctx();
         let poly = Json::new(&ctx).polymorphic();
         let team: TeamData = poly
-            .from_slice(br#"{"@type":"test.TeamData","Id":9,"Name":"Liverpool"}"#)
+            .decode_slice(br#"{"@type":"test.TeamData","Id":9,"Name":"Liverpool"}"#)
             .await
             .unwrap();
-        assert_eq!(team, TeamData { id: 9, name: "Liverpool".into(), players: vec![] });
-        assert_eq!(poly.from_slice::<i64>(b"99").await.unwrap(), 99);
-        assert_eq!(poly.from_slice::<String>(br#""world""#).await.unwrap(), "world");
+        assert_eq!(
+            team,
+            TeamData {
+                id: 9,
+                name: "Liverpool".into(),
+                players: vec![]
+            }
+        );
+        assert_eq!(poly.decode_slice::<i64>(b"99").await.unwrap(), 99);
+        assert_eq!(
+            poly.decode_slice::<String>(br#""world""#).await.unwrap(),
+            "world"
+        );
         let reader = Cursor::new(r#"{"@type":"test.TeamData","Id":9,"Name":"Manchester United"}"#);
-        let team: TeamData = poly.from_reader(reader).await.unwrap();
+        let team: TeamData = poly.decode_reader(reader).await.unwrap();
         assert_eq!(team.name, "Manchester United");
     })
 }
@@ -309,24 +382,35 @@ fn from_json_typed_array() {
     block_on(async {
         let ctx = ctx();
         let poly = Json::new(&ctx).polymorphic();
-        assert_eq!(poly.from_slice::<Vec<i64>>(b"[100,200,300]").await.unwrap(), [100, 200, 300]);
         assert_eq!(
-            poly.from_slice::<Vec<i8>>(br#"{"@type":"[]int8","@values":[2,4,6]}"#).await.unwrap(),
+            poly.decode_slice::<Vec<i64>>(b"[100,200,300]")
+                .await
+                .unwrap(),
+            [100, 200, 300]
+        );
+        assert_eq!(
+            poly.decode_slice::<Vec<i8>>(br#"{"@type":"[]int8","@values":[2,4,6]}"#)
+                .await
+                .unwrap(),
             [2, 4, 6]
         );
         assert_eq!(
-            poly.from_slice::<Vec<String>>(br#"{"@type":"[]string","@values":["Craig","Brenda","Lauren"]}"#)
-                .await
-                .unwrap(),
+            poly.decode_slice::<Vec<String>>(
+                br#"{"@type":"[]string","@values":["Craig","Brenda","Lauren"]}"#
+            )
+            .await
+            .unwrap(),
             ["Craig", "Brenda", "Lauren"]
         );
         let teams: Vec<TeamData> = poly
-            .from_slice(format!(r#"{{"@type":"[]test.TeamData","@values":[{{{BREAKAWAY}}}]}}"#).as_bytes())
+            .decode_slice(
+                format!(r#"{{"@type":"[]test.TeamData","@values":[{{{BREAKAWAY}}}]}}"#).as_bytes(),
+            )
             .await
             .unwrap();
         assert_eq!(teams, [breakaway(9)]);
         let teams: Vec<TeamData> = poly
-            .from_slice(format!(r#"[{{"@type":"test.TeamData",{BREAKAWAY}}}]"#).as_bytes())
+            .decode_slice(format!(r#"[{{"@type":"test.TeamData",{BREAKAWAY}}}]"#).as_bytes())
             .await
             .unwrap();
         assert_eq!(teams, [breakaway(9)]);
@@ -339,20 +423,40 @@ fn from_json_late() {
         let ctx = ctx();
         let poly = Json::new(&ctx).polymorphic();
         let late = poly
-            .from_reader_any(Cursor::new(r#"{"@type":"test.TeamData","Id":11,"Name":"Chelsea"}"#))
+            .decode_reader_any(Cursor::new(
+                r#"{"@type":"test.TeamData","Id":11,"Name":"Chelsea"}"#,
+            ))
             .await
             .unwrap();
-        assert_eq!(*late.get::<TeamData>().unwrap(), TeamData { id: 11, name: "Chelsea".into(), players: vec![] });
+        assert_eq!(
+            *late.get::<TeamData>().unwrap(),
+            TeamData {
+                id: 11,
+                name: "Chelsea".into(),
+                players: vec![]
+            }
+        );
 
-        let untyped = poly.from_slice_any(br#"{"Id":23,"Name":"Everton"}"#).await.unwrap();
-        assert_eq!(*untyped.get::<Value>().unwrap(), js!({"Id": 23, "Name": "Everton"}));
+        let untyped = poly
+            .decode_slice_any(br#"{"Id":23,"Name":"Everton"}"#)
+            .await
+            .unwrap();
+        assert_eq!(
+            *untyped.get::<Value>().unwrap(),
+            js!({"Id": 23, "Name": "Everton"})
+        );
     })
 }
 
 #[test]
 fn from_json_without_type_info() {
     let ctx = ctx();
-    let team: TeamData = block_on(Json::new(&ctx).polymorphic().from_slice(br#"{"Id":23,"Name":"Everton"}"#)).unwrap();
+    let team: TeamData = block_on(
+        Json::new(&ctx)
+            .polymorphic()
+            .decode_slice(br#"{"Id":23,"Name":"Everton"}"#),
+    )
+    .unwrap();
     assert_eq!(team.name, "Everton");
 }
 
@@ -362,10 +466,13 @@ fn from_json_unknown_type_id() {
     let err = block_on(
         Json::new(&ctx)
             .polymorphic()
-            .from_slice::<TeamData>(br#"{"@type":"test.Team","Id":9,"Name":"Leeds United"}"#),
+            .decode_slice::<TeamData>(br#"{"@type":"test.Team","Id":9,"Name":"Leeds United"}"#),
     )
     .unwrap_err();
-    assert!(err.to_string().contains(r#"unknown type id "test.Team""#), "{err}");
+    assert!(
+        err.to_string().contains(r#"unknown type id "test.Team""#),
+        "{err}"
+    );
 }
 
 // ============================================================== api surrogates
@@ -395,8 +502,16 @@ fn batches_round_trip() {
         };
         let bytes = j.encode_message(&Message::new(batch)).await.unwrap();
         let text = s(bytes.clone());
-        assert!(text.starts_with(r#"{"payload":{"@type":"json.Concurrent","@values":[{"@type":"test.TeamData""#), "{text}");
-        assert!(text.ends_with(r#""hi"]}}"#), "strings need no type info: {text}");
+        assert!(
+            text.starts_with(
+                r#"{"payload":{"@type":"json.Concurrent","@values":[{"@type":"test.TeamData""#
+            ),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(r#""hi"]}}"#),
+            "strings need no type info: {text}"
+        );
 
         let decoded = j.decode_message(&bytes).await.unwrap();
         let batch = decoded.get::<api::ConcurrentBatch>().unwrap();
@@ -425,14 +540,29 @@ fn scheduled_result_round_trip() {
         let bytes = j.to_vec_any(&Instance::new(result)).await.unwrap();
         let text = s(bytes.clone());
         assert!(text.starts_with(r#"{"@type":"stdjson.ScheduledResult","@values":[{"left":false,"value":{"@type":"test.TeamData""#), "{text}");
-        assert!(text.contains(r#"{"left":true,"value":{"@type":"json.Error","Message":"stock exchange is down"}}"#), "{text}");
+        assert!(
+            text.contains(
+                r#"{"left":true,"value":{"@type":"json.Error","Message":"stock exchange is down"}}"#
+            ),
+            "{text}"
+        );
         assert!(text.contains(r#"{"PropertyName":"Coach","Errors":null,"Nested":[{"PropertyName":"License","Errors":["licensed Coach is required"],"Nested":null}]}"#), "{text}");
         assert!(text.ends_with(r#"{"left":false,"value":null}]}"#), "{text}");
 
-        let decoded = j.from_slice_any(&bytes).await.unwrap();
+        let decoded = j.decode_slice_any(&bytes).await.unwrap();
         let result = decoded.get::<api::ScheduledResult>().unwrap();
-        assert_eq!(*result.responses[0].as_ref().unwrap().get::<TeamData>().unwrap(), breakaway(3));
-        assert_eq!(result.responses[1].as_ref().unwrap_err().to_string(), "stock exchange is down");
+        assert_eq!(
+            *result.responses[0]
+                .as_ref()
+                .unwrap()
+                .get::<TeamData>()
+                .unwrap(),
+            breakaway(3)
+        );
+        assert_eq!(
+            result.responses[1].as_ref().unwrap_err().to_string(),
+            "stock exchange is down"
+        );
         match result.responses[2].as_ref().unwrap_err() {
             Error::Validation(decoded) => assert_eq!(**decoded, outcome),
             other => panic!("expected a validation error, got {other:?}"),

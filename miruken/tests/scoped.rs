@@ -82,7 +82,10 @@ fn scoped_instances_are_shared_within_a_context() {
         let repo1 = root.require::<Repository>().await.unwrap();
         let repo2 = root.require::<Repository>().await.unwrap();
         assert!(!Arc::ptr_eq(&repo1, &repo2), "repositories are transient");
-        assert!(Arc::ptr_eq(&repo1.work, &a), "but share the scoped unit of work");
+        assert!(
+            Arc::ptr_eq(&repo1.work, &a),
+            "but share the scoped unit of work"
+        );
     })
 }
 
@@ -102,7 +105,10 @@ fn each_child_context_gets_its_own_instances() {
         assert!(!Arc::ptr_eq(&in_root, &in_child1));
         assert!(!Arc::ptr_eq(&in_child1, &in_child2));
         assert!(!Arc::ptr_eq(&in_child1, &in_grandchild));
-        assert!(Arc::ptr_eq(&in_child1, &child1.require::<UnitOfWork>().await.unwrap()));
+        assert!(Arc::ptr_eq(
+            &in_child1,
+            &child1.require::<UnitOfWork>().await.unwrap()
+        ));
 
         let c1 = child1.require::<Connection>().await.unwrap();
         let c2 = child2.require::<Connection>().await.unwrap();
@@ -208,10 +214,24 @@ fn singles_cannot_capture_scoped_dependencies() {
             matches!(&err, Error::Invalid(m) if m.contains("scoped") && m.contains("UnitOfWork")),
             "{err}"
         );
-        let err = request.resolve::<IndirectCaptive>().await.map(|_| ()).unwrap_err();
-        assert!(matches!(&err, Error::Invalid(m) if m.contains("single")), "{err}");
-        let err = request.resolve::<StoredCaptive>().await.map(|_| ()).unwrap_err();
-        assert!(matches!(&err, Error::Invalid(m) if m.contains("RequestId")), "{err}");
+        let err = request
+            .resolve::<IndirectCaptive>()
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Invalid(m) if m.contains("single")),
+            "{err}"
+        );
+        let err = request
+            .resolve::<StoredCaptive>()
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Invalid(m) if m.contains("RequestId")),
+            "{err}"
+        );
 
         // A scoped instance may depend on a single.
         request.require::<Connection>().await.unwrap();
@@ -253,10 +273,16 @@ fn ending_a_context_releases_its_instances_and_descendants() {
             grandchild.resolve::<Tracked>().await,
             Err(Error::Invalid(m)) if m.contains("ended")
         ));
-        assert!(child.child().is_ended(), "children of an ended context start ended");
+        assert!(
+            child.child().is_ended(),
+            "children of an ended context start ended"
+        );
 
         // The root is untouched.
-        assert!(Arc::ptr_eq(&in_root, &root.require::<Tracked>().await.unwrap()));
+        assert!(Arc::ptr_eq(
+            &in_root,
+            &root.require::<Tracked>().await.unwrap()
+        ));
     })
 }
 

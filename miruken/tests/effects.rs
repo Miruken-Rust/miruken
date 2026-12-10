@@ -87,7 +87,12 @@ impl ReservationHandler {
     /// with `cascade.Publish(ReservedSeatChanged{..})`.
     #[handles]
     async fn change_seat(&self, change: &ChangeReservedSeat) -> Result<Effects, Error> {
-        if !self.reservations.lock().unwrap().contains_key(&change.reservation_id) {
+        if !self
+            .reservations
+            .lock()
+            .unwrap()
+            .contains_key(&change.reservation_id)
+        {
             return Err(Error::Invalid("reservation not found".into()));
         }
         Ok(Effects::none().publish(ReservedSeatChanged {
@@ -132,7 +137,10 @@ impl SeatInventory {
     #[handles]
     fn changed(&self, changed: &ReservedSeatChanged) {
         if let Some(seats) = self.seats.lock().unwrap().get_mut(&changed.reservation_id) {
-            for seat in seats.iter_mut().filter(|s| s.seat_id == changed.old_seat_id) {
+            for seat in seats
+                .iter_mut()
+                .filter(|s| s.seat_id == changed.old_seat_id)
+            {
                 seat.seat_id = changed.new_seat_id;
             }
         }
@@ -295,7 +303,11 @@ fn custom_effects_use_the_handle_context() {
         assert_eq!(*outbox.0.lock().unwrap(), ["a@b.c (from register)"]);
 
         assert!(ctx.request::<u32>(&Register { email: "" }).await.is_err());
-        assert_eq!(outbox.0.lock().unwrap().len(), 1, "no effects when not handled");
+        assert_eq!(
+            outbox.0.lock().unwrap().len(),
+            1,
+            "no effects when not handled"
+        );
     })
 }
 

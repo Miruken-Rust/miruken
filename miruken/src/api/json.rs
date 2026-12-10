@@ -22,7 +22,7 @@
 //! assert_eq!(typed, r#"{"@type":"test.TeamData","Id":9,"Name":"Breakaway"}"#);
 //!
 //! // Untyped decoding finds the type from "@type" (Go's api.Late).
-//! let late = block_on(Json::new(&ctx).polymorphic().from_slice_any(typed.as_bytes()))?;
+//! let late = block_on(Json::new(&ctx).polymorphic().decode_slice_any(typed.as_bytes()))?;
 //! assert_eq!(*late.get::<Team>().ok_or("not a Team")?, team);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
@@ -92,7 +92,8 @@ fn serde_err(e: serde_json::Error) -> Error {
 
 // ===================================================================== registry
 
-type SerializeFn = dyn Fn(&(dyn Any + Send + Sync), &Codec<'_>) -> Result<Value, Error> + Send + Sync;
+type SerializeFn =
+    dyn Fn(&(dyn Any + Send + Sync), &Codec<'_>) -> Result<Value, Error> + Send + Sync;
 type DeserializeFn = dyn Fn(Value, &Codec<'_>) -> Result<Instance, Error> + Send + Sync;
 
 struct Entry {
@@ -122,7 +123,9 @@ impl TypeRegistry {
             Entry {
                 id: id.into(),
                 serialize: Box::new(|value, _| {
-                    let value = (value as &dyn Any).downcast_ref::<T>().expect("registered type");
+                    let value = (value as &dyn Any)
+                        .downcast_ref::<T>()
+                        .expect("registered type");
                     serde_json::to_value(value).map_err(serde_err)
                 }),
                 deserialize: Box::new(|value, _| {
@@ -145,7 +148,12 @@ impl TypeRegistry {
             Entry {
                 id: id.into(),
                 serialize: Box::new(move |value, codec| {
-                    serialize((value as &dyn Any).downcast_ref::<T>().expect("registered type"), codec)
+                    serialize(
+                        (value as &dyn Any)
+                            .downcast_ref::<T>()
+                            .expect("registered type"),
+                        codec,
+                    )
                 }),
                 deserialize: Box::new(deserialize),
             },
@@ -201,12 +209,20 @@ impl TypeRegistry {
         r.add_custom::<ConcurrentBatch>(
             "json.Concurrent",
             |b, c| c.encode_messages(&b.requests),
-            |v, c| Ok(Instance::new(ConcurrentBatch { requests: c.decode_messages(v)? })),
+            |v, c| {
+                Ok(Instance::new(ConcurrentBatch {
+                    requests: c.decode_messages(v)?,
+                }))
+            },
         );
         r.add_custom::<SequentialBatch>(
             "json.Sequential",
             |b, c| c.encode_messages(&b.requests),
-            |v, c| Ok(Instance::new(SequentialBatch { requests: c.decode_messages(v)? })),
+            |v, c| {
+                Ok(Instance::new(SequentialBatch {
+                    requests: c.decode_messages(v)?,
+                }))
+            },
         );
         r.add_custom::<Published>(
             "api.Published",
@@ -223,8 +239,12 @@ impl TypeRegistry {
                     .iter()
                     .map(|response| {
                         Ok(match response {
-                            Ok(value) => serde_json::json!({ "left": false, "value": c.encode_poly(value)? }),
-                            Err(e) => serde_json::json!({ "left": true, "value": c.encode_error(e)? }),
+                            Ok(value) => {
+                                serde_json::json!({ "left": false, "value": c.encode_poly(value)? })
+                            }
+                            Err(e) => {
+                                serde_json::json!({ "left": true, "value": c.encode_error(e)? })
+                            }
                         })
                     })
                     .collect::<Result<Vec<_>, Error>>()
@@ -254,7 +274,9 @@ impl TypeRegistry {
             |e, _| Ok(serde_json::json!({ "Message": e.message })),
             |v, _| {
                 let message = v.get("Message").and_then(Value::as_str).unwrap_or_default();
-                Ok(Instance::new(JsonError { message: message.into() }))
+                Ok(Instance::new(JsonError {
+                    message: message.into(),
+                }))
             },
         );
         r.add_custom::<Outcome>(
@@ -289,8 +311,7 @@ fn outcome_to_surrogate(outcome: &Outcome) -> Value {
             let errors: Vec<&str> = outcome.field_errors(field);
             let nested = outcome
                 .path(field)
-                .map(outcome_to_surrogate)
-                .unwrap_or(Value::Null);
+                .map_or(Value::Null, outcome_to_surrogate);
             serde_json::json!({
                 "PropertyName": field,
                 "Errors": if errors.is_empty() { Value::Null } else { serde_json::json!(errors) },
@@ -307,14 +328,19 @@ fn surrogate_to_outcome(surrogate: &Value) -> Result<Outcome, Error> {
         return Err(invalid("Outcome must be an array"));
     };
     for field in fields {
-        let name = field.get("PropertyName").and_then(Value::as_str).unwrap_or_default();
+        let name = field
+            .get("PropertyName")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         if let Some(Value::Array(errors)) = field.get("Errors") {
             for e in errors {
                 outcome.add_error(name, e.as_str().unwrap_or_default());
             }
         }
         if let Some(nested @ Value::Array(_)) = field.get("Nested") {
-            outcome.require_path(name).merge(surrogate_to_outcome(nested)?);
+            outcome
+                .require_path(name)
+                .merge(surrogate_to_outcome(nested)?);
         }
     }
     Ok(outcome)
@@ -414,13 +440,19 @@ fn with_type_info(json: Value, info: &TypeFieldInfo) -> Value {
     match json {
         Value::Object(fields) => {
             let mut typed = Map::with_capacity(fields.len() + 1);
-            typed.insert(info.type_field.clone(), Value::String(info.type_value.clone()));
+            typed.insert(
+                info.type_field.clone(),
+                Value::String(info.type_value.clone()),
+            );
             typed.extend(fields);
             Value::Object(typed)
         }
         array @ Value::Array(_) => {
             let mut typed = Map::with_capacity(2);
-            typed.insert(info.type_field.clone(), Value::String(info.type_value.clone()));
+            typed.insert(
+                info.type_field.clone(),
+                Value::String(info.type_value.clone()),
+            );
             typed.insert(info.values_field.clone(), array);
             Value::Object(typed)
         }
@@ -438,7 +470,11 @@ fn split_type_info(value: Value) -> Result<(Option<String>, Value), Error> {
     };
     let id = match fields.shift_remove(*type_field) {
         Some(Value::String(id)) if !id.is_empty() => id,
-        _ => return Err(invalid(format!("empty or invalid type id in {type_field:?}"))),
+        _ => {
+            return Err(invalid(format!(
+                "empty or invalid type id in {type_field:?}"
+            )))
+        }
     };
     for values_field in KNOWN_VALUES_FIELDS {
         if let Some(values) = fields.shift_remove(values_field) {
@@ -553,9 +589,16 @@ impl<'c> Json<'c> {
     }
 
     /// Encodes `value`. A `#[maps(key = "application/json")]` method for `T` wins.
-    pub async fn to_vec<T: Serialize + Any + Send + Sync>(&self, value: &T) -> Result<Vec<u8>, Error> {
+    pub async fn to_vec<T: Serialize + Any + Send + Sync>(
+        &self,
+        value: &T,
+    ) -> Result<Vec<u8>, Error> {
         if !self.options.polymorphic {
-            match self.composer.map_to::<Vec<u8>>(value, APPLICATION_JSON).await {
+            match self
+                .composer
+                .map_to::<Vec<u8>>(value, APPLICATION_JSON)
+                .await
+            {
                 Err(Error::NotHandled { .. }) => {}
                 other => return other,
             }
@@ -571,7 +614,10 @@ impl<'c> Json<'c> {
         self.write(&json)
     }
 
-    pub async fn to_string<T: Serialize + Any + Send + Sync>(&self, value: &T) -> Result<String, Error> {
+    pub async fn to_string<T: Serialize + Any + Send + Sync>(
+        &self,
+        value: &T,
+    ) -> Result<String, Error> {
         String::from_utf8(self.to_vec(value).await?).map_err(Error::failed)
     }
 
@@ -588,7 +634,7 @@ impl<'c> Json<'c> {
 
     /// Decodes a `T`. With [`polymorphic`](Json::polymorphic), a type discriminator
     /// must name a registered type, and `@values` arrays are unwrapped.
-    pub async fn from_slice<T: DeserializeOwned + Any>(&self, bytes: &[u8]) -> Result<T, Error> {
+    pub async fn decode_slice<T: DeserializeOwned + Any>(&self, bytes: &[u8]) -> Result<T, Error> {
         let mut json: Value = serde_json::from_slice(bytes).map_err(serde_err)?;
         if self.options.polymorphic {
             let registry = self.require_registry().await?;
@@ -597,26 +643,35 @@ impl<'c> Json<'c> {
         serde_json::from_value(json).map_err(serde_err)
     }
 
-    pub async fn from_reader<T: DeserializeOwned + Any>(&self, reader: impl Read) -> Result<T, Error> {
-        self.from_slice(&read_all(reader)?).await
+    pub async fn decode_reader<T: DeserializeOwned + Any>(
+        &self,
+        reader: impl Read,
+    ) -> Result<T, Error> {
+        self.decode_slice(&read_all(reader)?).await
     }
 
     /// Decodes a value whose type comes from its discriminator (Go's `api.Late`);
     /// without one, the result holds a `serde_json::Value`.
-    pub async fn from_slice_any(&self, bytes: &[u8]) -> Result<Instance, Error> {
+    pub async fn decode_slice_any(&self, bytes: &[u8]) -> Result<Instance, Error> {
         let json: Value = serde_json::from_slice(bytes).map_err(serde_err)?;
         let registry = self.require_registry().await?;
-        Codec { registry: &registry }.decode_poly(json)
+        Codec {
+            registry: &registry,
+        }
+        .decode_poly(json)
     }
 
-    pub async fn from_reader_any(&self, reader: impl Read) -> Result<Instance, Error> {
-        self.from_slice_any(&read_all(reader)?).await
+    pub async fn decode_reader_any(&self, reader: impl Read) -> Result<Instance, Error> {
+        self.decode_slice_any(&read_all(reader)?).await
     }
 
     /// Encodes an untyped value (registered types only), always with type info.
     pub async fn to_vec_any(&self, value: &Instance) -> Result<Vec<u8>, Error> {
         let registry = self.require_registry().await?;
-        let mut json = Codec { registry: &registry }.encode_poly(value)?;
+        let mut json = Codec {
+            registry: &registry,
+        }
+        .encode_poly(value)?;
         if self.options.camel_case {
             json = camel_case(json);
         }
@@ -626,7 +681,10 @@ impl<'c> Json<'c> {
     /// `{"payload": ..}` (Go's `stdjson.MessageSurrogate`), payload with type info.
     pub async fn encode_message(&self, message: &Message) -> Result<Vec<u8>, Error> {
         let registry = self.require_registry().await?;
-        let payload = Codec { registry: &registry }.encode_poly(&message.0)?;
+        let payload = Codec {
+            registry: &registry,
+        }
+        .encode_poly(&message.0)?;
         self.write(&serde_json::json!({ "payload": payload }))
     }
 
@@ -637,11 +695,19 @@ impl<'c> Json<'c> {
             .cloned()
             .ok_or_else(|| invalid("message has no payload"))?;
         let registry = self.require_registry().await?;
-        Codec { registry: &registry }.decode_message(payload)
+        Codec {
+            registry: &registry,
+        }
+        .decode_message(payload)
     }
 
     async fn type_info<T: Any + Send + Sync>(&self, value: &T) -> Result<TypeFieldInfo, Error> {
-        let format = self.options.type_info_format.as_deref().unwrap_or(TYPE_INFO).to_string();
+        let format = self
+            .options
+            .type_info_format
+            .as_deref()
+            .unwrap_or(TYPE_INFO)
+            .to_string();
         match self.composer.map_to::<TypeFieldInfo>(value, format).await {
             Err(Error::NotHandled { .. }) => {}
             other => return other,
@@ -706,17 +772,26 @@ fn strip_types(json: Value, registry: &TypeRegistry) -> Result<Value, Error> {
 }
 
 /// Encodes with default options (Go's `maps.Out[[]byte](h, v, api.ToJson)`).
-pub async fn to_vec<T: Serialize + Any + Send + Sync>(composer: &Composer, value: &T) -> Result<Vec<u8>, Error> {
+pub async fn to_vec<T: Serialize + Any + Send + Sync>(
+    composer: &Composer,
+    value: &T,
+) -> Result<Vec<u8>, Error> {
     Json::new(composer).to_vec(value).await
 }
 
-pub async fn to_string<T: Serialize + Any + Send + Sync>(composer: &Composer, value: &T) -> Result<String, Error> {
+pub async fn to_string<T: Serialize + Any + Send + Sync>(
+    composer: &Composer,
+    value: &T,
+) -> Result<String, Error> {
     Json::new(composer).to_string(value).await
 }
 
 /// Decodes with default options (Go's `maps.Out[T](h, bytes, api.FromJson)`).
-pub async fn from_slice<T: DeserializeOwned + Any>(composer: &Composer, bytes: &[u8]) -> Result<T, Error> {
-    Json::new(composer).from_slice(bytes).await
+pub async fn from_slice<T: DeserializeOwned + Any>(
+    composer: &Composer,
+    bytes: &[u8],
+) -> Result<T, Error> {
+    Json::new(composer).decode_slice(bytes).await
 }
 
 // ===================================================================== feature
@@ -748,7 +823,10 @@ impl Feature {
         }
     }
 
-    pub fn register<T: Serialize + DeserializeOwned + Any + Send + Sync>(mut self, id: &str) -> Self {
+    pub fn register<T: Serialize + DeserializeOwned + Any + Send + Sync>(
+        mut self,
+        id: &str,
+    ) -> Self {
         self.registry.add_serde::<T>(id);
         self.registry.add_serde::<Vec<T>>(&format!("[]{id}"));
         self

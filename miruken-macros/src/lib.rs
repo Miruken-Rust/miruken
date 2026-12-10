@@ -8,8 +8,8 @@ use syn::parse::{Parse, ParseStream};
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{
-    parenthesized, Attribute, Expr, FnArg, GenericArgument, Ident, ImplItem, ImplItemFn,
-    ItemImpl, LitStr, PathArguments, ReturnType, Token, Type,
+    parenthesized, Attribute, Expr, FnArg, GenericArgument, Ident, ImplItem, ImplItemFn, ItemImpl,
+    LitStr, PathArguments, ReturnType, Token, Type,
 };
 
 /// Turns an annotated `impl` block into a miruken handler.
@@ -155,7 +155,10 @@ impl Parse for FilterArg {
         let source = if input.peek(Ident) && input.peek2(Token![=]) {
             let ident: Ident = input.parse()?;
             if ident != "instance" {
-                return Err(syn::Error::new(ident.span(), "expected a filter type or `instance = expr`"));
+                return Err(syn::Error::new(
+                    ident.span(),
+                    "expected a filter type or `instance = expr`",
+                ));
             }
             input.parse::<Token![=]>()?;
             FilterSource::Instance(input.parse()?)
@@ -245,8 +248,7 @@ fn parse_binding_opts(attr: &Attribute, allowed: &[&str]) -> syn::Result<Binding
         let name = meta
             .path
             .get_ident()
-            .map(|i| i.to_string())
-            .unwrap_or_default();
+            .map_or_default(std::string::ToString::to_string);
         if !allowed.contains(&name.as_str()) {
             return Err(meta.error(format!(
                 "unsupported option; expected one of: {}",
@@ -400,7 +402,8 @@ fn collect_methods(item: &mut ItemImpl, errors: &mut Errors) -> Vec<MethodInfo> 
 
 fn collect_method(f: &mut ImplItemFn) -> syn::Result<Option<MethodInfo>> {
     let attrs = std::mem::take(&mut f.attrs);
-    let (ours, theirs): (Vec<_>, Vec<_>) = attrs.into_iter().partition(|a| is_ours(a, METHOD_ATTRS));
+    let (ours, theirs): (Vec<_>, Vec<_>) =
+        attrs.into_iter().partition(|a| is_ours(a, METHOD_ATTRS));
     f.attrs = theirs;
     if ours.is_empty() {
         return Ok(None);
@@ -415,7 +418,10 @@ fn collect_method(f: &mut ImplItemFn) -> syn::Result<Option<MethodInfo>> {
 
     for attr in &ours {
         let Some(ident) = attr.path().get_ident() else {
-            errors.push(syn::Error::new(attr.span(), "expected a simple attribute name"));
+            errors.push(syn::Error::new(
+                attr.span(),
+                "expected a simple attribute name",
+            ));
             continue;
         };
         let name = ident.to_string();
@@ -437,7 +443,15 @@ fn collect_method(f: &mut ImplItemFn) -> syn::Result<Option<MethodInfo>> {
                 .and_then(|_| {
                     parse_binding_opts(
                         attr,
-                        &["any", "key", "named", "single", "scoped", "strict", "skip_filters"],
+                        &[
+                            "any",
+                            "key",
+                            "named",
+                            "single",
+                            "scoped",
+                            "strict",
+                            "skip_filters",
+                        ],
                     )
                 })
                 .map(|o| opts = o),
@@ -490,7 +504,9 @@ fn collect_method(f: &mut ImplItemFn) -> syn::Result<Option<MethodInfo>> {
             "#[filter] / #[skip_filters] require #[handles], #[provides] or a policy attribute on the same method",
         )));
     };
-    if (role == Role::Constructor || role == Role::Init) && (!filters.is_empty() || opts.skip_filters) {
+    if (role == Role::Constructor || role == Role::Init)
+        && (!filters.is_empty() || opts.skip_filters)
+    {
         errors.push(syn::Error::new(
             f.sig.ident.span(),
             "filters apply only to #[handles] and #[provides] methods",
@@ -514,7 +530,10 @@ fn collect_method(f: &mut ImplItemFn) -> syn::Result<Option<MethodInfo>> {
                 has_receiver = true;
                 receiver_mut = r.mutability.is_some();
                 if r.reference.is_none() {
-                    errors.push(syn::Error::new(r.span(), "handler methods must take `&self`"));
+                    errors.push(syn::Error::new(
+                        r.span(),
+                        "handler methods must take `&self`",
+                    ));
                 }
             }
             FnArg::Typed(pt) => {
@@ -538,7 +557,10 @@ fn collect_method(f: &mut ImplItemFn) -> syn::Result<Option<MethodInfo>> {
                 };
                 for attr in ours {
                     let Some(ident) = attr.path().get_ident() else {
-                        errors.push(syn::Error::new(attr.span(), "expected a simple attribute name"));
+                        errors.push(syn::Error::new(
+                            attr.span(),
+                            "expected a simple attribute name",
+                        ));
                         continue;
                     };
                     let name = ident.to_string();
@@ -686,7 +708,9 @@ fn is_unit(ty: &Type) -> bool {
 fn is_dyn_any(ty: &Type) -> bool {
     match ty {
         Type::TraitObject(t) => t.bounds.iter().any(|b| match b {
-            syn::TypeParamBound::Trait(t) => t.path.segments.last().is_some_and(|s| s.ident == "Any"),
+            syn::TypeParamBound::Trait(t) => {
+                t.path.segments.last().is_some_and(|s| s.ident == "Any")
+            }
             _ => false,
         }),
         Type::Paren(p) => is_dyn_any(&p.elem),
@@ -790,7 +814,10 @@ fn convert(ty: &Type, value: TokenStream2, cx: &mut ConvCtx<'_>) -> syn::Result<
         }),
         Role::Provides => {
             if is_unit(ty) {
-                return Err(syn::Error::new(ty.span(), "#[provides] must return a value"));
+                return Err(syn::Error::new(
+                    ty.span(),
+                    "#[provides] must return a value",
+                ));
             }
             let seg = last_segment(ty);
             let seg_name = seg.map(|s| s.ident.to_string());
@@ -815,13 +842,17 @@ fn convert(ty: &Type, value: TokenStream2, cx: &mut ConvCtx<'_>) -> syn::Result<
                 };
             }
             if !cx.strict {
-                if let (Some("Arc"), Some(t)) = (seg_name.as_deref(), seg.and_then(|s| generic_arg(s, 0))) {
+                if let (Some("Arc"), Some(t)) =
+                    (seg_name.as_deref(), seg.and_then(|s| generic_arg(s, 0)))
+                {
                     return Ok(Conversion {
                         expr: quote!(::core::result::Result::Ok(::miruken::Outcome::Value(::miruken::Instance::of::<#t>(#value)))),
                         key: Some(t.to_token_stream()),
                     });
                 }
-                if let (Some("Vec"), Some(elem)) = (seg_name.as_deref(), seg.and_then(|s| generic_arg(s, 0))) {
+                if let (Some("Vec"), Some(elem)) =
+                    (seg_name.as_deref(), seg.and_then(|s| generic_arg(s, 0)))
+                {
                     let elem_seg = last_segment(elem);
                     if let (Some("Arc"), Some(t)) = (
                         elem_seg.map(|s| s.ident.to_string()).as_deref(),
@@ -879,7 +910,10 @@ fn gen_inits(inits: &[&MethodInfo], args: &mut Args) -> syn::Result<TokenStream2
                 quote!(.map_err(::miruken::Error::failed)?;)
             }
             ReturnType::Type(_, ty) => {
-                return Err(syn::Error::new(ty.span(), "#[init] must return () or Result<(), E>"))
+                return Err(syn::Error::new(
+                    ty.span(),
+                    "#[init] must return () or Result<(), E>",
+                ))
             }
         };
         let await_ = init.await_();
@@ -920,15 +954,14 @@ fn gen_method_binding(m: &MethodInfo) -> syn::Result<TokenStream2> {
     match m.role {
         Role::Handles => {
             let first = &m.params[0];
-            let elem = match &first.ty {
-                Type::Reference(r) if r.mutability.is_none() => &*r.elem,
-                other => {
-                    return Err(syn::Error::new(
+            let elem =
+                match &first.ty {
+                    Type::Reference(r) if r.mutability.is_none() => &*r.elem,
+                    other => return Err(syn::Error::new(
                         other.span(),
                         "the message parameter must be a shared reference, e.g. `cmd: &MyCommand`",
-                    ))
-                }
-            };
+                    )),
+                };
             policy = quote!(::miruken::PolicyRef::of::<::miruken::Handles>());
             if is_dyn_any(elem) {
                 key = quote!(::miruken::Key::Any);
@@ -970,7 +1003,15 @@ fn gen_method_binding(m: &MethodInfo) -> syn::Result<TokenStream2> {
         if m.role == Role::Provides {
             return Err(syn::Error::new(m.span, "#[provides] must return a value"));
         }
-        return Ok(finish_method(m, &policy, &key, &input, &args, quote!(::core::result::Result::Ok(::miruken::Outcome::Unit)), true));
+        return Ok(finish_method(
+            m,
+            &policy,
+            &key,
+            &input,
+            &args,
+            quote!(::core::result::Result::Ok(::miruken::Outcome::Unit)),
+            true,
+        ));
     };
 
     let empty = TokenStream2::new();
@@ -984,10 +1025,20 @@ fn gen_method_binding(m: &MethodInfo) -> syn::Result<TokenStream2> {
     let conv = convert(out_ty, quote!(__out), &mut cx)?;
     let key = match (m.role, &m.opts.key, conv.key) {
         (Role::Provides, Some(k), _) => quote!(::miruken::Key::name(#k)),
-        (Role::Provides, None, Some(t)) => quote_spanned!(out_ty.span()=> ::miruken::Key::of::<#t>()),
+        (Role::Provides, None, Some(t)) => {
+            quote_spanned!(out_ty.span()=> ::miruken::Key::of::<#t>())
+        }
         _ => key,
     };
-    Ok(finish_method(m, &policy, &key, &input, &args, conv.expr, is_unit(out_ty)))
+    Ok(finish_method(
+        m,
+        &policy,
+        &key,
+        &input,
+        &args,
+        conv.expr,
+        is_unit(out_ty),
+    ))
 }
 
 /// A `#[policy(P)]` method. Its shape (input? output?) is checked against `P`'s
@@ -1027,16 +1078,41 @@ fn gen_policy_binding(m: &MethodInfo) -> syn::Result<TokenStream2> {
     };
     let empty = TokenStream2::new();
     let (conv, out_co, out_req, has_output) = match out_ty {
-        None => (quote!(::core::result::Result::Ok(::miruken::Outcome::Unit)), none.clone(), none.clone(), false),
+        None => (
+            quote!(::core::result::Result::Ok(::miruken::Outcome::Unit)),
+            none.clone(),
+            none.clone(),
+            false,
+        ),
         Some(ty) => {
-            let mut cx = ConvCtx { role: Role::Handles, strict: false, open: false, construct: &empty, depth: 0 };
+            let mut cx = ConvCtx {
+                role: Role::Handles,
+                strict: false,
+                open: false,
+                construct: &empty,
+                depth: 0,
+            };
             let req = convert(ty, quote!(__out), &mut cx)?;
             let has_output = req.key.is_some();
-            let mut cx = ConvCtx { role: Role::Provides, strict: false, open: false, construct: &empty, depth: 0 };
-            let co = if has_output { Some(convert(ty, quote!(__out), &mut cx)?) } else { None };
+            let mut cx = ConvCtx {
+                role: Role::Provides,
+                strict: false,
+                open: false,
+                construct: &empty,
+                depth: 0,
+            };
+            let co = if has_output {
+                Some(convert(ty, quote!(__out), &mut cx)?)
+            } else {
+                None
+            };
             let key_of = |k: Option<TokenStream2>| match (&m.opts.key, k) {
-                (Some(name), _) => quote!(::core::option::Option::Some(::miruken::Key::name(#name))),
-                (None, Some(t)) => quote_spanned!(ty.span()=> ::core::option::Option::Some(::miruken::Key::of::<#t>())),
+                (Some(name), _) => {
+                    quote!(::core::option::Option::Some(::miruken::Key::name(#name)))
+                }
+                (None, Some(t)) => {
+                    quote_spanned!(ty.span()=> ::core::option::Option::Some(::miruken::Key::of::<#t>()))
+                }
                 (None, None) => quote!(::core::option::Option::None),
             };
             let out_req = key_of(req.key);
@@ -1068,7 +1144,15 @@ fn gen_policy_binding(m: &MethodInfo) -> syn::Result<TokenStream2> {
             .key(#in_key, __output)
             .expect(concat!("policy shape of ", #name, " is checked at compile time"))
     }};
-    Ok(finish_method(m, &policy, &key, &input, &args, conv, out_ty.is_none()))
+    Ok(finish_method(
+        m,
+        &policy,
+        &key,
+        &input,
+        &args,
+        conv,
+        out_ty.is_none(),
+    ))
 }
 
 fn finish_method(
@@ -1146,7 +1230,10 @@ fn gen_constructor(
             let out_ty = match &c.output {
                 ReturnType::Type(_, ty) => (**ty).clone(),
                 ReturnType::Default => {
-                    return Err(syn::Error::new(c.span, "#[constructor] must return Self (or Result<Self, E> / Option<Self>)"))
+                    return Err(syn::Error::new(
+                        c.span,
+                        "#[constructor] must return Self (or Result<Self, E> / Option<Self>)",
+                    ))
                 }
             };
             if (opts.single || opts.scoped) && (c.opts.single || c.opts.scoped) {
@@ -1216,10 +1303,16 @@ fn expand(
     }
     let self_ty = &item.self_ty;
 
-    let ctors: Vec<_> = methods.iter().filter(|m| m.role == Role::Constructor).collect();
+    let ctors: Vec<_> = methods
+        .iter()
+        .filter(|m| m.role == Role::Constructor)
+        .collect();
     let inits: Vec<_> = methods.iter().filter(|m| m.role == Role::Init).collect();
     if ctors.len() > 1 {
-        errors.push(syn::Error::new(ctors[1].span, "only one #[constructor] is allowed"));
+        errors.push(syn::Error::new(
+            ctors[1].span,
+            "only one #[constructor] is allowed",
+        ));
     }
     if opts.no_constructor {
         if let Some(c) = ctors.first() {

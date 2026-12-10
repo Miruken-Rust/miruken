@@ -96,11 +96,15 @@ impl DepSpec {
 /// `T` may be a trait object (`Arc<dyn Logging>`). Resolution is async: providers
 /// that the dependency reaches may themselves be `async fn`.
 pub trait Dependency: Sized + Send {
-    fn resolve<'a>(composer: &'a Composer, spec: &'a DepSpec) -> BoxFuture<'a, Result<Self, Error>>;
+    fn resolve<'a>(composer: &'a Composer, spec: &'a DepSpec)
+        -> BoxFuture<'a, Result<Self, Error>>;
 }
 
 impl<T: ?Sized + Send + Sync + 'static> Dependency for Arc<T> {
-    fn resolve<'a>(composer: &'a Composer, spec: &'a DepSpec) -> BoxFuture<'a, Result<Self, Error>> {
+    fn resolve<'a>(
+        composer: &'a Composer,
+        spec: &'a DepSpec,
+    ) -> BoxFuture<'a, Result<Self, Error>> {
         Box::pin(async move {
             spec.lookup::<T>(composer, false)
                 .await?
@@ -112,13 +116,19 @@ impl<T: ?Sized + Send + Sync + 'static> Dependency for Arc<T> {
 }
 
 impl<T: ?Sized + Send + Sync + 'static> Dependency for Option<Arc<T>> {
-    fn resolve<'a>(composer: &'a Composer, spec: &'a DepSpec) -> BoxFuture<'a, Result<Self, Error>> {
+    fn resolve<'a>(
+        composer: &'a Composer,
+        spec: &'a DepSpec,
+    ) -> BoxFuture<'a, Result<Self, Error>> {
         Box::pin(async move { Ok(spec.lookup::<T>(composer, false).await?.into_iter().next()) })
     }
 }
 
 impl<T: ?Sized + Send + Sync + 'static> Dependency for Vec<Arc<T>> {
-    fn resolve<'a>(composer: &'a Composer, spec: &'a DepSpec) -> BoxFuture<'a, Result<Self, Error>> {
+    fn resolve<'a>(
+        composer: &'a Composer,
+        spec: &'a DepSpec,
+    ) -> BoxFuture<'a, Result<Self, Error>> {
         Box::pin(async move {
             if spec.strict {
                 Ok(spec
@@ -126,8 +136,7 @@ impl<T: ?Sized + Send + Sync + 'static> Dependency for Vec<Arc<T>> {
                     .await?
                     .into_iter()
                     .next()
-                    .map(|all| (*all).clone())
-                    .unwrap_or_default())
+                    .map_or_default(|all| (*all).clone()))
             } else {
                 spec.lookup::<T>(composer, true).await
             }
@@ -136,7 +145,10 @@ impl<T: ?Sized + Send + Sync + 'static> Dependency for Vec<Arc<T>> {
 }
 
 impl Dependency for Composer {
-    fn resolve<'a>(composer: &'a Composer, _spec: &'a DepSpec) -> BoxFuture<'a, Result<Self, Error>> {
+    fn resolve<'a>(
+        composer: &'a Composer,
+        _spec: &'a DepSpec,
+    ) -> BoxFuture<'a, Result<Self, Error>> {
         Box::pin(std::future::ready(Ok(composer.clone())))
     }
 }
@@ -160,7 +172,10 @@ impl<T: ?Sized + Send + Sync + 'static> Lazy<T> {
     /// Resolves the dependency now.
     pub async fn get(&self) -> Result<Arc<T>, Error> {
         self.try_get().await?.ok_or_else(|| {
-            Error::unresolved(format!("{} ({})", self.name, type_name::<T>()), "no provider found")
+            Error::unresolved(
+                format!("{} ({})", self.name, type_name::<T>()),
+                "no provider found",
+            )
         })
     }
 
@@ -194,7 +209,10 @@ impl<T: ?Sized> fmt::Debug for Lazy<T> {
 }
 
 impl<T: ?Sized + Send + Sync + 'static> Dependency for Lazy<T> {
-    fn resolve<'a>(composer: &'a Composer, spec: &'a DepSpec) -> BoxFuture<'a, Result<Self, Error>> {
+    fn resolve<'a>(
+        composer: &'a Composer,
+        spec: &'a DepSpec,
+    ) -> BoxFuture<'a, Result<Self, Error>> {
         Box::pin(std::future::ready(Ok(Lazy {
             composer: composer.detached(),
             key: spec.key_for::<T>(),

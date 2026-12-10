@@ -141,10 +141,18 @@ impl Filter for TimingFilter {
     ) -> BoxFuture<'a, Result<Outcome, Error>> {
         Box::pin(async move {
             let timing = ctx.composer.require::<Timing>().await?;
-            timing.0.lock().unwrap().push(format!("enter {}", ctx.binding.name()));
+            timing
+                .0
+                .lock()
+                .unwrap()
+                .push(format!("enter {}", ctx.binding.name()));
             yield_now().await;
             let out = next.pipe().await;
-            timing.0.lock().unwrap().push(format!("exit {}", ctx.binding.name()));
+            timing
+                .0
+                .lock()
+                .unwrap()
+                .push(format!("exit {}", ctx.binding.name()));
             out
         })
     }

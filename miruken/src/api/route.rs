@@ -16,8 +16,8 @@
 
 use std::sync::Mutex;
 
-use super::{flatten, send, send_message, ConcurrentBatch, Message, Published};
 use super::schedule::ScheduledResult;
+use super::{flatten, send, send_message, ConcurrentBatch, Message, Published};
 use crate::{
     handler, Batcher, BoxFuture, Composer, Deferred, Error, Filter, Fulfill, HandleContext,
     Instance, Next, Outcome,
@@ -54,7 +54,10 @@ pub fn route_to<M: std::any::Any + Send + Sync>(message: M, route: impl Into<Str
 }
 
 /// Sends a routed message; await the returned `Deferred` for the response.
-pub async fn send_routed(composer: &Composer, routed: &Routed) -> Result<Deferred<Instance>, Error> {
+pub async fn send_routed(
+    composer: &Composer,
+    routed: &Routed,
+) -> Result<Deferred<Instance>, Error> {
     send::<Deferred<Instance>>(composer, routed).await
 }
 
@@ -154,7 +157,10 @@ impl BatchRouter {
             routed.message.clone()
         };
         let (fulfill, deferred) = Deferred::new();
-        let mut groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        let mut groups = self
+            .groups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match groups.iter_mut().find(|(route, _)| *route == routed.route) {
             Some((_, group)) => group.push((message, fulfill)),
             None => groups.push((routed.route.clone(), vec![(message, fulfill)])),
@@ -170,7 +176,12 @@ fn missing() -> Error {
 impl Batcher for BatchRouter {
     fn complete<'a>(&'a self, composer: &'a Composer) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async move {
-            let groups = std::mem::take(&mut *self.groups.lock().unwrap_or_else(|p| p.into_inner()));
+            let groups = std::mem::take(
+                &mut *self
+                    .groups
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
             let mut first_error = None;
             for (route, group) in groups {
                 let (messages, fulfills): (Vec<_>, Vec<_>) = group.into_iter().unzip();

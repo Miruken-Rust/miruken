@@ -115,7 +115,10 @@ impl Default for Effects<()> {
 
 /// Applies `effects` in order; failures become hard errors so a cascade that is not
 /// handled fails the callback instead of making its handler look unmatched.
-pub(crate) async fn apply(ctx: &HandleContext<'_>, effects: &[Box<dyn Effect>]) -> Result<(), Error> {
+pub(crate) async fn apply(
+    ctx: &HandleContext<'_>,
+    effects: &[Box<dyn Effect>],
+) -> Result<(), Error> {
     for effect in effects {
         effect.apply(ctx).await.map_err(|e| {
             if e.is_soft() {
@@ -129,13 +132,18 @@ pub(crate) async fn apply(ctx: &HandleContext<'_>, effects: &[Box<dyn Effect>]) 
 }
 
 trait Cascaded: Send + Sync {
-    fn send<'a>(&'a self, composer: &'a Composer, greedy: bool) -> BoxFuture<'a, Result<(), Error>>;
+    fn send<'a>(&'a self, composer: &'a Composer, greedy: bool)
+        -> BoxFuture<'a, Result<(), Error>>;
 }
 
 struct Message<C>(C);
 
 impl<C: Any + Send + Sync> Cascaded for Message<C> {
-    fn send<'a>(&'a self, composer: &'a Composer, greedy: bool) -> BoxFuture<'a, Result<(), Error>> {
+    fn send<'a>(
+        &'a self,
+        composer: &'a Composer,
+        greedy: bool,
+    ) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(async move {
             if greedy {
                 composer.command_all(&self.0).await

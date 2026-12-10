@@ -73,7 +73,9 @@ impl<T: Clone> SingleCell<T> {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, CellState<T>> {
-        self.state.lock().unwrap_or_else(|p| p.into_inner())
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The cached value, or the right to produce it.
@@ -99,7 +101,7 @@ impl<T> SlotGuard<'_, T> {
         self.cell
             .state
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .value = Some(value);
     }
 }
@@ -107,7 +109,11 @@ impl<T> SlotGuard<'_, T> {
 impl<T> Drop for SlotGuard<'_, T> {
     fn drop(&mut self) {
         let waiters = {
-            let mut state = self.cell.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self
+                .cell
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.busy = false;
             std::mem::take(&mut state.waiters)
         };
@@ -137,7 +143,12 @@ pub(crate) async fn join_all<'a, T>(futures: Vec<BoxFuture<'a, T>>) -> Vec<T> {
         if pending {
             Poll::Pending
         } else {
-            Poll::Ready(results.iter_mut().map(|r| r.take().expect("completed")).collect())
+            Poll::Ready(
+                results
+                    .iter_mut()
+                    .map(|r| r.take().expect("completed"))
+                    .collect(),
+            )
         }
     })
     .await
@@ -152,7 +163,7 @@ pub(crate) async fn catch_unwind<F: Future>(future: F) -> Result<F::Output, Stri
             Ok(Poll::Pending) => Poll::Pending,
             Err(payload) => Poll::Ready(Err(payload
                 .downcast_ref::<&str>()
-                .map(|s| s.to_string())
+                .map(std::string::ToString::to_string)
                 .or_else(|| payload.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "unknown panic".into()))),
         }

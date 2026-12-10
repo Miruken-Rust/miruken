@@ -51,8 +51,7 @@ use crate::{Callback, Composer, Error, Handles, Instance, Key, PolicyRef, Setup}
 
 pub use route::{route_to, send_routed, PassThroughRouter, Routed, Routes, MISSING_RESPONSE};
 pub use schedule::{
-    concurrent, sequential, ConcurrentBatch, Published, ScheduledResult, Scheduler,
-    SequentialBatch,
+    concurrent, sequential, ConcurrentBatch, Published, ScheduledResult, Scheduler, SequentialBatch,
 };
 pub use stash::{
     stash_drop, stash_get, stash_get_or_put, stash_get_or_put_with, stash_hide, stash_put,
@@ -102,7 +101,9 @@ impl Message {
     }
 
     pub(crate) fn value(&self) -> &(dyn Any + Send + Sync) {
-        self.0.value_any().expect("messages are created from owned values")
+        self.0
+            .value_any()
+            .expect("messages are created from owned values")
     }
 }
 
@@ -162,7 +163,9 @@ pub async fn publish<M: Any + Send + Sync>(composer: &Composer, message: &M) -> 
 
 /// Untyped [`post`].
 pub async fn post_message(composer: &Composer, message: &Message) -> Result<(), Error> {
-    guarded("post", dispatch(composer, message, false)).await.map(|_| ())
+    guarded("post", dispatch(composer, message, false))
+        .await
+        .map(|_| ())
 }
 
 /// Untyped [`send`]: the response as an [`Instance`] (`()` for commands).
@@ -182,7 +185,10 @@ async fn dispatch(composer: &Composer, message: &Message, greedy: bool) -> Respo
     let composer = composer.with_stash();
     let cb = Callback::with_input_any(PolicyRef::of::<Handles>(), message.key(), message.value());
     let results = composer.send(cb, greedy).await?;
-    Ok(results.into_iter().next().map_or_else(|| Instance::new(()), flatten))
+    Ok(results
+        .into_iter()
+        .next()
+        .map_or_else(|| Instance::new(()), flatten))
 }
 
 /// Handlers that answer with an untyped [`Instance`] get it wrapped once more by the

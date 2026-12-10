@@ -11,7 +11,7 @@ use std::task::{Context, Poll, Waker};
 use crate::{BoxFuture, Composer, Error};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Collects work during a batch and performs it all at once when the batch completes

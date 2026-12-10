@@ -2,9 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use miruken::{
-    block_on, handler, Batcher, BoxFuture, Composer, Deferred, Error, Fulfill, Setup,
-};
+use miruken::{block_on, handler, Batcher, BoxFuture, Composer, Deferred, Error, Fulfill, Setup};
 
 struct SendEmail(&'static str);
 
@@ -31,7 +29,9 @@ impl EmailHandler {
             batch.send(send.0);
             return Ok(Sent(None)); // queued
         }
-        composer.command(&DeliverEmails(vec![send.0.into()])).await?;
+        composer
+            .command(&DeliverEmails(vec![send.0.into()]))
+            .await?;
         Ok(Sent(Some(send.0.into())))
     }
 
@@ -64,7 +64,10 @@ struct EmailBatcher {
 
 impl EmailBatcher {
     fn send(&self, message: &str) {
-        self.messages.lock().unwrap().push(format!("{message} batch"));
+        self.messages
+            .lock()
+            .unwrap()
+            .push(format!("{message} batch"));
     }
 
     fn confirm(&self, message: &str) -> Deferred<String> {
@@ -127,7 +130,13 @@ fn setup() -> miruken::Context {
 }
 
 async fn deliveries(ctx: &Composer) -> Vec<Vec<String>> {
-    ctx.require::<Mailbox>().await.unwrap().0.lock().unwrap().clone()
+    ctx.require::<Mailbox>()
+        .await
+        .unwrap()
+        .0
+        .lock()
+        .unwrap()
+        .clone()
 }
 
 #[test]
@@ -242,7 +251,10 @@ fn awaiting_inside_the_batch_fails_instead_of_hanging() {
             .await
             .unwrap();
         let err = inner.unwrap_err();
-        assert!(err.to_string().contains("awaited inside its batch"), "{err}");
+        assert!(
+            err.to_string().contains("awaited inside its batch"),
+            "{err}"
+        );
     })
 }
 
@@ -258,7 +270,11 @@ fn no_batch_bypasses_the_batch() {
         })
         .await
         .unwrap();
-        assert_eq!(deliveries(&ctx).await, Vec::<Vec<String>>::new(), "no batcher used");
+        assert_eq!(
+            deliveries(&ctx).await,
+            Vec::<Vec<String>>::new(),
+            "no batcher used"
+        );
     })
 }
 

@@ -74,8 +74,17 @@ fn open_providers_answer_any_key() {
         let server = ctx.require::<Server>().await.unwrap();
         assert_eq!(server.db.url, "postgres://localhost/app");
         assert_eq!(server.http.port, 8080);
-        assert_eq!(*ctx.resolve_key::<String>("greeting").await.unwrap().unwrap(), "hi");
-        assert!(ctx.resolve::<Foo>().await.unwrap().is_none(), "None = not handled");
+        assert_eq!(
+            *ctx.resolve_key::<String>("greeting")
+                .await
+                .unwrap()
+                .unwrap(),
+            "hi"
+        );
+        assert!(
+            ctx.resolve::<Foo>().await.unwrap().is_none(),
+            "None = not handled"
+        );
     })
 }
 
@@ -95,7 +104,10 @@ fn open_and_regular_providers_combine() {
     }
 
     block_on(async {
-        let ctx = Setup::new().instance(config()).handler::<MoreSettings>().build();
+        let ctx = Setup::new()
+            .instance(config())
+            .handler::<MoreSettings>()
+            .build();
         let all = ctx.resolve_all::<DbSettings>().await.unwrap();
         let mut urls: Vec<_> = all.iter().map(|s| s.url.as_str()).collect();
         urls.sort();
@@ -132,7 +144,11 @@ fn single_open_providers_cache_per_key() {
         let foo2 = ctx.require::<Foo>().await.unwrap();
         let bar = ctx.require::<Bar>().await.unwrap();
         assert!(Arc::ptr_eq(&foo1, &foo2));
-        assert_ne!(foo1.count(), bar.count(), "Foo and Bar get separate instances");
+        assert_ne!(
+            foo1.count(),
+            bar.count(),
+            "Foo and Bar get separate instances"
+        );
         assert!(Arc::ptr_eq(&bar, &ctx.require::<Bar>().await.unwrap()));
     })
 }
@@ -144,9 +160,8 @@ struct PerContext(AtomicUsize);
 impl PerContext {
     #[provides(any, scoped)]
     async fn provide(&self, key: &Key) -> Option<Instance> {
-        key.is::<Baz>().then(|| {
-            Instance::new(Baz(Counted::new(self.0.fetch_add(1, Ordering::SeqCst) + 1)))
-        })
+        key.is::<Baz>()
+            .then(|| Instance::new(Baz(Counted::new(self.0.fetch_add(1, Ordering::SeqCst) + 1))))
     }
 }
 
@@ -222,7 +237,10 @@ fn open_providers_can_return_many_trait_objects() {
             .map(|p| p.name())
             .collect();
         assert_eq!(names, ["plugin-a", "plugin-b"]);
-        assert_eq!(ctx.require::<dyn Plugin>().await.unwrap().name(), "plugin-a");
+        assert_eq!(
+            ctx.require::<dyn Plugin>().await.unwrap().name(),
+            "plugin-a"
+        );
     })
 }
 

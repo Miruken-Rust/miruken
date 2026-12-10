@@ -394,8 +394,8 @@ Json::new(&ctx).polymorphic().to_string(&team).await?;     // {"@type":"test.Tea
 Json::new(&ctx).indent("  ").prefix("..").camel_case().to_vec(&team).await?;
 Json::new(&ctx).to_writer(&team, &mut out).await?;         // trailing newline, like json.Encoder
 
-let team: TeamData = Json::new(&ctx).polymorphic().from_slice(bytes).await?;
-let late: Instance = Json::new(&ctx).from_slice_any(bytes).await?;  // type from "@type" (Go's api.Late)
+let team: TeamData = Json::new(&ctx).polymorphic().decode_slice(bytes).await?;
+let late: Instance = Json::new(&ctx).decode_slice_any(bytes).await?;  // type from "@type" (Go's api.Late)
 ```
 
 - This is a port of Go's `api/json` and `api/json/stdjson` on serde. Types derive `Serialize`/`Deserialize`;

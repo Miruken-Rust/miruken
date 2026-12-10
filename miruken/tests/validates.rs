@@ -29,12 +29,18 @@ fn outcome_simple_errors() {
 fn outcome_nested_errors() {
     let mut outcome = Outcome::default();
     outcome.add_error("Company.Name", r#""Name" can't be empty"#);
-    assert_eq!(outcome.to_string(), r#"Company: (Name: "Name" can't be empty)"#);
+    assert_eq!(
+        outcome.to_string(),
+        r#"Company: (Name: "Name" can't be empty)"#
+    );
     assert_eq!(outcome.fields(), ["Company"]);
     let company = outcome.path("Company").unwrap();
     assert_eq!(company.to_string(), r#"Name: "Name" can't be empty"#);
     assert_eq!(company.fields(), ["Name"]);
-    assert_eq!(outcome.field_errors("Company.Name"), [r#""Name" can't be empty"#]);
+    assert_eq!(
+        outcome.field_errors("Company.Name"),
+        [r#""Name" can't be empty"#]
+    );
 }
 
 #[test]
@@ -48,19 +54,31 @@ fn outcome_mixed_errors() {
     );
     assert_eq!(outcome.fields(), ["Company", "Name"]);
     assert_eq!(outcome.field_errors("Name"), [r#""Name" can't be empty"#]);
-    assert_eq!(outcome.field_errors("Company.Name"), [r#""Name" can't be empty"#]);
+    assert_eq!(
+        outcome.field_errors("Company.Name"),
+        [r#""Name" can't be empty"#]
+    );
 }
 
 #[test]
 fn outcome_collection_errors() {
     let mut outcome = Outcome::default();
     outcome.add_error("Players[0]", r#""Players[0]" can't be empty"#);
-    assert_eq!(outcome.to_string(), r#"Players: (0: "Players[0]" can't be empty)"#);
+    assert_eq!(
+        outcome.to_string(),
+        r#"Players: (0: "Players[0]" can't be empty)"#
+    );
     assert_eq!(outcome.fields(), ["Players"]);
     let players = outcome.path("Players").unwrap();
     assert_eq!(players.to_string(), r#"0: "Players[0]" can't be empty"#);
-    assert_eq!(outcome.field_errors("Players[0]"), [r#""Players[0]" can't be empty"#]);
-    assert_eq!(outcome.field_errors("Players.0"), [r#""Players[0]" can't be empty"#]);
+    assert_eq!(
+        outcome.field_errors("Players[0]"),
+        [r#""Players[0]" can't be empty"#]
+    );
+    assert_eq!(
+        outcome.field_errors("Players.0"),
+        [r#""Players[0]" can't be empty"#]
+    );
 }
 
 #[test]
@@ -253,11 +271,24 @@ fn validates_group() {
             last_name: "Dudley",
             age: Some(17),
         };
-        let outcome = ctx.validate_groups(&player, ["Recreational"]).await.unwrap();
+        let outcome = ctx
+            .validate_groups(&player, ["Recreational"])
+            .await
+            .unwrap();
         assert_eq!(outcome.fields(), ["DOB"]);
-        assert_eq!(outcome.to_string(), "DOB: player must be 10 years old or younger");
-        assert!(ctx.validate(&player).await.unwrap().is_valid(), "group not requested");
-        assert!(!ctx.validate_groups(&player, ["*"]).await.unwrap().is_valid());
+        assert_eq!(
+            outcome.to_string(),
+            "DOB: player must be 10 years old or younger"
+        );
+        assert!(
+            ctx.validate(&player).await.unwrap().is_valid(),
+            "group not requested"
+        );
+        assert!(!ctx
+            .validate_groups(&player, ["*"])
+            .await
+            .unwrap()
+            .is_valid());
     })
 }
 
@@ -309,7 +340,10 @@ fn filter_accepts_command() {
 fn filter_rejects_command() {
     block_on(async {
         let ctx = filtered();
-        let err = ctx.request::<Team>(&CreateTeam::default()).await.unwrap_err();
+        let err = ctx
+            .request::<Team>(&CreateTeam::default())
+            .await
+            .unwrap_err();
         assert_eq!(err.to_string(), r#"Name: "Name" is required"#);
         let outcome = outcome_of(err);
         assert_eq!(outcome.fields(), ["Name"]);
@@ -322,8 +356,14 @@ fn filter_rejects_command() {
 fn filter_rejects_another_command() {
     block_on(async {
         let ctx = filtered();
-        let err = ctx.request::<Team>(&RemoveTeam::default()).await.unwrap_err();
-        assert_eq!(outcome_of(err).to_string(), r#"Id: "Id" must be greater than 0"#);
+        let err = ctx
+            .request::<Team>(&RemoveTeam::default())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            outcome_of(err).to_string(),
+            r#"Id: "Id" must be greater than 0"#
+        );
     })
 }
 

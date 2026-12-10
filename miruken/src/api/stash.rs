@@ -34,7 +34,9 @@ impl StashFrame {
     }
 
     fn values(&self) -> MutexGuard<'_, HashMap<Key, Option<Instance>>> {
-        self.values.lock().unwrap_or_else(|p| p.into_inner())
+        self.values
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Searches this frame and its parents (nearest first).

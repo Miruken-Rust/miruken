@@ -82,7 +82,8 @@ impl<'a> Next<'a> {
     }
 }
 
-type ResolveFilter = for<'c> fn(&'c Composer) -> BoxFuture<'c, Result<Option<Arc<dyn Filter>>, Error>>;
+type ResolveFilter =
+    for<'c> fn(&'c Composer) -> BoxFuture<'c, Result<Option<Arc<dyn Filter>>, Error>>;
 
 fn resolve_filter<F: Filter>(
     composer: &Composer,
@@ -148,7 +149,10 @@ impl FilterSpec {
         self.required
     }
 
-    pub(crate) async fn create(&self, composer: &Composer) -> Result<(i32, Arc<dyn Filter>), Error> {
+    pub(crate) async fn create(
+        &self,
+        composer: &Composer,
+    ) -> Result<(i32, Arc<dyn Filter>), Error> {
         let filter = match &self.source {
             FilterSource::Instance(f) => f.clone(),
             FilterSource::Resolve(resolve) => resolve(composer)

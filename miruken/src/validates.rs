@@ -85,7 +85,9 @@ impl Validation {
 
     /// The outcome so far, for richer edits.
     pub fn outcome(&self) -> MutexGuard<'_, Outcome> {
-        self.outcome.lock().unwrap_or_else(|p| p.into_inner())
+        self.outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Whether `group` was requested (`false` when no groups were).
@@ -98,7 +100,9 @@ impl Validation {
     }
 
     fn into_outcome(self) -> Outcome {
-        self.outcome.into_inner().unwrap_or_else(|p| p.into_inner())
+        self.outcome
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -214,7 +218,11 @@ impl Outcome {
         for (key, entries) in other.errors {
             for entry in entries {
                 match entry {
-                    Entry::Message(m) => self.errors.entry(key.clone()).or_default().push(Entry::Message(m)),
+                    Entry::Message(m) => self
+                        .errors
+                        .entry(key.clone())
+                        .or_default()
+                        .push(Entry::Message(m)),
                     Entry::Nested(nested) => self.require_child(&key).merge(nested),
                 }
             }
@@ -230,12 +238,11 @@ impl Outcome {
 
     fn require_child(&mut self, key: &str) -> &mut Outcome {
         let entries = self.errors.entry(key.to_string()).or_default();
-        let index = match entries.iter().position(|e| matches!(e, Entry::Nested(_))) {
-            Some(i) => i,
-            None => {
-                entries.push(Entry::Nested(Outcome::default()));
-                entries.len() - 1
-            }
+        let index = if let Some(i) = entries.iter().position(|e| matches!(e, Entry::Nested(_))) {
+            i
+        } else {
+            entries.push(Entry::Nested(Outcome::default()));
+            entries.len() - 1
         };
         match &mut entries[index] {
             Entry::Nested(o) => o,

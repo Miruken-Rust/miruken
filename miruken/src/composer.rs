@@ -163,7 +163,9 @@ impl Composer {
         self.policy::<Creates>()
             .resolve::<T>()
             .await?
-            .ok_or_else(|| Error::not_handled(Callback::new(PolicyRef::of::<Creates>(), Key::of::<T>())))
+            .ok_or_else(|| {
+                Error::not_handled(Callback::new(PolicyRef::of::<Creates>(), Key::of::<T>()))
+            })
     }
 
     /// Resolves the first `T` (Go's `provides.Type[T]`).

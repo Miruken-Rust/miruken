@@ -114,8 +114,7 @@ impl<'a> Callback<'a> {
     }
 
     pub fn attachment<T: Any>(&self) -> Option<&'a T> {
-        self.attachment
-            .and_then(|a| (a as &dyn Any).downcast_ref())
+        self.attachment.and_then(|a| (a as &dyn Any).downcast_ref())
     }
 
     pub fn policy(&self) -> PolicyRef {

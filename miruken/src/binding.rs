@@ -164,7 +164,7 @@ impl Binding {
     fn single_cell(&self, key: &Key) -> Arc<SingleCell<Outcome>> {
         self.cache
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entry(key.clone())
             .or_insert_with(|| Arc::new(SingleCell::new()))
             .clone()
@@ -242,9 +242,9 @@ impl<'a> Invocation<'a> {
     }
 
     pub fn input<T: Any>(&self) -> Result<&'a T, Error> {
-        self.callback.input::<T>().ok_or_else(|| {
-            Error::Invalid(format!("callback input is not a {}", type_name::<T>()))
-        })
+        self.callback
+            .input::<T>()
+            .ok_or_else(|| Error::Invalid(format!("callback input is not a {}", type_name::<T>())))
     }
 
     /// A `&T` parameter after the input: the callback's attachment. Missing means
@@ -320,7 +320,10 @@ impl HandlerDescriptor {
             if !binding.matches(cb) {
                 continue;
             }
-            match self.invoke(binding, source, cb, greedy, composer, globals).await {
+            match self
+                .invoke(binding, source, cb, greedy, composer, globals)
+                .await
+            {
                 Ok(outcome) => {
                     if cb.receive(outcome) {
                         result = result.or(HandleResult::handled());

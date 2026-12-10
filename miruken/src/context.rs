@@ -10,7 +10,7 @@ use crate::{
 };
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 type ScopedCache = HashMap<(usize, Key), Arc<SingleCell<Outcome>>>;
@@ -169,13 +169,9 @@ impl Context {
 
     /// The parent context, if any.
     pub fn parent(&self) -> Option<Context> {
-        self.composer
-            .scope()
-            .parent
-            .clone()
-            .map(|scope| Context {
-                composer: self.composer.with_scope(scope),
-            })
+        self.composer.scope().parent.clone().map(|scope| Context {
+            composer: self.composer.with_scope(scope),
+        })
     }
 
     /// Makes `value` resolvable (as `T`) from this context and its descendants

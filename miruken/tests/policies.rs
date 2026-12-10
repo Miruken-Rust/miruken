@@ -83,7 +83,10 @@ fn map_ctx() -> miruken::Context {
 fn maps_between_types() {
     block_on(async {
         let ctx = map_ctx();
-        let entity = Entity { id: 7, name: "widget" };
+        let entity = Entity {
+            id: 7,
+            name: "widget",
+        };
         let dto: EntityDto = ctx.map(&entity).await.unwrap();
         assert_eq!(
             dto,
@@ -93,7 +96,10 @@ fn maps_between_types() {
             }
         );
         // Nothing maps an Entity to a u32.
-        assert!(matches!(ctx.map::<u32>(&entity).await, Err(Error::NotHandled { .. })));
+        assert!(matches!(
+            ctx.map::<u32>(&entity).await,
+            Err(Error::NotHandled { .. })
+        ));
     })
 }
 
@@ -101,13 +107,22 @@ fn maps_between_types() {
 fn maps_to_named_formats() {
     block_on(async {
         let ctx = map_ctx();
-        let entity = Entity { id: 7, name: "widget" };
+        let entity = Entity {
+            id: 7,
+            name: "widget",
+        };
         let json: String = ctx.map_to(&entity, "application/json").await.unwrap();
         assert_eq!(json, r#"{"id":7,"name":"widget"}"#);
-        assert_eq!(ctx.map_to::<String>(&entity, "text/csv").await.unwrap(), "7,widget");
+        assert_eq!(
+            ctx.map_to::<String>(&entity, "text/csv").await.unwrap(),
+            "7,widget"
+        );
 
         let comma = Entity { id: 8, name: "a,b" };
-        assert!(ctx.map_to::<String>(&comma, "text/csv").await.is_err(), "None = not handled");
+        assert!(
+            ctx.map_to::<String>(&comma, "text/csv").await.is_err(),
+            "None = not handled"
+        );
         assert!(ctx.map_to::<String>(&entity, "text/xml").await.is_err());
 
         let foo = Foo(Counted::new(3));
@@ -147,8 +162,14 @@ fn creates_new_instances_separately_from_provides() {
         let ctx = Setup::new().handler::<FooFactory>().build();
         assert_eq!(ctx.create::<Foo>().await.unwrap().count(), 1);
         assert_eq!(ctx.create::<Foo>().await.unwrap().count(), 2);
-        assert!(ctx.resolve::<Foo>().await.unwrap().is_none(), "not used for injection");
-        assert!(matches!(ctx.create::<Bar>().await, Err(Error::NotHandled { .. })));
+        assert!(
+            ctx.resolve::<Foo>().await.unwrap().is_none(),
+            "not used for injection"
+        );
+        assert!(matches!(
+            ctx.create::<Bar>().await,
+            Err(Error::NotHandled { .. })
+        ));
     })
 }
 
@@ -295,13 +316,23 @@ fn calls_must_fit_the_policy_variance() {
     block_on(async {
         let ctx = map_ctx();
         let entity = Entity { id: 1, name: "x" };
-        let err = ctx.policy::<miruken::Maps>().command(&entity).await.unwrap_err();
-        assert!(matches!(&err, Error::Invalid(m) if m.contains("Bivariant")), "{err}");
+        let err = ctx
+            .policy::<miruken::Maps>()
+            .command(&entity)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Invalid(m) if m.contains("Bivariant")),
+            "{err}"
+        );
         let err = ctx
             .policy::<miruken::Creates>()
             .request::<Foo>(&entity)
             .await
             .unwrap_err();
-        assert!(matches!(&err, Error::Invalid(m) if m.contains("Covariant")), "{err}");
+        assert!(
+            matches!(&err, Error::Invalid(m) if m.contains("Covariant")),
+            "{err}"
+        );
     })
 }

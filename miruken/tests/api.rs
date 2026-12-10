@@ -76,7 +76,13 @@ fn send() {
 #[test]
 fn send_panic_becomes_an_error() {
     let ctx = message_ctx();
-    let err = block_on(api::send::<String>(&ctx, &Launch { missile: "Tomahawk" })).unwrap_err();
+    let err = block_on(api::send::<String>(
+        &ctx,
+        &Launch {
+            missile: "Tomahawk",
+        },
+    ))
+    .unwrap_err();
     assert_eq!(err.to_string(), "send: panic: launch misfire: Tomahawk");
 }
 
@@ -84,7 +90,9 @@ fn send_panic_becomes_an_error() {
 fn publish_reaches_every_handler() {
     block_on(async {
         let ctx = message_ctx();
-        let code: String = api::send(&ctx, &Launch { missile: "Patriot" }).await.unwrap();
+        let code: String = api::send(&ctx, &Launch { missile: "Patriot" })
+            .await
+            .unwrap();
         assert!(!code.is_empty());
         let tracked = MissileTracked::default();
         api::publish(&ctx, &tracked).await.unwrap();
@@ -104,7 +112,14 @@ fn untyped_messages() {
         assert!(code.get::<String>().is_some());
         let tracked = Message::new(MissileTracked::default());
         api::publish_message(&ctx, &tracked).await.unwrap();
-        assert_eq!(tracked.get::<MissileTracked>().unwrap().count.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            tracked
+                .get::<MissileTracked>()
+                .unwrap()
+                .count
+                .load(Ordering::SeqCst),
+            2
+        );
         let unit = api::send_message(&ctx, &tracked).await.unwrap();
         assert!(unit.is::<()>(), "commands respond with ()");
     })
@@ -189,7 +204,10 @@ fn stash_get_or_put() {
     block_on(async {
         let ctx = stash_ctx();
         let order = api::stash_get_or_put(&ctx, Order::new(1));
-        assert!(Arc::ptr_eq(&order, &api::stash_get_or_put(&ctx, Order::new(2))));
+        assert!(Arc::ptr_eq(
+            &order,
+            &api::stash_get_or_put(&ctx, Order::new(2))
+        ));
         assert_eq!(api::stash_get::<Order>(&ctx).unwrap().id, 1);
 
         let made = api::stash_get_or_put_with(&ctx, || async { Ok(String::from("made")) })
@@ -220,7 +238,10 @@ impl StashProbe {
     }
 }
 
-fn with_child_stash(ctx: &miruken::Context, f: impl Fn(&miruken::Composer) + Send + Sync + 'static) {
+fn with_child_stash(
+    ctx: &miruken::Context,
+    f: impl Fn(&miruken::Composer) + Send + Sync + 'static,
+) {
     block_on(api::post(ctx, &InStash(Box::new(f)))).unwrap();
 }
 
@@ -239,7 +260,10 @@ fn stash_cascades_to_enclosing_stashes() {
     let ctx = Setup::new().handler::<StashProbe>().build();
     let order = api::stash_put(&ctx, Order::new(1));
     with_child_stash(&ctx, move |child| {
-        assert!(Arc::ptr_eq(&order, &api::stash_get::<Order>(child).unwrap()));
+        assert!(Arc::ptr_eq(
+            &order,
+            &api::stash_get::<Order>(child).unwrap()
+        ));
     });
 }
 
@@ -251,7 +275,10 @@ fn stash_hide() {
         api::stash_hide::<Order>(child);
         assert!(api::stash_get::<Order>(child).is_none());
     });
-    assert!(api::stash_get::<Order>(&ctx).is_some(), "hidden only inside the call");
+    assert!(
+        api::stash_get::<Order>(&ctx).is_some(),
+        "hidden only inside the call"
+    );
 }
 
 #[test]
@@ -356,7 +383,9 @@ fn sequential_success() {
         };
         let result: api::ScheduledResult = api::send(&ctx, &batch).await.unwrap();
         assert_eq!(fold(&result.responses), ["APPL", "MSFT", "GOOGL"]);
-        let variadic = api::sequential(&ctx, quotes(&["APPL", "MSFT", "GOOGL"])).await.unwrap();
+        let variadic = api::sequential(&ctx, quotes(&["APPL", "MSFT", "GOOGL"]))
+            .await
+            .unwrap();
         assert_eq!(fold(&variadic), ["APPL", "MSFT", "GOOGL"]);
     })
 }
@@ -365,7 +394,9 @@ fn sequential_success() {
 fn sequential_stops_at_first_failure() {
     block_on(async {
         let ctx = schedule_ctx();
-        let responses = api::sequential(&ctx, quotes(&["APPL", "EX", "EX"])).await.unwrap();
+        let responses = api::sequential(&ctx, quotes(&["APPL", "EX", "EX"]))
+            .await
+            .unwrap();
         assert_eq!(fold(&responses), ["APPL", "stock exchange is down"]);
     })
 }
@@ -379,7 +410,9 @@ fn concurrent_success() {
         };
         let result: api::ScheduledResult = api::send(&ctx, &batch).await.unwrap();
         assert_eq!(fold(&result.responses), ["APPL", "MSFT", "GOOGL"]);
-        let variadic = api::concurrent(&ctx, quotes(&["APPL", "MSFT", "GOOGL"])).await.unwrap();
+        let variadic = api::concurrent(&ctx, quotes(&["APPL", "MSFT", "GOOGL"]))
+            .await
+            .unwrap();
         assert_eq!(fold(&variadic), ["APPL", "MSFT", "GOOGL"]);
     })
 }
@@ -388,9 +421,13 @@ fn concurrent_success() {
 fn concurrent_reports_every_failure() {
     block_on(async {
         let ctx = schedule_ctx();
-        let single = api::concurrent(&ctx, quotes(&["APPL", "EX", "GOOGL"])).await.unwrap();
+        let single = api::concurrent(&ctx, quotes(&["APPL", "EX", "GOOGL"]))
+            .await
+            .unwrap();
         assert_eq!(fold(&single), ["APPL", "stock exchange is down", "GOOGL"]);
-        let multiple = api::concurrent(&ctx, quotes(&["APPL", "EX", "EX"])).await.unwrap();
+        let multiple = api::concurrent(&ctx, quotes(&["APPL", "EX", "EX"]))
+            .await
+            .unwrap();
         assert_eq!(
             fold(&multiple),
             ["APPL", "stock exchange is down", "stock exchange is down"]
@@ -407,7 +444,14 @@ fn published_messages_reach_every_handler() {
             .await
             .unwrap();
         assert!(responses[0].is_ok());
-        assert_eq!(tracked.get::<MissileTracked>().unwrap().count.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            tracked
+                .get::<MissileTracked>()
+                .unwrap()
+                .count
+                .load(Ordering::SeqCst),
+            2
+        );
     })
 }
 
@@ -474,7 +518,9 @@ fn route_without_response() {
             symbol: "EX",
             shares: 10,
         };
-        api::post(&ctx, &api::route_to(sell.clone(), "trash")).await.unwrap();
+        api::post(&ctx, &api::route_to(sell.clone(), "trash"))
+            .await
+            .unwrap();
         assert_eq!(trash.items()[0].get::<SellStock>(), Some(&sell));
     })
 }
@@ -483,11 +529,14 @@ fn route_without_response() {
 fn route_pass_through() {
     block_on(async {
         let ctx = route_ctx();
-        let reply = api::send_routed(&ctx, &api::route_to(GetStockQuote { symbol: "GOOGL" }, "pass-through"))
-            .await
-            .unwrap()
-            .await
-            .unwrap();
+        let reply = api::send_routed(
+            &ctx,
+            &api::route_to(GetStockQuote { symbol: "GOOGL" }, "pass-through"),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
         let quote = reply.get::<StockQuote>().unwrap();
         assert_eq!(quote.symbol, "GOOGL");
         assert!(quote.value > 0.0);
@@ -544,18 +593,30 @@ fn route_batch_pass_through() {
         let ctx = route_ctx();
         let (googl, appl): (Deferred<Instance>, Deferred<Instance>) = ctx
             .batch(|batch| async move {
-                let a = api::send_routed(&batch, &api::route_to(GetStockQuote { symbol: "GOOGL" }, "pass-through"))
-                    .await
-                    .unwrap();
-                let b = api::send_routed(&batch, &api::route_to(GetStockQuote { symbol: "APPL" }, "pass-through"))
-                    .await
-                    .unwrap();
+                let a = api::send_routed(
+                    &batch,
+                    &api::route_to(GetStockQuote { symbol: "GOOGL" }, "pass-through"),
+                )
+                .await
+                .unwrap();
+                let b = api::send_routed(
+                    &batch,
+                    &api::route_to(GetStockQuote { symbol: "APPL" }, "pass-through"),
+                )
+                .await
+                .unwrap();
                 (a, b)
             })
             .await
             .unwrap();
-        assert_eq!(googl.await.unwrap().get::<StockQuote>().unwrap().symbol, "GOOGL");
-        assert_eq!(appl.await.unwrap().get::<StockQuote>().unwrap().symbol, "APPL");
+        assert_eq!(
+            googl.await.unwrap().get::<StockQuote>().unwrap().symbol,
+            "GOOGL"
+        );
+        assert_eq!(
+            appl.await.unwrap().get::<StockQuote>().unwrap().symbol,
+            "APPL"
+        );
     })
 }
 
@@ -565,17 +626,26 @@ fn route_batch_reports_individual_failures() {
         let ctx = route_ctx();
         let (ok, bad) = ctx
             .batch(|batch| async move {
-                let ok = api::send_routed(&batch, &api::route_to(GetStockQuote { symbol: "MSFT" }, "pass-through"))
-                    .await
-                    .unwrap();
-                let bad = api::send_routed(&batch, &api::route_to(GetStockQuote { symbol: "EX" }, "pass-through"))
-                    .await
-                    .unwrap();
+                let ok = api::send_routed(
+                    &batch,
+                    &api::route_to(GetStockQuote { symbol: "MSFT" }, "pass-through"),
+                )
+                .await
+                .unwrap();
+                let bad = api::send_routed(
+                    &batch,
+                    &api::route_to(GetStockQuote { symbol: "EX" }, "pass-through"),
+                )
+                .await
+                .unwrap();
                 (ok, bad)
             })
             .await
             .unwrap();
-        assert_eq!(ok.await.unwrap().get::<StockQuote>().unwrap().symbol, "MSFT");
+        assert_eq!(
+            ok.await.unwrap().get::<StockQuote>().unwrap().symbol,
+            "MSFT"
+        );
         assert_eq!(bad.await.unwrap_err().to_string(), "stock exchange is down");
     })
 }
