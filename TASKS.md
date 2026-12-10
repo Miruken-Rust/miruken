@@ -114,9 +114,9 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] S7 | `security::password`: password login module | S5 |
 | [x] S8 | `security::jwt`: JWT login module | S5 |
 | [x] S9 | `security::jwt`: JWKS key set | S8 |
-| [ ] P1 | `api`: media types, `Content`, parts | — |
-| [ ] P2 | `api`: multipart writer | P1 |
-| [ ] P3 | `api`: multipart reader | P1 |
+| [x] P1 | `api`: media types, `Content`, parts | — |
+| [x] P2 | `api`: multipart writer | P1 |
+| [x] P3 | `api`: multipart reader | P1 |
 | [ ] H1 | `miruken-http` crate skeleton | — |
 | [ ] H2 | HTTP server: `/process` and `/publish` (success path) | H1 |
 | [ ] H3 | HTTP server: error responses and status-code mapping | H2 |

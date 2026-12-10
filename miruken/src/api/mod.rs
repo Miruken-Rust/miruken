@@ -35,9 +35,11 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! The Go package's serialization pieces (polymorphism, mime parts, multipart) belong
-//! with the `json` / `http` ports and are not here.
+//! Polymorphic json is in [`json`] (`json` feature); media types, message parts and
+//! multipart bodies are in `content` (`content` feature).
 
+#[cfg(feature = "content")]
+pub mod content;
 #[cfg(feature = "json")]
 pub mod json;
 mod route;

@@ -22,6 +22,8 @@ logs = ["dep:tracing"]
 config = ["json"]
 # A `config::Provider` over the `config` crate (files, environment): Go's `config/koanf`.
 config-rs = ["config", "dep:config_rs"]
+# Media types, message parts and multipart bodies (Go's `api/{mime,parts,multipart}.go`).
+content = ["json", "dep:mime", "dep:multer", "dep:bytes"]
 # Subjects, principals, authorization and login modules (Go's `security` packages).
 security = ["dep:serde", "dep:serde_json"]
 # A JWT (bearer token) login module (Go's `security/jwt`), on `jsonwebtoken`.
@@ -38,6 +40,9 @@ serde_json = { version = "1.0.114", features = ["preserve_order"], optional = tr
 validator = { version = "0.21", optional = true, features = ["derive"] }
 garde = { version = "0.23", optional = true, features = ["derive"] }
 tracing = { version = "0.1", optional = true }
+mime = { version = "0.3", optional = true }
+multer = { version = "3", optional = true }
+bytes = { version = "1", optional = true }
 jsonwebtoken = { version = "12", optional = true, default-features = false, features = ["rust_crypto"] }
 reqwest = { version = "0.13", optional = true, features = ["json"] }
 config_rs = { package = "config", version = "0.15", optional = true, default-features = false, features = ["json", "toml"] }

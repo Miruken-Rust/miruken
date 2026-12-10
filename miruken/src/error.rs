@@ -56,6 +56,9 @@ pub enum Error {
     /// Json encoding or decoding failed.
     #[cfg(feature = "json")]
     Json(crate::api::json::JsonError),
+    /// A media type, message part or multipart body is invalid.
+    #[cfg(feature = "content")]
+    Content(String),
     /// A configuration could not be loaded, deserialized or validated.
     #[cfg(feature = "config")]
     Config(String),
@@ -154,6 +157,8 @@ impl fmt::Display for Error {
             Error::BatchCanceled(cause) => write!(f, "batch canceled: {cause}"),
             #[cfg(feature = "json")]
             Error::Json(e) => write!(f, "{e}"),
+            #[cfg(feature = "content")]
+            Error::Content(msg) => f.write_str(msg),
             #[cfg(feature = "config")]
             Error::Config(msg) => write!(f, "config: {msg}"),
             #[cfg(feature = "security")]

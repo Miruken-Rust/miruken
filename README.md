@@ -61,14 +61,14 @@ assert_eq!(reply, "Hello World");
 | Link-time discovery (Go's `go:generate miruken`) | Done (`discover` feature) |
 | `api`: messaging, stash, scheduling, routing | Done |
 | `api/json` + `api/json/stdjson`: serde_json mapping, polymorphism, Go-compatible surrogates | Done (`json` feature) |
-| `api`: mime parts, multipart | Not started (belongs with `http`) |
+| `api`: media types, parts, multipart writer and reader | Done (`content` feature) |
 | `logs`: `tracing` spans and events around handled callbacks | Done (`logs` feature) |
 | `config`: typed configuration as `Load<T>` dependencies; provider over the `config` crate | Done (`config`, `config-rs` features) |
 | `security`: subjects and principals, `Authorizes` policy, authorization filter, login modules, callbacks and the login context; password module | Done (`security` feature) |
 | `security/jwt` and `security/jwt/jwks`: JWT login module, JWKS documents over http(s) | Done (`jwt`, `jwks` features) |
 | Outer packages: `api/http` | Not started |
 
-There are 280 integration tests (168 with the default features; one of them runs the compile-fail cases) and 23 doctests (10 with the default features; 2 more are `ignore`d illustrations). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 296 integration tests (168 with the default features; one of them runs the compile-fail cases) and 26 doctests (10 with the default features; 2 more are `ignore`d illustrations). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -112,7 +112,10 @@ miruken-rs/
 │   │   │   ├── stash.rs    per-call stash
 │   │   │   ├── schedule.rs Concurrent/SequentialBatch, Published, Scheduler
 │   │   │   ├── route.rs    Routed, Routes filter, pass-through, batch router
-│   │   │   └── json.rs     Json, TypeRegistry, Feature, surrogates (json feature)
+│   │   │   ├── json.rs     Json, TypeRegistry, Feature, surrogates (json feature)
+│   │   │   └── content/    Go's api/{mime,parts,multipart}.go (content feature)
+│   │   │       ├── mod.rs  Content, Part, PartContainer, builders, parse/format_media_type, headers
+│   │   │       └── multipart.rs write_multipart, read_multipart
 │   │   ├── error.rs        Error, HandleResult
 │   │   └── rt.rs           re-exports of futures' BoxFuture/block_on; the single/scoped/rooted instance cell
 │   └── tests/              one file per feature area (see "Tests")
@@ -133,6 +136,7 @@ Dependencies:
 - `jsonwebtoken` 12 (optional, `jwt` feature; without default features, with the pure-Rust `rust_crypto`
   backend);
 - `reqwest` 0.13 with `json` (optional, `jwks` feature; its default rustls tls);
+- `mime` 0.3, `multer` 3 and `bytes` 1 (optional, `content` feature, which also enables `json`);
 - `tokio` as a dev-dependency only, for the tests in `tests/tokio.rs` and the JWKS test server in
   `tests/jwt.rs`; `tracing` and `tracing-subscriber`
   (`registry`) as dev-dependencies for `tests/logs.rs`.
@@ -742,6 +746,42 @@ let items: Vec<Instance> = Json::new(&ctx).decode_slice_many_any(bytes).await?; 
     [{"PropertyName","Errors","Nested"}]`. Decoded errors come back as `Error::Validation` or a failed
     `JsonError`.
 
+### Content and multipart (`api::content`, `content` feature)
+
+```rust
+use miruken::api::content::{read_multipart, write_multipart, Content, Part, PartContainer};
+use miruken::api::json::Json;
+
+let container = PartContainer::write_builder()          // multipart/form-data; boundary=<random>
+    .main_part(Part::builder().media_type("application/json").body(CreateAvatar { .. }).build()?)
+    .add_part("photo", Part::builder().media_type("image/png").filename("me.png").body(png).build()?)
+    .build()?;
+let (content_type, body) = write_multipart(&container, &Json::new(&ctx)).await?;
+
+let read = read_multipart(&content_type, body, &Json::new(&ctx)).await?;
+let avatar = read.body().and_then(|b| b.get::<CreateAvatar>());   // the main part's body
+let photo = &read.parts()["photo"][0];                              // body: Vec<u8>
+```
+
+- **Content.** `Content` gives a media type, `Metadata` (a `BTreeMap<String, serde_json::Value>` of headers;
+  arrays for repeated headers) and an optional `Instance` body. `Part` adds a file name (directories are
+  stripped); `PartContainer` holds parts by key, sorted, around an optional main part, and its body is the
+  main part's. Builders return `Result` from `build()` instead of panicking: `Part::builder()`,
+  `PartContainer::read_builder()` and `write_builder()`, which defaults to `multipart/form-data`, adds the
+  `multipart/` prefix to `mixed`, `related`, .. and adds a random 60-hex-digit boundary when none is given.
+- **Media types.** `parse_media_type` returns a `mime::Mime`; `format_media_type(type, params)` lowercases,
+  sorts the parameters and quotes values that need it; `is_json` accepts `application/json` and `+json`.
+  `new_header(&metadata)` and `canonical_header_key` turn metadata into headers. Failures are
+  `Error::Content`.
+- **Writing.** `write_multipart` returns the `Content-Type` and the body. The main part goes first under the
+  `start` parameter (default `main`). Form-data parts get a `Content-Disposition` with the key and file name;
+  other multipart types a `Content-Id` and `Content-Filename`. Byte and string bodies are written as they
+  are; json parts are encoded through `Json` (`to_vec_any`, so with type info; a `serde_json::Value` as it
+  is).
+- **Reading.** `read_multipart(content_type, bytes, &json)` parses with `multer`. The main part is the
+  `start` one, or the first; a json main part is decoded with `decode_slice_any`, other bodies stay
+  `Vec<u8>`. Keys come from the form name, `Content-Id`, or are generated.
+
 ### Hand-written handlers and discovery
 
 - `impl Handler for X` gives you full control over dispatch, like Go's `Handle(callback, greedy, composer)`.
@@ -776,7 +816,15 @@ let items: Vec<Instance> = Json::new(&ctx).decode_slice_many_any(bytes).await?; 
 | `stdjson.CamelCase` (conjson transformers) | `Json::camel_case()` (also converts `snake_case` keys) | |
 | nil slices encode as `null` | empty `Vec`s encode as `[]` | |
 | decoding `[]any` into typed elements | `Json::decode_slice_many_any` returns `Vec<Instance>` | `decode_slice_any` still returns a `serde_json::Value` for an untyped array |
-| mime parts, multipart, `Scheduler.New` | not ported | belong with `http` |
+| `Scheduler.New` | not ported | belongs with `http` |
+| `Content`, `Part`, `PartContainer` interfaces with private implementations | `Content` trait; `Part` and `PartContainer` are structs implementing it | one implementation each, so trait objects add nothing |
+| `Content.Body() any` (nil when absent) | `body() -> Option<&Instance>` | |
+| builders panic on an invalid media type or empty key | `build()` returns `Err(Error::Content)` | errors over panics |
+| `Parts()` is a Go map | `BTreeMap`, so parts are written in key order | stable output |
+| `MultipartMapper` as `#[maps]` to/from `/multipart//` formats | the functions `write_multipart` / `read_multipart` taking a `Json` | no `io.Reader`/`io.Writer` mapping targets; the http crate calls them directly |
+| `ErrMissingBoundary` on write | a boundary is generated | a container built by hand still writes |
+| a non-json main part is decoded through the mapper for its media type | kept as `Vec<u8>` | only json has a decoder |
+| boundary from `crypto/rand` | randomly seeded `RandomState` hashes of the time and a counter | no `rand` dependency |
 | `config.Load` with `path:"x"` / `path:",flat"` struct tags | `Load<T>` with `#[meta(config::Path("x"))]` / `#[meta(config::Flat)]` | metadata instead of tags |
 | `config.Provider.Unmarshal(path, flat, out)` | `Provider::get(path, flat)` returns a `serde_json::Value` that the factory deserializes | serde does the unmarshaling |
 | `Validate() error` found by reflection | `Settings::validate`, implemented per type (a default no-op) | traits can't be detected at runtime |
@@ -832,6 +880,9 @@ let items: Vec<Instance> = Json::new(&ctx).decode_slice_many_any(bytes).await?; 
   tokio runtime; `block_on` alone panics there.
 - Under the `login.pwd` module, a wrong password isn't an error (as in Go): check
   `subject.authenticated()` after `login`.
+- `read_multipart` takes the whole body in memory (`multer` streams, but the port feeds it one chunk), and a
+  media type with backslash-escaped quotes in a parameter can't be parsed (the `mime` crate rejects them;
+  `format_media_type` writes them correctly).
 
 ## Tests
 
@@ -861,6 +912,7 @@ let items: Vec<Instance> = Json::new(&ctx).decode_slice_many_any(bytes).await?; 
 | `tests/login.rs` (17) | `security` feature, the login context (S5): rollback in reverse order, logout order, cached subject and modules, unknown module, factory errors, invalid flow; port of Go's login test (S6): succeed, fail, recover, no modules, logout, login required; with `config`: flows and configurations from a file and the environment, a configured flow, a missing flow, an empty path |
 | `tests/password.rs` (9) | `security` + `config` features, port of Go's password login test: json and environment configurations, success and failure (with logout), missing username and password, invalid `credentials` options, `Credentials` verification and redacted `Debug`, provided verifiers, the module on its own |
 | `tests/jwt.rs` (15) | `jwt` feature: principals and claims from a token, expired token, wrong audience, wrong issuer, wrong signature, key choice by `kid`, a `Token` credential with `login_with`, missing and empty tokens, a module over a `DecodingKey`, invalid options; with `jwks`, against a local http server: key by `kid` and caching, refetch for an unknown `kid`, refetch after the ttl, an unreachable url, login with `jwks.uri` |
+| `tests/content.rs` (16) | `content` feature: parsing, formatting and json detection of media types, headers from metadata, part and container builders (filenames, metadata strings, errors), write builder defaults and boundaries; the multipart writer (exact form-data output, mixed with `Content-Id` and `start`, json values, empty containers, errors) and reader (form-data and mixed round trips, a handwritten `multipart/related` body, an empty main part, errors) |
 | `tests/discover.rs` (1) | link-time discovery |
 | `tests/ui.rs` (1) | `trybuild` compile-fail cases in `tests/ui/`: `#[init]` without a receiver, `&mut self` and `self` by value on `#[handles]`, conflicting lifestyles |
 
@@ -1874,6 +1926,41 @@ callbacks, `Module` trait, flow configuration).
   `cargo test --workspace` with all features and with no default features, `cargo test -p miruken
   --no-default-features --features security`, and `cargo doc --no-deps -p miruken` (no warnings; also with
   `--all-features`) all pass.
+
+### 31. P1–P3: content, parts and multipart
+
+**Request:** TASKS.md P1 (`api`: media types, `Content`, parts), P2 (multipart writer) and P3 (multipart
+reader).
+
+- New `content` feature (`= ["json", "dep:mime", "dep:multer", "dep:bytes"]`) and
+  `miruken/src/api/content/{mod.rs, multipart.rs}`; `Error::Content(String)` is new behind it (displayed
+  as the message, which carries Go's wording such as `multipart: missing "boundary" parameter`). One feature
+  for all three tasks, since the writer and reader are the only users of the parts.
+- **Types.** `Content` is a trait as the task asked; `Part` and `PartContainer` are structs rather than
+  traits because Go has a single private implementation of each. `body()` is `Option<&Instance>` instead of
+  `&Instance`: Go's container returns nil without a main part, and the reader builds a main part without a
+  body when it is empty. Metadata and parts are `BTreeMap`s rather than `HashMap`s so headers and parts are
+  written in a stable order (Go's map order is random). `WritePartsBuilder` wraps a `ReadPartsBuilder` and
+  delegates (Go embeds it). Builders defer validation to `build()`, which returns `Result`.
+- **Media types.** On `mime` 0.3. Its parser rejects backslash escapes in quoted values, so
+  `format_media_type` checks only the type with `mime` and builds the parameters itself (first attempt
+  validated the whole result and failed on `title="say \"hi\""`). `canonical_header_key` and `new_header`
+  port `textproto.CanonicalMIMEHeaderKey` and `api.NewHeader`.
+- **Writer.** Hand-written rather than through a crate: the output matches Go's `multipart.Writer` byte for
+  byte (sorted headers, `\r\n--boundary` separators, `--boundary--\r\n` close) and boundaries are checked
+  like `SetBoundary`. `write_multipart` is `async` because `Json` is. The random boundary comes from four
+  `RandomState` hashes (each randomly keyed by std) of the time, a counter and the round: no `rand`
+  dependency.
+- **Reader.** `multer` 3 over `futures::stream::once`; `multer::parse_boundary` only accepts
+  `multipart/form-data`, so the boundary comes from the parsed media type. multer lowercases header names;
+  they are canonicalized back to Go's form for the metadata. Surrogates (Go's `Late`→`Surrogate.Original`)
+  aren't applied separately: `decode_slice_any` already decodes registered types.
+- **Problems hit:** the `mime` escape limitation above; nothing else.
+- **Tests:** `tests/content.rs` (16) and doctests on `api::content`, `parse_media_type` and
+  `format_media_type`.
+- **Verification:** `cargo fmt --all --check`, clippy `--workspace --all-features --all-targets -D warnings`
+  (and with only `content`), `cargo test --workspace` with all features and with no default features, and
+  `cargo doc --no-deps -p miruken` (no warnings; also with `--all-features`) all pass.
 
 ### Possible next steps
 
