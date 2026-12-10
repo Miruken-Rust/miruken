@@ -1,0 +1,5 @@
+error: an open provider takes the requested key first, e.g. `key: &Key`
+ --> tests/ui/open_provider_without_key.rs:8:8
+  |
+8 |     fn make(&self) -> Instance {
+  |        ^^^^

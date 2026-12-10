@@ -1,0 +1,5 @@
+error: #[handles] on a method needs #[handler] on the impl block
+ --> tests/ui/role_without_handler.rs:8:11
+  |
+8 |     fn on(&self, _cmd: &Cmd) {}
+  |           ^
