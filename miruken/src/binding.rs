@@ -186,10 +186,9 @@ impl Binding {
                 .any(|g| g == "*" || self.groups.contains(g));
         key_matches
             && groups_match
-            && match cb.name_constraint() {
-                Some(name) => self.named.as_deref() == Some(name),
-                None => true,
-            }
+            && cb
+                .name_constraint()
+                .is_none_or(|name| self.named.as_deref() == Some(name))
     }
 }
 

@@ -131,10 +131,7 @@ impl Stash<'_> {
 
     /// The stashed `T`, or `value` after stashing it (Go's `api.StashGetOrPut`).
     pub fn get_or_put<T: Send + Sync + 'static>(&self, value: T) -> Arc<T> {
-        match self.get::<T>() {
-            Some(existing) => existing,
-            None => self.put(value),
-        }
+        self.get::<T>().unwrap_or_else(|| self.put(value))
     }
 
     /// The stashed `T`, or the result of `make` after stashing it (Go's

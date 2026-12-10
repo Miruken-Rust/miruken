@@ -19,10 +19,9 @@ pub struct Instance {
 type Deref = fn(&(dyn Any + Send + Sync)) -> &(dyn Any + Send + Sync);
 
 fn deref_arc<T: Any + Send + Sync>(value: &(dyn Any + Send + Sync)) -> &(dyn Any + Send + Sync) {
-    match value.downcast_ref::<Arc<T>>() {
-        Some(inner) => &**inner,
-        None => value,
-    }
+    value
+        .downcast_ref::<Arc<T>>()
+        .map_or(value, |inner| &**inner)
 }
 
 impl Instance {
