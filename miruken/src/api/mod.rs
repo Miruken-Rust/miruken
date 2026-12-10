@@ -129,9 +129,10 @@ async fn guarded<T>(
     future: impl Future<Output = Result<T, Error>>,
 ) -> Result<T, Error> {
     use futures::FutureExt;
-    match std::panic::AssertUnwindSafe(future).catch_unwind().await {
-        Ok(result) => result,
-        Err(payload) => {
+    std::panic::AssertUnwindSafe(future)
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|payload| {
             let message = match (
                 payload.downcast_ref::<&str>(),
                 payload.downcast_ref::<String>(),
@@ -141,8 +142,7 @@ async fn guarded<T>(
                 (None, None) => "unknown panic".into(),
             };
             Err(Error::failed(Panicked { operation, message }))
-        }
-    }
+        })
 }
 
 /// Messaging with a fresh, per-call stash (Go's `api.Post` / `api.Send` /
@@ -210,10 +210,9 @@ async fn dispatch(composer: &Composer, message: &Message, greedy: bool) -> Respo
 /// Handlers that answer with an untyped [`Instance`] get it wrapped once more by the
 /// `#[handles]` conversion; unwrap it.
 pub(crate) fn flatten(instance: Instance) -> Instance {
-    match instance.get::<Instance>() {
-        Some(inner) => (*inner).clone(),
-        None => instance,
-    }
+    instance
+        .get::<Instance>()
+        .map_or(instance, |inner| (*inner).clone())
 }
 
 /// Registers the api handlers: the [`Scheduler`] and the [`PassThroughRouter`]

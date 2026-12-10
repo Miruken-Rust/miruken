@@ -137,12 +137,11 @@ impl EverythingHandler {
     /// Go: `HandleEverything(_ *handles.It, callback any)`
     #[handles]
     fn everything(&self, cb: &dyn Any) -> HandleResult {
-        if let Some(foo) = cb.downcast_ref::<Foo>() {
-            foo.inc();
-            HandleResult::Handled
-        } else {
-            HandleResult::NotHandled
-        }
+        cb.downcast_ref::<Foo>()
+            .map_or(HandleResult::NotHandled, |foo| {
+                foo.inc();
+                HandleResult::Handled
+            })
     }
 }
 

@@ -123,18 +123,15 @@ impl Stash<'_> {
     /// `api.StashDrop`).
     pub fn remove<T: ?Sized + 'static>(&self) -> bool {
         let key = Key::of::<T>();
-        match self.composer.stash_frame() {
-            Some(frame) => frame.values().remove(&key).is_some(),
-            None => self.composer.scope().remove(&key),
-        }
+        self.composer.stash_frame().map_or_else(
+            || self.composer.scope().remove(&key),
+            |frame| frame.values().remove(&key).is_some(),
+        )
     }
 
     /// The stashed `T`, or `value` after stashing it (Go's `api.StashGetOrPut`).
     pub fn get_or_put<T: Send + Sync + 'static>(&self, value: T) -> Arc<T> {
-        match self.get::<T>() {
-            Some(existing) => existing,
-            None => self.put(value),
-        }
+        self.get::<T>().unwrap_or_else(|| self.put(value))
     }
 
     /// The stashed `T`, or the result of `make` after stashing it (Go's

@@ -54,10 +54,9 @@ impl EntityMapper {
     /// Any source to a debug string.
     #[maps(key = "debug")]
     fn debug(&self, value: &dyn Any) -> String {
-        match value.downcast_ref::<Foo>() {
-            Some(foo) => format!("Foo({})", foo.count()),
-            None => "?".into(),
-        }
+        value
+            .downcast_ref::<Foo>()
+            .map_or_else(|| String::from("?"), |foo| format!("Foo({})", foo.count()))
     }
 }
 

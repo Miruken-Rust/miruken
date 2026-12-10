@@ -38,18 +38,18 @@ impl EmailHandler {
     /// Go: `ConfirmSend(..) *promise.Promise[any]`
     #[handles]
     fn confirm(&self, confirm: &ConfirmSend, composer: Composer) -> Deferred<String> {
-        match composer.batcher::<EmailBatcher>() {
-            Some(batch) => batch.confirm(confirm.0),
-            None => Deferred::ready(confirm.0.into()),
-        }
+        composer.batcher::<EmailBatcher>().map_or_else(
+            || Deferred::ready(confirm.0.into()),
+            |batch| batch.confirm(confirm.0),
+        )
     }
 
     #[handles]
     fn fail_confirm(&self, fail: &FailConfirm, composer: Composer) -> Deferred<String> {
-        match composer.batcher::<EmailBatcher>() {
-            Some(batch) => batch.fail(fail.0),
-            None => Deferred::ready(fail.0.into()),
-        }
+        composer.batcher::<EmailBatcher>().map_or_else(
+            || Deferred::ready(fail.0.into()),
+            |batch| batch.fail(fail.0),
+        )
     }
 }
 

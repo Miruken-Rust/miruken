@@ -63,10 +63,9 @@ impl DepSpec {
     }
 
     fn key_for<T: ?Sized + 'static>(&self) -> Key {
-        match &self.key {
-            Some(k) => Key::Name(k.clone()),
-            None => Key::of::<T>(),
-        }
+        self.key
+            .as_ref()
+            .map_or_else(Key::of::<T>, |k| Key::Name(k.clone()))
     }
 
     async fn lookup<T: ?Sized + Send + Sync + 'static>(
