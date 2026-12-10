@@ -111,6 +111,14 @@
 //! (Go's `config` package). The `config-rs` feature adds a provider over the `config`
 //! crate (files, environment).
 //!
+//! # Security
+//!
+//! With the `security` feature, the `security` module ports Go's `security` packages:
+//! `Subject`s with principals and credentials, the `Authorizes` policy answered by
+//! `#[policy(Authorizes)]` methods (`Composer::authorize`), the `security::Required`
+//! filter that rejects unauthorized commands with `Error::AccessDenied`, and login
+//! modules (`security::login`).
+//!
 //! # Lifestyles and contexts
 //!
 //! Provided instances are transient by default. `single` keeps one for the whole
@@ -187,6 +195,8 @@ mod key;
 pub mod logs;
 mod policy;
 mod rt;
+#[cfg(feature = "security")]
+pub mod security;
 mod setup;
 pub mod validates;
 

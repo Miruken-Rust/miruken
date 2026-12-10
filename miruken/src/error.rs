@@ -59,6 +59,12 @@ pub enum Error {
     /// A configuration could not be loaded, deserialized or validated.
     #[cfg(feature = "config")]
     Config(String),
+    /// The subject may not perform the action (Go's `authorizes.AccessDeniedError`).
+    #[cfg(feature = "security")]
+    AccessDenied { action: String },
+    /// A login flow is misconfigured or a login module failed.
+    #[cfg(feature = "security")]
+    Login(String),
     /// A handler, constructor, init method or filter failed.
     Failed(Arc<dyn StdError + Send + Sync>),
     /// A request or state the handler rejects. For handler authors; the library
@@ -145,6 +151,10 @@ impl fmt::Display for Error {
             Error::Json(e) => write!(f, "{e}"),
             #[cfg(feature = "config")]
             Error::Config(msg) => write!(f, "config: {msg}"),
+            #[cfg(feature = "security")]
+            Error::AccessDenied { action } => write!(f, "access denied: \"{action}\""),
+            #[cfg(feature = "security")]
+            Error::Login(msg) => write!(f, "login: {msg}"),
             Error::Failed(e) => write!(f, "{e}"),
             Error::Invalid(msg) => f.write_str(msg),
             Error::Validation(outcome) => write!(f, "{outcome}"),

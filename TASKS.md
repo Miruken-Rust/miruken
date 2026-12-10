@@ -105,10 +105,10 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] G1 | `config`: provider trait, `Load<T>` dependency, feature | — |
 | [x] G2 | `config`: port the Go provider tests | G1 |
 | [x] G3 | `config`: adapter for the `config` crate (files, env, slices) | G1 |
-| [ ] S1 | `security`: `Subject` and principals | — |
-| [ ] S2 | `security`: `Authorizes` policy and `Composer::authorize` | S1 |
-| [ ] S3 | `security`: authorization filter and `Error::AccessDenied` | S2 |
-| [ ] S4 | `security::login`: callbacks, `Module` trait, flow configuration | S1 |
+| [x] S1 | `security`: `Subject` and principals | — |
+| [x] S2 | `security`: `Authorizes` policy and `Composer::authorize` | S1 |
+| [x] S3 | `security`: authorization filter and `Error::AccessDenied` | S2 |
+| [x] S4 | `security::login`: callbacks, `Module` trait, flow configuration | S1 |
 | [ ] S5 | `security::login`: login `Context` (login/logout with rollback) | S4 |
 | [ ] S6 | `security::login`: port the Go login tests | S5 |
 | [ ] S7 | `security::password`: password login module | S5 |

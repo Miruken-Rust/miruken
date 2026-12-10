@@ -22,6 +22,8 @@ logs = ["dep:tracing"]
 config = ["json"]
 # A `config::Provider` over the `config` crate (files, environment): Go's `config/koanf`.
 config-rs = ["config", "dep:config_rs"]
+# Subjects, principals, authorization and login modules (Go's `security` packages).
+security = ["dep:serde", "dep:serde_json"]
 
 [dependencies]
 miruken-macros = { path = "../miruken-macros" }

@@ -64,9 +64,10 @@ assert_eq!(reply, "Hello World");
 | `api`: mime parts, multipart | Not started (belongs with `http`) |
 | `logs`: `tracing` spans and events around handled callbacks | Done (`logs` feature) |
 | `config`: typed configuration as `Load<T>` dependencies; provider over the `config` crate | Done (`config`, `config-rs` features) |
-| Outer packages: `api/http`, `security` | Not started |
+| `security`: subjects and principals, `Authorizes` policy, authorization filter, login modules and callbacks | Done (`security` feature; the login context is TASKS.md S5) |
+| Outer packages: `api/http`; `security` login context, password and jwt modules | Not started |
 
-There are 207 integration tests (168 with the default features; one of them runs the compile-fail cases) and 16 doctests (10 with the default features; 2 more are `ignore`d illustrations). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 239 integration tests (168 with the default features; one of them runs the compile-fail cases) and 20 doctests (10 with the default features; 2 more are `ignore`d illustrations). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -97,6 +98,10 @@ miruken-rs/
 │   │   ├── config.rs       Provider, Settings, Load<T>, ConfigFactory, Feature (config feature)
 │   │   ├── config/
 │   │   │   └── config_rs.rs ConfigRsProvider over the config crate (config-rs feature)
+│   │   ├── security/       Go's security packages (security feature)
+│   │   │   ├── mod.rs      Principal, standard principals, System, Subject
+│   │   │   ├── authorizes.rs Authorizes policy, Composer::authorize, Required filter
+│   │   │   └── login.rs    Module, Flow/ModuleEntry/Configuration, Name/Password callbacks and handlers
 │   │   ├── api/            messaging (Go's api package)
 │   │   │   ├── mod.rs      Message, post/send/publish, Feature, Panicked
 │   │   │   ├── stash.rs    per-call stash
@@ -119,6 +124,7 @@ Dependencies:
 - `tracing` 0.1 (optional, `logs` feature);
 - `config` 0.15 (optional, `config-rs` feature; renamed `config_rs`, without default features, with the
   `json` and `toml` formats);
+- the `security` feature uses `serde` and `serde_json` (for login flow configuration) and nothing else;
 - `tokio` as a dev-dependency only, for the tests in `tests/tokio.rs`; `tracing` and `tracing-subscriber`
   (`registry`) as dev-dependencies for `tests/logs.rs`.
 
@@ -558,6 +564,58 @@ let urls = ctx.config::<Services>("services").await?;   // Arc<Services>, outsid
   The `config` crate lowercases environment keys, and reads environment values as strings unless
   `Environment::try_parsing(true)` is set.
 
+### Security (`security` feature)
+
+```rust
+use miruken::security::{Authorizes, Required, Role, Subject};
+
+#[handler]
+impl TransferPolicy {
+    #[policy(Authorizes)]
+    fn can_transfer(t: &TransferFunds, subject: Arc<Subject>) -> bool {
+        t.amount < 10_000 || subject.has_all(&[&Role::new("manager")])
+    }
+}
+
+#[handler]
+impl Account {
+    #[handles]
+    #[filter(instance = Required::new())]              // or Required::principals([Role::new("teller")])
+    fn transfer(&self, t: &TransferFunds) -> Money { .. }
+}
+
+let request = ctx.child();
+request.store_shared(Arc::new(Subject::new().with_principal(Role::new("manager"))));
+let granted = request.authorize(&TransferFunds { amount: 20_000 }).await?;   // true
+let balance: Money = request.request(&TransferFunds { amount: 20_000 }).await?;
+```
+
+- **Subjects.** `Subject` holds distinct principals (`Arc<dyn Principal>`) and distinct credentials
+  (`Instance`s compared by type and `PartialEq`), behind a mutex so it can be shared as `Arc<Subject>`.
+  `authenticated()` is true once it has either. Principals are equal when they have the same concrete type
+  and name; the standard ones are `Id`, `User`, `Email`, `Role`, `Group` and `Entitlement`, and any
+  `Debug + Send + Sync` type can implement `Principal`. Helpers: `has_all`, `has_any`, `first::<P>()`,
+  `find::<P>()`, `credential::<C>()`. `Subject::system()` is a shared, immutable subject whose only principal
+  is `System`; mutating it panics.
+- **Authorization.** `Authorizes` is a contravariant policy. `ctx.authorize(&action)` returns the answer
+  of the first `#[policy(Authorizes)]` method (sync or `async`) for the action's type. When none answers
+  (including when the method can't resolve a subject) the action is granted, unless `AuthorizeOptions {
+  require_policy: true }` is passed to `authorize_with` or stored in the context. `authorize_any(key,
+  &dyn Any, options)` is the erased form.
+- **The filter.** `security::Required` authorizes `#[handles]` callbacks at order 750
+  (`security::FILTER_ORDER`, between logging and validation) and is `required`, so `skip_filters` keeps
+  it. Without a resolvable subject the binding is not handled; a subject with the `System` principal skips
+  every check; otherwise the subject must have the filter's principals and the policy must grant the
+  command, or it fails with `Error::AccessDenied { action }` (displayed as `access denied: "<type>"`).
+  `.require_policy()` denies commands no policy answers. `security::filter()` is the global form for
+  `Setup::filter_spec`: then every command needs a subject.
+- **Login.** `security::login::Module` is an `async fn` trait (`login` / `logout` given the subject and the
+  composer). Modules ask for input by sending `NameCallback` / `PasswordCallback` as commands; whatever
+  handles them fills them in (`NameHandler` and `PasswordHandler` answer with fixed values).
+  `ModuleEntry { module, options }`, `Flow(Vec<ModuleEntry>)` and `Configuration(BTreeMap<String, Flow>)`
+  deserialize from json/config and `validate()` with `Error::Login`. Running a flow with rollback is TASKS.md
+  S5.
+
 ### The `api` package: messaging, stash, scheduling, routing
 
 ```rust
@@ -677,6 +735,16 @@ let items: Vec<Instance> = Json::new(&ctx).decode_slice_many_any(bytes).await?; 
 | `Validate() error` found by reflection | `Settings::validate`, implemented per type (a default no-op) | traits can't be detected at runtime |
 | A missing config path unmarshals into a zero value | `null`: `Error::Config` unless the type accepts `null` (`Option<T>`) | serde has no zero values |
 | `config/koanf` | `config::ConfigRsProvider` over the `config` crate (`config-rs` feature); slices converted on every load | the `config` crate is Rust's koanf |
+| `security.Subject` interface with `NewSubject(WithPrincipals(..))` | `Subject` struct with `Subject::new().with_principal(..)`, `&self` mutators behind a mutex | shared as `Arc<Subject>` |
+| `principal.All(subject, ps...)` / `principal.First[T]` | `subject.has_all(&[..])` / `subject.first::<T>()` | methods on the type |
+| Principals compared with `==` on string kinds | same concrete type and same `name()` | trait objects have no `==` |
+| `principal.Parse`, `InitWithTag` on principals | not ported | no struct tags |
+| `authorizes.Access(h, action)` returns `(bool, *Promise, error)`; options read from the handler | `ctx.authorize(&action)` is async; options from `authorize_with` or an `AuthorizeOptions` stored in the context | native async; no `BuildUp(Options)` |
+| `authorizes.Access(h, action, "fast")` (constraints) | not ported | add `named` when a use appears |
+| `authorizes.Required` reads principals from binding metadata | `Required::principals([..])` on the filter instance | no binding metadata in the port |
+| `AccessDeniedError{Action}` | `Error::AccessDenied { action: String }` (the action's type name) | `Error` is `Clone` and printable |
+| `callback.Name` / `callback.Password` with raw `Handle` handlers | `NameCallback` / `PasswordCallback` sent as commands; `NameHandler` / `PasswordHandler` are `#[handler]` types | ordinary handles bindings |
+| `ModuleEntry.Validate()` returning `errors.New(..)` | `validate()` returning `Error::Login(..)` | |
 | `logs.Feature(logr.Logger)`: a `logr.Logger` provided per handler, named after its type, with `verbosity` | `logs::Feature` installs a filter that opens a `tracing` span per handled callback; handlers log with `tracing` macros and their events nest in the span; `.level(..)` sets the span level | `tracing` spans are the Rust idiom for contextual loggers |
 
 ## Known limitations
@@ -728,6 +796,7 @@ let items: Vec<Instance> = Json::new(&ctx).decode_slice_many_any(bytes).await?; 
 | `tests/logs.rs` (7) | `logs` feature: "handling"/"completed" inside a `miruken.handle` span with the handler and callback fields, "failed" with the error, handler events nested in the span, no span for `provides`, configurable span level, nothing without the feature installed |
 | `tests/config.rs` (18) | `config` feature, port of Go's koanf provider test over `ValueProvider`: load (resolve, constructor, method with a nested command, validation), partial (path, array index, flat, method with `Flat` and `Path` metadata), flattening, caching per type/path/flatness and across `Load` parameters, unknown paths and `Option`, no feature installed, `convert_slices` (Go's Nothing, Simple, Sparse, Nested, plus mixed keys) |
 | `tests/config_rs.rs` (4) | `config-rs` feature: an environment source with a `__` separator, Go's `Env` scenario with indexed arrays, a json file overridden by the environment with a `Load` provider and flat loading, missing paths |
+| `tests/security.rs` (32) | `security` feature: port of Go's subject test (principals and credentials added distinct, removed, the immutable system subject), `has_all`/`has_any`/`first`/`find`, port of Go's authorizes test (default, require policy, granted, denied without role, granted with role, async policy), the `Required` filter (no subject, granted, denied, role requirements, system subject, global filter, `require_policy`), login flow validation and json, name/password callbacks, a login module prompting through the composer |
 | `tests/discover.rs` (1) | link-time discovery |
 | `tests/ui.rs` (1) | `trybuild` compile-fail cases in `tests/ui/`: `#[init]` without a receiver, `&mut self` and `self` by value on `#[handles]`, conflicting lifestyles |
 
@@ -1641,6 +1710,49 @@ tests) and G3 (adapter for the `config` crate).
   `try_parsing(true)`. Tests use `Environment::source(Some(map))` instead of the real environment.
 - **Tests:** `tests/config.rs` (18) and `tests/config_rs.rs` (4), see the Tests table; doctests on the
   module and on `ConfigRsProvider`.
+- **Verification:** `cargo fmt --all --check`, clippy `--workspace --all-features --all-targets -D warnings`,
+  `cargo test --workspace` with all features and with no default features, and `cargo doc --no-deps -p
+  miruken` (no warnings; also with `--all-features`) all pass.
+
+### 29. S1–S4: `security`
+
+**Request:** TASKS.md S1 (`security`: `Subject` and principals), S2 (`Authorizes` policy and
+`Composer::authorize`), S3 (authorization filter and `Error::AccessDenied`) and S4 (`security::login`:
+callbacks, `Module` trait, flow configuration).
+
+- New `security` feature (`= ["dep:serde", "dep:serde_json"]`, both already optional dependencies, needed
+  only by the login configuration) and `miruken/src/security/{mod.rs, authorizes.rs, login.rs}`.
+  `Error::AccessDenied { action }` and `Error::Login(String)` are new, behind the feature; neither is soft.
+- **Principals.** `Principal: Any + Send + Sync + Debug` with only `name()`. Equality, `as_any`, `is` and
+  `downcast_ref` are inherent on `dyn Principal`, using trait upcasting to `dyn Any`, so implementors write
+  one method. `find::<P>()` upcasts `Arc<dyn Principal>` to `Arc<dyn Any + Send + Sync>` and downcasts.
+  The standard principals are string newtypes generated by a local macro.
+- **Subject.** A struct rather than a trait (Go has one mutable implementation and the system one); the
+  system subject is a flag plus a `OnceLock<Arc<Subject>>`. Mutating it panics with Go's message
+  ("system subject is immutable"), documented under `# Panics`: it's a programming error. Credentials are
+  `Instance::new` values so they can be compared by downcasting; the credential methods are generic over
+  `C: PartialEq` (`add_credential`, `add_credentials`, `remove_credential`, plus `remove_credentials::<C>()`
+  and `credential::<C>()`). `remove_principals` and `has_all`/`has_any` take `&[&dyn Principal]`, which
+  array literals of mixed types coerce to.
+- **Authorize.** `authorize_any` builds `Callback::with_input_any(PolicyRef::of::<Authorizes>(), ..)` and
+  calls `Composer::handle` directly (rather than `PolicyCall::request`) so "not handled" is told apart from
+  a handler's `NotHandled` error. A handled callback without a `bool` result is `NoResponse` or
+  `TypeMismatch`. Go reads `Options` from the handler chain; the port takes them per call
+  (`authorize_with`) or resolves an `AuthorizeOptions` stored in the context, which is how a context turns
+  `require_policy` on for the filter.
+- **Filter.** Go's filter reads required principals from binding metadata; the port has no binding
+  metadata, so they are given to the filter (`Required::principals([..])`, `.principal(p)`). The filter is
+  `required` like Go's `Required()`. A missing subject aborts (not handled), matching Go's unresolved
+  `subject` argument. The system check is `has_all(&[&System])`, as in Go, so any subject carrying `System`
+  passes. Constraint arguments (`Access(h, action, "fast")`) are not ported.
+- **Login.** `Module` is an `async fn` trait with a private `DynModule` boxing twin (allowed dead until S5's
+  login context uses it). `ModuleEntry`/`Flow`/`Configuration` derive `Deserialize` (with `Module`/`Options`
+  aliases for Go-cased json). `NameCallback`/`PasswordCallback` keep their answer in a `Mutex<Option<..>>`
+  because handlers get `&T`; `clear_password` zeroes the bytes. Their `Debug` hides the password.
+  `NameHandler`/`PasswordHandler` are `#[handler(no_constructor)]` types registered as instances.
+- **Problems hit:** none worth noting; all 32 tests passed on the first run.
+- **Tests:** `tests/security.rs` (32), see the Tests table; doctests on the module, `Principal`,
+  `Required` and `security::login`.
 - **Verification:** `cargo fmt --all --check`, clippy `--workspace --all-features --all-targets -D warnings`,
   `cargo test --workspace` with all features and with no default features, and `cargo doc --no-deps -p
   miruken` (no warnings; also with `--all-features`) all pass.
