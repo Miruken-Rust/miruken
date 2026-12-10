@@ -66,9 +66,9 @@ assert_eq!(reply, "Hello World");
 | `config`: typed configuration as `Load<T>` dependencies; provider over the `config` crate | Done (`config`, `config-rs` features) |
 | `security`: subjects and principals, `Authorizes` policy, authorization filter, login modules, callbacks and the login context; password module | Done (`security` feature) |
 | `security/jwt` and `security/jwt/jwks`: JWT login module, JWKS documents over http(s) | Done (`jwt`, `jwks` features) |
-| `api/http` (`miruken-http` crate): server `/process` and `/publish` with mapped error status codes; client router for `http(s)` routes with policies; request-scoped contexts; Basic/Bearer authentication and 401/403 for access denied | In progress (H1–H9 done; OpenAPI remains) |
+| `api/http` (`miruken-http` crate): server `/process` and `/publish` with mapped error status codes; client router for `http(s)` routes with policies; request-scoped contexts; Basic/Bearer authentication and 401/403 for access denied; OpenAPI 3.1 document and Swagger UI | Done (`security`, `openapi` features) |
 
-There are 361 integration tests: 296 in `miruken` (168 with the default features; one of them runs the compile-fail cases) and 65 in `miruken-http` (51 without its `security` feature). There are 32 doctests: 26 in `miruken` (10 with the default features; 2 more are `ignore`d illustrations) and 6 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 380 integration tests: 296 in `miruken` (168 with the default features; one of them runs the compile-fail cases) and 84 in `miruken-http` (51 without its `security` and `openapi` features). There are 33 doctests: 26 in `miruken` (10 with the default features; 2 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -124,8 +124,11 @@ miruken-rs/
     ├── src/
     │   ├── lib.rs          crate docs, Feature (json registry, status mapper, router)
     │   ├── server.rs       router(ctx): POST /process and /publish, StatusCodeMapper, STATUS_CODE
-    │   └── client.rs       HttpRouter for http(s) routes, HttpOptions, HttpError
-    └── tests/              feature.rs, server.rs, client.rs (and common/ fixtures)
+    │   ├── client.rs       HttpRouter for http(s) routes, HttpOptions, HttpError, policies
+    │   ├── scope.rs        request_scope layer, RequestContext extractor
+    │   ├── auth.rs         Authentication layer, Basic and Bearer (security feature)
+    │   └── openapi.rs      ApiSchema, OpenAPI document, docs_router (openapi feature)
+    └── tests/              one file per area (and common/ fixtures)
 ```
 
 Dependencies:
@@ -153,7 +156,9 @@ There is no dependency on a particular async runtime, except that the `jwks` fea
 `miruken-http` depends on `miruken` (with `json`), `axum` 0.8, `reqwest` 0.13 (`json`), `tokio` 1
 (`rt-multi-thread`, `macros`, `net`), `serde`, `serde_json`, `futures`, `tower-layer` and `tower-service`
 0.3 (its layers), behind its `tracing` feature `tracing` 0.1 (logs server failures), and behind its
-`security` feature `miruken`'s `security` feature and `base64` 0.23 (Basic credentials). `tower` 0.5 (`util`, for `oneshot`) is a dev-dependency.
+`security` feature `miruken`'s `security` feature and `base64` 0.23 (Basic credentials), and behind its
+`openapi` feature `schemars` 1 (message schemas). `tower` 0.5 (`util`, for `oneshot`) and `schemars` 1 are
+dev-dependencies.
 
 ```bash
 cargo test
@@ -862,6 +867,25 @@ client.publish(&routed).await?;                            // POST http://quotes
   anonymous `Subject`, unless authentication is required (401). With the feature, `StatusCodeMapper`
   maps `Error::AccessDenied` to 401 for a missing or unauthenticated subject and 403 for an
   authenticated one.
+- **OpenAPI** (`openapi` feature). `ApiSchema::new().title(..).version(..).register::<Req, Res>(id)`
+  collects the `schemars` schemas of each message and its response (`()` for none), under the id the
+  message has for json; `.register_example(value)` adds an example to the message or response of that
+  type. Install it in the context (`.install(schema)`), then merge `docs_router(ctx)` with `router(ctx)`:
+  `GET /openapi.json` is an OpenAPI 3.1 document (`ApiSchema::openapi(&ctx)` builds it) and `GET /docs`
+  is Swagger UI from a CDN. The document has `/process` (request body a `oneOf` of the registered messages
+  with their `@type`, 200 a `oneOf` of the responses, whose type ids come from the json registry) and
+  `/publish` (200 `{}`), and the error responses with the `json.Error`/`json.Outcome` surrogates and the
+  `StatusCodeMapper` codes (400, 404, 415, 422, 500; 401 and 403 with `security`).
+
+```rust
+let schema = ApiSchema::new()
+    .title("Quotes")
+    .register::<GetQuote, StockQuote>("test.GetQuote")   // GetQuote, StockQuote: JsonSchema
+    .register::<SellStock, ()>("test.SellStock")
+    .register_example(GetQuote { symbol: "MSFT".into() });
+let ctx = Setup::new().install(feature()).install(schema).handler::<Quotes>().build();
+let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
+```
 
 ### Hand-written handlers and discovery
 
@@ -942,6 +966,8 @@ client.publish(&routed).await?;                            // POST http://quotes
 | a nil payload is `400 missing payload` | a body without `payload` is 400 (`JsonError::Malformed`); `"payload": null` decodes as `()` | |
 | `http.Router` decides process or publish by `HandleContext.Greedy` | a private filter on the router's binding sees `greedy` and posts published messages | handler methods can't see `greedy` |
 | `http.Options` from `miruken.BuildUp(h, http.Format(..))` | `HttpOptions` stored in the context (paths, timeout) | no `BuildUp(Options)` in the port |
+| `openapi.Feature` builds OpenAPI 3.0 documents with kin-openapi from every exported handler binding, one per Go module, with an operation per message at `/process/<name>` | `ApiSchema` lists the messages explicitly (`register::<Req, Res>(id)`) and builds one OpenAPI 3.1 `serde_json::Value`; `/process` and `/publish` take a `oneOf` of the messages | Rust has no runtime reflection over handler bindings or types; schemas come from `schemars` |
+| `openapi.Handler` sets `servers` from the request's host and scheme; `ui.Handler` serves a bundled Swagger UI with OAuth (`openapi.Config`) | `docs_router(ctx)`: `/openapi.json` without `servers` (Swagger UI uses the page's origin) and `/docs` loading Swagger UI from a CDN; no OAuth settings | keeps the crate free of bundled assets |
 | `logs.Feature(logr.Logger)`: a `logr.Logger` provided per handler, named after its type, with `verbosity` | `logs::Feature` installs a filter that opens a `tracing` span per handled callback; handlers log with `tracing` macros and their events nest in the span; `.level(..)` sets the span level | `tracing` spans are the Rust idiom for contextual loggers |
 
 ## Known limitations
@@ -975,6 +1001,8 @@ client.publish(&routed).await?;                            // POST http://quotes
 - **`miruken-http`:** messages and responses must serialize as json objects (a unit struct such as
   `struct Ping;` is `null`, which has no room for `@type`; use `struct Ping {}`), and a server handler that
   answers with a `Deferred` (a routed message, say) isn't awaited: its response can't be encoded (500).
+- The OpenAPI document (`openapi` feature) only knows the messages registered on `ApiSchema`, separately
+  from the json registration and the handlers; a message missing there is served but not documented.
 - `read_multipart` takes the whole body in memory (`multer` streams, but the port feeds it one chunk), and a
   media type with backslash-escaped quotes in a parameter can't be parsed (the `mime` crate rejects them;
   `format_media_type` writes them correctly).
@@ -1015,6 +1043,7 @@ client.publish(&routed).await?;                            // POST http://quotes
 | `miruken-http/tests/policies.rs` (6) | client policies: a header added, none, basic auth reaching the server, pipeline order, answering without sending, `WithClient` |
 | `miruken-http/tests/scope.rs` (5) | request contexts: scoped instances per request, `Parts` (method, path, headers) in handlers, the context ended after the response, the extractor rejected without the layer, `router` sending through the request context |
 | `miruken-http/tests/auth.rs` (14, `security` feature) | port of Go's `middleware_test` (authorize, anonymous, deny), no credentials with and without `required`, unreadable Basic credentials, no request scope (500), Bearer login and logout with a test module, a failed login's challenge, flows tried in order; access denied as 401 (anonymous, no subject) and 403 (authenticated), granted, and a `BasicAuth` client end to end |
+| `miruken-http/tests/openapi.rs` (19, `openapi` feature) | the schema registry (message and response schemas with their fields, `()` responses, replacing an id, examples, an unregistered example panics, provided by the context); the document (`/process` and `/publish` with their status codes, the request `oneOf`, the response `oneOf` with arrays as `@values`, unregistered response ids, commands only, the error surrogates, examples with their `@type`, no `ApiSchema`); `/openapi.json` and `/docs` (content types, the Swagger UI page, 404 without a schema, merged with `router`, nested under a prefix) |
 | `miruken-http/tests/poly.rs` (9) | end to end (port of Go's `poly_test` `Route` cases): a client context routing to a server on `127.0.0.1:0` with validated `CreateTeam` handlers; send (and the published `TeamCreated` seen by `GetTeamNotifications`), publish, a routed `ConcurrentBatch` with one request, one failing request and a mix, the same through `ctx.batch`, validation errors (422 → `Error::Validation`), an unknown content type (415) |
 | `tests/ui.rs` (1) | `trybuild` compile-fail cases in `tests/ui/`: `#[init]` without a receiver, `&mut self` and `self` by value on `#[handles]`, conflicting lifestyles |
 
@@ -2171,6 +2200,41 @@ reader).
 - **Verification:** `cargo fmt --all --check`, `cargo clippy --workspace --all-features --all-targets -- -D
   warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features` and
   `cargo doc --no-deps` for `miruken` and `miruken-http` (no warnings) all pass.
+
+### 35. O1–O3: OpenAPI schema registry, document and Swagger UI
+
+- **Request:** TASKS.md O1 (OpenAPI: schema registry for message types), O2 (document `/process` and
+  `/publish`) and O3 (serve the document and Swagger UI).
+- **O1.** New module `miruken_http::openapi`, behind the `openapi` feature (`schemars` 1, re-exported as
+  `openapi::schemars`). `ApiSchema` is a `#[must_use]` builder: `register::<Req, Res>(id)` runs one shared
+  `schemars` generator (draft 2020-12, definitions at `/components/schemas`) so the types' schemas are
+  named once and referenced as `#/components/schemas/<Name>`; `Res = ()` means no response. The response's
+  json id isn't known to `ApiSchema`, so it keeps `TypeRegistry::id_of::<Res>` as a function pointer and
+  asks the json registry when the document is built. `SchemaGenerator` is `Send` but not `Sync`, so it
+  sits in a `Mutex` touched only through `get_mut` while registering. `ApiSchema` implements
+  `miruken::Feature` and is provided as `Arc<ApiSchema>`, as `json::Feature` provides its `TypeRegistry`.
+  `register_example(value)` attaches to the message or response of that type; an unregistered type is a
+  documented panic (a programming error).
+- **O2.** `ApiSchema::document(&TypeRegistry) -> serde_json::Value` (pure) and `ApiSchema::openapi(&composer)`
+  (resolves both). A payload is `allOf [<type schema>, {"@type": {"const": id}}]`, or
+  `{"@type", "@values"}` when the type's schema is an array, matching what `Json::encode_message` writes.
+  Responses are deduplicated by id; a response type missing from the json registry gets `@type: string`.
+  Examples go into the request body's `examples` map with their `@type`. Error responses reuse the server's
+  surrogates as components `json.Error`, `json.Outcome` and `json.OutcomeField` (named after their type ids
+  so they can't clash with an application's `Error` type); 401/403 appear only with `security`, and 404
+  only on `/process` (publishing without handlers succeeds). Go's per-message operations at
+  `/process/<name>` were left out: the task asked for a `oneOf` on `/process`, and the server's sub-paths
+  accept any message anyway.
+- **O3.** `docs_router(ctx)` with `GET /openapi.json` (built per request; 404 without an `ApiSchema`) and
+  `GET /docs`, an HTML page loading `swagger-ui-dist@5.17.14` from unpkg. The page points Swagger UI at
+  `openapi.json` relative to its own url rather than the absolute `/openapi.json`, so it still works
+  when the router is nested under a prefix (tested).
+- **Problems hit:** none worth noting beyond the `Sync` bound above (the Swagger UI page needed a `r##`
+  raw string because of `"#swagger-ui"`).
+- **Tests:** `miruken-http/tests/openapi.rs` (19), plus a doctest in the module docs.
+- **Verification:** `cargo fmt --all --check`, `cargo clippy --workspace --all-features --all-targets -- -D
+  warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features` and
+  `cargo doc --no-deps` for `miruken` and `miruken-http --all-features` (no warnings) all pass.
 
 ### Possible next steps
 

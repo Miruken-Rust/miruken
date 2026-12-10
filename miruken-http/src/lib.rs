@@ -15,6 +15,9 @@
 //!   to axum handlers as the [`RequestContext`] extractor and used by the server.
 //! - With the `security` feature, `auth::Authentication` logs requests in with Basic
 //!   or Bearer credentials, and access denied is answered with 401 or 403.
+//! - With the `openapi` feature, `openapi::ApiSchema` collects the json schemas of the
+//!   messages, and `openapi::docs_router` serves an OpenAPI 3.1 document for them and
+//!   Swagger UI.
 //!
 //! Both need the message types registered for polymorphic json, so [`Feature`] wraps a
 //! [`json::Feature`]:
@@ -68,6 +71,8 @@
 #[cfg(feature = "security")]
 pub mod auth;
 pub mod client;
+#[cfg(feature = "openapi")]
+pub mod openapi;
 pub mod scope;
 pub mod server;
 

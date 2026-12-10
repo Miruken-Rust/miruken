@@ -126,9 +126,9 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] H7 | Request-scoped context for axum handlers | H2 |
 | [x] H8 | HTTP authentication middleware (Basic, Bearer) | H7, S5, S7, S8 |
 | [x] H9 | HTTP status codes for access denied (401/403) | H3, S3 |
-| [ ] O1 | OpenAPI: schema registry for message types | H2 |
-| [ ] O2 | OpenAPI: document `/process` and `/publish` | O1 |
-| [ ] O3 | OpenAPI: serve the document and Swagger UI | O2 |
+| [x] O1 | OpenAPI: schema registry for message types | H2 |
+| [x] O2 | OpenAPI: document `/process` and `/publish` | O1 |
+| [x] O3 | OpenAPI: serve the document and Swagger UI | O2 |
 | [ ] J1 | Nested polymorphic json: `json::Any` and `Poly<T>` fields | — |
 | [ ] J2 | Nested polymorphic json: trait-object fields (`Poly<dyn Trait>`) | J1 |
 
