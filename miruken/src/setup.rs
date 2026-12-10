@@ -1,10 +1,12 @@
 use std::any::TypeId;
 use std::collections::HashSet;
+use std::fmt;
 use std::sync::Arc;
 
 use crate::binding::Source;
+use crate::composer::DynHandler;
 use crate::{
-    BoxFuture, Callback, Composer, Context, Describe, Filter, FilterSpec, HandleResult, Handler,
+    Callback, Composer, Context, Describe, Filter, FilterSpec, HandleResult, Handler,
     HandlerDescriptor, Instance,
 };
 
@@ -16,11 +18,12 @@ enum Entry {
     Type {
         descriptor: HandlerDescriptor,
     },
-    Raw(Arc<dyn Handler>),
+    Raw(Box<dyn DynHandler>),
 }
 
 /// Builds a [`Context`] (Go's `setup.New(...).Handlers(...).Context()`).
 #[derive(Default)]
+#[must_use]
 pub struct Setup {
     entries: Vec<Entry>,
     types: HashSet<TypeId>,
@@ -57,8 +60,8 @@ impl Setup {
     }
 
     /// Registers a hand-written [`Handler`].
-    pub fn raw(mut self, handler: impl Handler + 'static) -> Self {
-        self.entries.push(Entry::Raw(Arc::new(handler)));
+    pub fn raw(mut self, handler: impl Handler) -> Self {
+        self.entries.push(Entry::Raw(Box::new(handler)));
         self
     }
 
@@ -92,10 +95,10 @@ impl Setup {
 
     /// The root [`Context`].
     pub fn build(self) -> Context {
-        Context::from_composer(Composer::new(Arc::new(Registry {
+        Context::from_composer(Composer::new(Registry {
             entries: self.entries,
             filters: self.filters,
-        })))
+        }))
     }
 }
 
@@ -105,16 +108,16 @@ struct Registry {
 }
 
 impl Handler for Registry {
-    fn handle<'a>(
-        &'a self,
-        cb: &'a mut Callback<'_>,
+    async fn handle(
+        &self,
+        cb: &mut Callback<'_>,
         greedy: bool,
-        composer: &'a Composer,
-    ) -> BoxFuture<'a, HandleResult> {
-        Box::pin(async move {
-            let mut result = HandleResult::not_handled();
+        composer: &Composer,
+    ) -> HandleResult {
+        {
+            let mut result = HandleResult::NotHandled;
             for entry in &self.entries {
-                if result.is_stop() || (result.is_handled() && !greedy) {
+                if result.is_failed() || (result.is_handled() && !greedy) {
                     break;
                 }
                 let r = match entry {
@@ -132,16 +135,25 @@ impl Handler for Registry {
                             .dispatch(&Source::Resolve, cb, greedy, composer, &self.filters)
                             .await
                     }
-                    Entry::Raw(handler) => handler.handle(cb, greedy, composer).await,
+                    Entry::Raw(handler) => handler.dyn_handle(cb, greedy, composer).await,
                 };
                 result = result.or(r);
             }
             result
-        })
+        }
     }
 }
 
 /// A reusable bundle of registrations (Go's `setup.Feature`).
 pub trait Feature {
     fn install(self, setup: Setup) -> Setup;
+}
+
+impl fmt::Debug for Setup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Setup")
+            .field("entries", &self.entries.len())
+            .field("filters", &self.filters)
+            .finish_non_exhaustive()
+    }
 }

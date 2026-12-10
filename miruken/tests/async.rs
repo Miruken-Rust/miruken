@@ -13,9 +13,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use common::*;
-use miruken::{
-    block_on, handler, BoxFuture, Error, Filter, HandleContext, Lazy, Next, Outcome, Setup,
-};
+use miruken::{block_on, handler, Error, Filter, HandleContext, Lazy, Next, Outcome, Setup};
 
 /// Suspends once, like awaiting I/O that is not ready yet.
 fn yield_now() -> impl Future<Output = ()> {
@@ -162,27 +160,21 @@ struct TimingFilter;
 impl TimingFilter {}
 
 impl Filter for TimingFilter {
-    fn next<'a>(
-        &'a self,
-        ctx: &'a HandleContext<'a>,
-        next: Next<'a>,
-    ) -> BoxFuture<'a, Result<Outcome, Error>> {
-        Box::pin(async move {
-            let timing = ctx.composer.require::<Timing>().await?;
-            timing
-                .0
-                .lock()
-                .unwrap()
-                .push(format!("enter {}", ctx.binding.name()));
-            yield_now().await;
-            let out = next.pipe().await;
-            timing
-                .0
-                .lock()
-                .unwrap()
-                .push(format!("exit {}", ctx.binding.name()));
-            out
-        })
+    async fn next(&self, ctx: &HandleContext<'_>, next: Next<'_>) -> Result<Outcome, Error> {
+        let timing = ctx.composer.require::<Timing>().await?;
+        timing
+            .0
+            .lock()
+            .unwrap()
+            .push(format!("enter {}", ctx.binding.name()));
+        yield_now().await;
+        let out = next.pipe().await;
+        timing
+            .0
+            .lock()
+            .unwrap()
+            .push(format!("exit {}", ctx.binding.name()));
+        out
     }
 }
 

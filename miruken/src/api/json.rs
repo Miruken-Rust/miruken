@@ -85,12 +85,50 @@ impl TypeFieldInfo {
 fn downcast<T: Any>(value: &(dyn Any + Send + Sync)) -> Result<&T, Error> {
     (value as &dyn Any)
         .downcast_ref::<T>()
-        .ok_or_else(|| invalid(format!("value is not a {}", type_name::<T>())))
+        .ok_or_else(|| Error::TypeMismatch {
+            context: "registered json type".into(),
+            expected: type_name::<T>().into(),
+            found: "another type".into(),
+        })
 }
 
-/// A json failure (bad input, unknown type id, unregistered type).
-fn invalid(message: impl fmt::Display) -> Error {
-    Error::Invalid(format!("json: {message}"))
+/// Why json encoding or decoding failed ([`Error::Json`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum JsonError {
+    /// A type discriminator names no registered type.
+    UnknownTypeId(String),
+    /// An untyped value's type has no registered id.
+    Unregistered(String),
+    /// The json does not have the expected shape.
+    Malformed(String),
+    /// Polymorphic json needs [`Feature`] installed.
+    NotInstalled,
+}
+
+impl fmt::Display for JsonError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            JsonError::UnknownTypeId(id) => write!(f, "json: unknown type id {id:?}"),
+            JsonError::Unregistered(ty) => write!(f, "json: {ty} is not registered"),
+            JsonError::Malformed(msg) => write!(f, "json: {msg}"),
+            JsonError::NotInstalled => {
+                f.write_str("json: install api::json::Feature for polymorphic json")
+            }
+        }
+    }
+}
+
+impl std::error::Error for JsonError {}
+
+impl From<JsonError> for Error {
+    fn from(e: JsonError) -> Self {
+        Error::Json(e)
+    }
+}
+
+fn malformed(message: impl fmt::Display) -> Error {
+    Error::Json(JsonError::Malformed(message.to_string()))
 }
 
 fn serde_err(e: serde_json::Error) -> Error {
@@ -249,7 +287,7 @@ impl TypeRegistry {
             },
             |v, c| {
                 let Value::Array(items) = v else {
-                    return Err(invalid("ScheduledResult must be an array"));
+                    return Err(malformed("ScheduledResult must be an array"));
                 };
                 let responses = items
                     .into_iter()
@@ -266,12 +304,12 @@ impl TypeRegistry {
                 Ok(Instance::new(ScheduledResult { responses }))
             },
         );
-        r.add_custom::<JsonError>(
+        r.add_custom::<RemoteError>(
             "json.Error",
             |e, _| Ok(serde_json::json!({ "Message": e.message })),
             |v, _| {
                 let message = v.get("Message").and_then(Value::as_str).unwrap_or_default();
-                Ok(Instance::new(JsonError {
+                Ok(Instance::new(RemoteError {
                     message: message.into(),
                 }))
             },
@@ -287,17 +325,17 @@ impl TypeRegistry {
 
 /// An error received over json (Go's `json.Error` surrogate).
 #[derive(Clone, Debug, PartialEq)]
-pub struct JsonError {
+pub struct RemoteError {
     pub message: String,
 }
 
-impl fmt::Display for JsonError {
+impl fmt::Display for RemoteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
     }
 }
 
-impl std::error::Error for JsonError {}
+impl std::error::Error for RemoteError {}
 
 /// Go's `json.Outcome` surrogate: `[{"PropertyName", "Errors", "Nested"}]`.
 fn outcome_to_surrogate(outcome: &Outcome) -> Value {
@@ -322,7 +360,7 @@ fn outcome_to_surrogate(outcome: &Outcome) -> Value {
 fn surrogate_to_outcome(surrogate: &Value) -> Result<Outcome, Error> {
     let mut outcome = Outcome::default();
     let Value::Array(fields) = surrogate else {
-        return Err(invalid("Outcome must be an array"));
+        return Err(malformed("Outcome must be an array"));
     };
     for field in fields {
         let name = field
@@ -353,13 +391,13 @@ struct Codec<'r> {
 impl Codec<'_> {
     fn entry_for(&self, instance: &Instance) -> Result<&Entry, Error> {
         let crate::Key::Type { id, .. } = instance.key() else {
-            return Err(invalid(format!("{} has no type key", instance.type_name())));
+            return Err(JsonError::Unregistered(instance.type_name().into()).into());
         };
         self.registry
             .by_type
             .get(&id)
             .map(|e| &**e)
-            .ok_or_else(|| invalid(format!("{} is not registered", instance.type_name())))
+            .ok_or_else(|| JsonError::Unregistered(instance.type_name().into()).into())
     }
 
     /// `{"@type": id, ..}` / `{"@type": id, "@values": [..]}`; `()` is `null`.
@@ -369,7 +407,7 @@ impl Codec<'_> {
         }
         let value = instance
             .value_any()
-            .ok_or_else(|| invalid(format!("{} cannot be encoded", instance.type_name())))?;
+            .ok_or_else(|| JsonError::Unregistered(instance.type_name().into()))?;
         let entry = self.entry_for(instance)?;
         let json = (entry.serialize)(value, self)?;
         Ok(with_type_info(json, &TypeFieldInfo::new(&entry.id)))
@@ -382,7 +420,7 @@ impl Codec<'_> {
                     .registry
                     .by_id
                     .get(&id)
-                    .ok_or_else(|| invalid(format!("unknown type id {id:?}")))?;
+                    .ok_or_else(|| JsonError::UnknownTypeId(id.clone()))?;
                 (entry.deserialize)(value, self)
             }
             (None, Value::Null) => Ok(Instance::new(())),
@@ -400,12 +438,12 @@ impl Codec<'_> {
 
     fn decode_message(&self, value: Value) -> Result<Message, Error> {
         Message::from_instance(self.decode_poly(value)?)
-            .ok_or_else(|| invalid("message payload cannot be used as a message"))
+            .ok_or_else(|| malformed("message payload cannot be used as a message"))
     }
 
     fn decode_messages(&self, value: Value) -> Result<Vec<Message>, Error> {
         let Value::Array(items) = value else {
-            return Err(invalid("expected an array of messages"));
+            return Err(malformed("expected an array of messages"));
         };
         items.into_iter().map(|v| self.decode_message(v)).collect()
     }
@@ -413,7 +451,7 @@ impl Codec<'_> {
     fn encode_error(&self, error: &Error) -> Result<Value, Error> {
         match error {
             Error::Validation(outcome) => self.encode_poly(&Instance::new((**outcome).clone())),
-            other => self.encode_poly(&Instance::new(JsonError {
+            other => self.encode_poly(&Instance::new(RemoteError {
                 message: other.to_string(),
             })),
         }
@@ -424,10 +462,10 @@ impl Codec<'_> {
         if let Some(outcome) = decoded.get::<Outcome>() {
             return Ok(Error::Validation(Box::new((*outcome).clone())));
         }
-        if let Some(e) = decoded.get::<JsonError>() {
+        if let Some(e) = decoded.get::<RemoteError>() {
             return Ok(Error::failed((*e).clone()));
         }
-        Ok(Error::failed(JsonError {
+        Ok(Error::failed(RemoteError {
             message: decoded.type_name().to_string(),
         }))
     }
@@ -468,7 +506,7 @@ fn split_type_info(value: Value) -> Result<(Option<String>, Value), Error> {
     let id = match fields.shift_remove(*type_field) {
         Some(Value::String(id)) if !id.is_empty() => id,
         _ => {
-            return Err(invalid(format!(
+            return Err(malformed(format!(
                 "empty or invalid type id in {type_field:?}"
             )))
         }
@@ -517,6 +555,7 @@ fn camel_key(key: &str) -> String {
 
 /// Json options (Go's `stdjson.Options` + `api.Options`), applied per call.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct Options {
     /// Pretty-print with this indent.
     pub indent: Option<String>,
@@ -532,6 +571,7 @@ pub struct Options {
 
 /// Json encoding and decoding through a composer.
 #[derive(Clone)]
+#[must_use]
 pub struct Json<'c> {
     composer: &'c Composer,
     options: Options,
@@ -582,7 +622,7 @@ impl<'c> Json<'c> {
     async fn require_registry(&self) -> Result<Arc<TypeRegistry>, Error> {
         self.registry()
             .await?
-            .ok_or_else(|| invalid("install api::json::Feature for polymorphic json"))
+            .ok_or(Error::Json(JsonError::NotInstalled))
     }
 
     /// Encodes `value`. A `#[maps(key = "application/json")]` method for `T` wins.
@@ -690,7 +730,7 @@ impl<'c> Json<'c> {
         let payload = json
             .get("payload")
             .cloned()
-            .ok_or_else(|| invalid("message has no payload"))?;
+            .ok_or_else(|| malformed("message has no payload"))?;
         let registry = self.require_registry().await?;
         Codec {
             registry: &registry,
@@ -761,7 +801,7 @@ fn strip_types(json: Value, registry: &TypeRegistry) -> Result<Value, Error> {
     match split_type_info(json)? {
         (Some(id), value) if !registry.is_registered(&id) => {
             let _ = value;
-            Err(invalid(format!("unknown type id {id:?}")))
+            Err(JsonError::UnknownTypeId(id).into())
         }
         (Some(_), value @ Value::Array(_)) => strip_types(value, registry),
         (_, value) => Ok(value),
@@ -841,5 +881,29 @@ impl crate::Feature for Feature {
         setup
             .install(super::Feature)
             .instance(JsonTypes(Arc::new(self.registry)))
+    }
+}
+
+impl fmt::Debug for TypeRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut ids: Vec<&str> = self.by_id.keys().map(String::as_str).collect();
+        ids.sort_unstable();
+        f.debug_struct("TypeRegistry").field("ids", &ids).finish()
+    }
+}
+
+impl fmt::Debug for Json<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Json")
+            .field("options", &self.options)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for Feature {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Feature")
+            .field("registry", &self.registry)
+            .finish()
     }
 }

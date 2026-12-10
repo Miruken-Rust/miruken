@@ -6,7 +6,9 @@ use std::future::{Future, IntoFuture};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
+
+use futures::channel::oneshot;
 
 use crate::{BoxFuture, Composer, Error};
 
@@ -24,13 +26,24 @@ pub trait Batcher: Send + Sync + 'static {
     /// Flushes the collected work. `composer` is outside the batch, so callbacks sent
     /// from here are handled normally. Every batcher completes even if one fails; the
     /// batch then fails with the first error.
-    fn complete<'a>(&'a self, composer: &'a Composer) -> BoxFuture<'a, Result<(), Error>>;
+    fn complete(&self, composer: &Composer) -> impl Future<Output = Result<(), Error>> + Send;
+}
+
+/// The object-safe form of [`Batcher`] a batch stores.
+trait DynBatcher: Send + Sync {
+    fn dyn_complete<'a>(&'a self, composer: &'a Composer) -> BoxFuture<'a, Result<(), Error>>;
+}
+
+impl<B: Batcher> DynBatcher for B {
+    fn dyn_complete<'a>(&'a self, composer: &'a Composer) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(self.complete(composer))
+    }
 }
 
 struct Entry {
     type_id: TypeId,
     typed: Arc<dyn Any + Send + Sync>,
-    batcher: Arc<dyn Batcher>,
+    batcher: Arc<dyn DynBatcher>,
 }
 
 pub(crate) struct BatchState {
@@ -67,7 +80,7 @@ impl BatchState {
         Some(batcher)
     }
 
-    fn close(&self) -> Vec<Arc<dyn Batcher>> {
+    fn close(&self) -> Vec<Arc<dyn DynBatcher>> {
         self.completed.store(true, Ordering::Release);
         std::mem::take(&mut *lock(&self.batchers))
             .into_iter()
@@ -140,7 +153,7 @@ impl Composer {
         let outside = self.with_batch(None);
         let mut first_error = None;
         for batcher in &batchers {
-            if let Err(e) = batcher.complete(&outside).await {
+            if let Err(e) = batcher.dyn_complete(&outside).await {
                 first_error.get_or_insert(e);
             }
         }
@@ -170,39 +183,36 @@ impl Composer {
 
 // ------------------------------------------------------------------ Deferred
 
-struct Shared<T> {
-    value: Option<Result<T, Error>>,
-    waker: Option<Waker>,
-    sender: bool,
+type Channel<T> = Result<T, Error>;
+
+enum State<T> {
+    Ready(Channel<T>),
+    Pending(oneshot::Receiver<Channel<T>>),
+    Taken,
 }
 
 /// A result settled later, typically when a batch completes (the role of Go's
 /// `*promise.Promise[T]` from `promise.Defer`). Await it for `Result<T, Error>`.
+///
+/// A one-shot channel underneath ([`futures::channel::oneshot`]), plus the batch it
+/// was created in, so awaiting it inside that batch is reported instead of hanging.
 pub struct Deferred<T> {
-    shared: Arc<Mutex<Shared<T>>>,
+    state: State<T>,
     batch: Option<u64>,
 }
 
 /// Settles the paired [`Deferred`]. Dropping it unsettled fails the `Deferred`.
-pub struct Fulfill<T> {
-    shared: Arc<Mutex<Shared<T>>>,
-}
+pub struct Fulfill<T>(oneshot::Sender<Channel<T>>);
 
 impl<T> Deferred<T> {
     /// A pending result and the handle that settles it. Created inside a batch, the
     /// `Deferred` remembers that batch so awaiting it too early is reported.
     pub fn new() -> (Fulfill<T>, Deferred<T>) {
-        let shared = Arc::new(Mutex::new(Shared {
-            value: None,
-            waker: None,
-            sender: true,
-        }));
+        let (sender, receiver) = oneshot::channel();
         (
-            Fulfill {
-                shared: shared.clone(),
-            },
+            Fulfill(sender),
             Deferred {
-                shared,
+                state: State::Pending(receiver),
                 batch: current_batch(),
             },
         )
@@ -217,21 +227,34 @@ impl<T> Deferred<T> {
         Self::settled(Err(error))
     }
 
-    fn settled(result: Result<T, Error>) -> Self {
+    fn settled(result: Channel<T>) -> Self {
         Deferred {
-            shared: Arc::new(Mutex::new(Shared {
-                value: Some(result),
-                waker: None,
-                sender: false,
-            })),
+            state: State::Ready(result),
             batch: None,
         }
     }
 
-    pub fn is_settled(&self) -> bool {
-        let shared = lock(&self.shared);
-        shared.value.is_some() || !shared.sender
+    /// Whether the result is available (or the `Fulfill` was dropped).
+    pub fn is_settled(&mut self) -> bool {
+        let State::Pending(receiver) = &mut self.state else {
+            return true;
+        };
+        match receiver.try_recv() {
+            Ok(Some(result)) => {
+                self.state = State::Ready(result);
+                true
+            }
+            Ok(None) => false,
+            Err(oneshot::Canceled) => {
+                self.state = State::Ready(Err(unsettled()));
+                true
+            }
+        }
     }
+}
+
+fn unsettled() -> Error {
+    Error::Unsettled
 }
 
 /// `Deferred` is [`IntoFuture`] rather than a `Future` so it can be returned from
@@ -248,29 +271,30 @@ impl<T> IntoFuture for Deferred<T> {
 /// The future of a [`Deferred`] result.
 pub struct Settled<T>(Deferred<T>);
 
+// The result is moved out, never pinned in place.
+impl<T> Unpin for Settled<T> {}
+
 impl<T> Future for Settled<T> {
     type Output = Result<T, Error>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = &self.0;
-        let mut shared = lock(&this.shared);
-        if let Some(value) = shared.value.take() {
-            return Poll::Ready(value);
+        let deferred = &mut self.get_mut().0;
+        let batch = deferred.batch;
+        match std::mem::replace(&mut deferred.state, State::Taken) {
+            State::Ready(result) => Poll::Ready(result),
+            State::Taken => Poll::Ready(Err(Error::AlreadyTaken)),
+            State::Pending(mut receiver) => match Pin::new(&mut receiver).poll(cx) {
+                Poll::Ready(Ok(result)) => Poll::Ready(result),
+                Poll::Ready(Err(oneshot::Canceled)) => Poll::Ready(Err(unsettled())),
+                Poll::Pending if batch.is_some_and(is_configuring) => {
+                    Poll::Ready(Err(Error::AwaitedInBatch))
+                }
+                Poll::Pending => {
+                    deferred.state = State::Pending(receiver);
+                    Poll::Pending
+                }
+            },
         }
-        if !shared.sender {
-            return Poll::Ready(Err(Error::Invalid(
-                "deferred result was dropped without being settled".into(),
-            )));
-        }
-        if this.batch.is_some_and(is_configuring) {
-            return Poll::Ready(Err(Error::Invalid(
-                "a batched result was awaited inside its batch; return it from the batch \
-                 closure and await it after the batch completes"
-                    .into(),
-            )));
-        }
-        shared.waker = Some(cx.waker().clone());
-        Poll::Pending
     }
 }
 
@@ -283,35 +307,31 @@ impl<T> Fulfill<T> {
         self.settle(Err(error));
     }
 
-    fn settle(&self, result: Result<T, Error>) {
-        let waker = {
-            let mut shared = lock(&self.shared);
-            shared.value = Some(result);
-            shared.waker.take()
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-}
-
-impl<T> Drop for Fulfill<T> {
-    fn drop(&mut self) {
-        let waker = {
-            let mut shared = lock(&self.shared);
-            shared.sender = false;
-            shared.waker.take()
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+    fn settle(self, result: Channel<T>) {
+        // The receiver may be gone (nobody awaits the result); that is fine.
+        let _ = self.0.send(result);
     }
 }
 
 impl<T> std::fmt::Debug for Deferred<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Deferred")
-            .field("settled", &self.is_settled())
-            .finish()
+        let state = match self.state {
+            State::Ready(_) => "ready",
+            State::Pending(_) => "pending",
+            State::Taken => "taken",
+        };
+        f.debug_struct("Deferred").field("state", &state).finish()
+    }
+}
+
+impl<T> std::fmt::Debug for Fulfill<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Fulfill").finish_non_exhaustive()
+    }
+}
+
+impl<T> std::fmt::Debug for Settled<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Settled").field(&self.0).finish()
     }
 }

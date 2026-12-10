@@ -7,7 +7,7 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use common::*;
-use miruken::{block_on, handler, BoxFuture, Error, Filter, HandleContext, Next, Outcome, Setup};
+use miruken::{block_on, handler, Error, Filter, HandleContext, Next, Outcome, Setup};
 
 /// Records which filters ran, in order.
 #[derive(Default)]
@@ -51,13 +51,9 @@ impl Filter for LogFilter {
     fn order(&self) -> i32 {
         1
     }
-    fn next<'a>(
-        &'a self,
-        _ctx: &'a HandleContext<'a>,
-        next: Next<'a>,
-    ) -> BoxFuture<'a, Result<Outcome, Error>> {
+    async fn next(&self, _ctx: &HandleContext<'_>, next: Next<'_>) -> Result<Outcome, Error> {
         self.trace.push("log");
-        next.pipe()
+        next.pipe().await
     }
 }
 
@@ -78,19 +74,13 @@ impl Filter for ExceptionFilter {
     fn order(&self) -> i32 {
         2
     }
-    fn next<'a>(
-        &'a self,
-        ctx: &'a HandleContext<'a>,
-        next: Next<'a>,
-    ) -> BoxFuture<'a, Result<Outcome, Error>> {
-        Box::pin(async move {
-            self.trace.push("exception");
-            let out = next.pipe().await?;
-            if ctx.callback.input::<Boo>().is_some() {
-                return Err(Error::Invalid("system shutdown".into()));
-            }
-            Ok(out)
-        })
+    async fn next(&self, ctx: &HandleContext<'_>, next: Next<'_>) -> Result<Outcome, Error> {
+        self.trace.push("exception");
+        let out = next.pipe().await?;
+        if ctx.callback.input::<Boo>().is_some() {
+            return Err(Error::Invalid("system shutdown".into()));
+        }
+        Ok(out)
     }
 }
 
@@ -105,14 +95,10 @@ impl Filter for AbortFilter {
     fn order(&self) -> i32 {
         0
     }
-    fn next<'a>(
-        &'a self,
-        ctx: &'a HandleContext<'a>,
-        next: Next<'a>,
-    ) -> BoxFuture<'a, Result<Outcome, Error>> {
+    async fn next(&self, ctx: &HandleContext<'_>, next: Next<'_>) -> Result<Outcome, Error> {
         match ctx.callback.input::<Bar>() {
             Some(bar) if bar.count() > 99 => next.abort(),
-            _ => next.pipe(),
+            _ => next.pipe().await,
         }
     }
 }

@@ -1,3 +1,5 @@
+use std::fmt;
+use std::future::Future;
 use std::sync::Arc;
 
 use crate::{Binding, BoxFuture, Callback, Composer, Error, Outcome};
@@ -9,14 +11,11 @@ use crate::{Binding, BoxFuture, Callback, Composer, Error, Outcome};
 ///
 /// ```ignore
 /// impl Filter for LogFilter {
-///     fn next<'a>(&'a self, ctx: &'a HandleContext<'a>, next: Next<'a>)
-///         -> BoxFuture<'a, Result<Outcome, Error>> {
-///         Box::pin(async move {
-///             println!("before {}", ctx.binding.name());
-///             let out = next.pipe().await;
-///             println!("after");
-///             out
-///         })
+///     async fn next(&self, ctx: &HandleContext<'_>, next: Next<'_>) -> Result<Outcome, Error> {
+///         println!("before {}", ctx.binding.name());
+///         let out = next.pipe().await;
+///         println!("after");
+///         out
 ///     }
 /// }
 /// ```
@@ -32,11 +31,38 @@ pub trait Filter: Send + Sync + 'static {
         false
     }
 
-    fn next<'a>(
+    /// Runs around the rest of the pipeline: call [`next.pipe()`](Next::pipe) to
+    /// continue, or return without calling it to short-circuit.
+    fn next(
+        &self,
+        ctx: &HandleContext<'_>,
+        next: Next<'_>,
+    ) -> impl Future<Output = Result<Outcome, Error>> + Send;
+}
+
+/// The object-safe form of [`Filter`] the pipeline stores.
+pub(crate) trait DynFilter: Send + Sync {
+    fn dyn_order(&self) -> i32;
+
+    fn dyn_next<'a>(
         &'a self,
         ctx: &'a HandleContext<'a>,
         next: Next<'a>,
     ) -> BoxFuture<'a, Result<Outcome, Error>>;
+}
+
+impl<F: Filter> DynFilter for F {
+    fn dyn_order(&self) -> i32 {
+        self.order()
+    }
+
+    fn dyn_next<'a>(
+        &'a self,
+        ctx: &'a HandleContext<'a>,
+        next: Next<'a>,
+    ) -> BoxFuture<'a, Result<Outcome, Error>> {
+        Box::pin(self.next(ctx, next))
+    }
 }
 
 /// What a filter can see about the invocation it wraps.
@@ -55,7 +81,7 @@ type Terminal<'a> = Box<dyn FnOnce() -> BoxFuture<'a, Result<Outcome, Error>> + 
 /// The rest of the pipeline. Consumed by [`pipe`](Next::pipe) or [`abort`](Next::abort),
 /// so the handler runs at most once.
 pub struct Next<'a> {
-    pub(crate) filters: &'a [Arc<dyn Filter>],
+    pub(crate) filters: &'a [Arc<dyn DynFilter>],
     pub(crate) ctx: &'a HandleContext<'a>,
     pub(crate) terminal: Terminal<'a>,
 }
@@ -64,7 +90,7 @@ impl<'a> Next<'a> {
     /// Continue to the next filter, and eventually the handler method.
     pub fn pipe(self) -> BoxFuture<'a, Result<Outcome, Error>> {
         match self.filters.split_first() {
-            Some((filter, rest)) => filter.next(
+            Some((filter, rest)) => filter.dyn_next(
                 self.ctx,
                 Next {
                     filters: rest,
@@ -77,31 +103,33 @@ impl<'a> Next<'a> {
     }
 
     /// Short-circuit: the binding is treated as not handled.
-    pub fn abort(self) -> BoxFuture<'a, Result<Outcome, Error>> {
-        Box::pin(std::future::ready(Ok(Outcome::NotHandled)))
+    #[allow(clippy::unnecessary_wraps)]
+    pub fn abort(self) -> Result<Outcome, Error> {
+        Ok(Outcome::NotHandled)
     }
 }
 
 type ResolveFilter =
-    for<'c> fn(&'c Composer) -> BoxFuture<'c, Result<Option<Arc<dyn Filter>>, Error>>;
+    for<'c> fn(&'c Composer) -> BoxFuture<'c, Result<Option<Arc<dyn DynFilter>>, Error>>;
 
 fn resolve_filter<F: Filter>(
     composer: &Composer,
-) -> BoxFuture<'_, Result<Option<Arc<dyn Filter>>, Error>> {
+) -> BoxFuture<'_, Result<Option<Arc<dyn DynFilter>>, Error>> {
     Box::pin(async move {
         let filter = composer.resolve::<F>().await?;
-        Ok(filter.map(|f| f as Arc<dyn Filter>))
+        Ok(filter.map(|f| f as Arc<dyn DynFilter>))
     })
 }
 
 #[derive(Clone)]
 enum FilterSource {
     Resolve(ResolveFilter),
-    Instance(Arc<dyn Filter>),
+    Instance(Arc<dyn DynFilter>),
 }
 
 /// Declares a filter on a binding, a handler or globally.
 #[derive(Clone)]
+#[must_use]
 pub struct FilterSpec {
     name: &'static str,
     source: FilterSource,
@@ -152,13 +180,42 @@ impl FilterSpec {
     pub(crate) async fn create(
         &self,
         composer: &Composer,
-    ) -> Result<(i32, Arc<dyn Filter>), Error> {
+    ) -> Result<(i32, Arc<dyn DynFilter>), Error> {
         let filter = match &self.source {
             FilterSource::Instance(f) => f.clone(),
             FilterSource::Resolve(resolve) => resolve(composer)
                 .await?
                 .ok_or_else(|| Error::unresolved(self.name, "filter is not provided"))?,
         };
-        Ok((self.order.unwrap_or_else(|| filter.order()), filter))
+        Ok((self.order.unwrap_or_else(|| filter.dyn_order()), filter))
+    }
+}
+
+impl fmt::Debug for HandleContext<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HandleContext")
+            .field("callback", &self.callback)
+            .field("binding", &self.binding.name())
+            .field("handler", &self.handler)
+            .field("greedy", &self.greedy)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for Next<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Next")
+            .field("filters_remaining", &self.filters.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for FilterSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FilterSpec")
+            .field("name", &self.name)
+            .field("required", &self.required)
+            .field("order", &self.order)
+            .finish_non_exhaustive()
     }
 }

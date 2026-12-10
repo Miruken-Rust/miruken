@@ -1,5 +1,7 @@
 use std::any::{type_name, Any};
 use std::borrow::Cow;
+use std::fmt;
+use std::future::Future;
 use std::sync::Arc;
 
 use crate::api::stash::{Lookup, StashFrame};
@@ -15,21 +17,44 @@ use crate::{
 /// Anything that can accept callbacks. Implement it directly for a hand-written
 /// handler (Go's `Handle(callback, greedy, composer)` method).
 ///
+/// Register one with [`Setup::raw`](crate::Setup::raw).
+///
 /// ```ignore
 /// impl Handler for Echo {
-///     fn handle<'a>(&'a self, cb: &'a mut Callback<'_>, _greedy: bool, _composer: &'a Composer)
-///         -> BoxFuture<'a, HandleResult> {
-///         Box::pin(async move { /* inspect cb, cb.respond(..) */ HandleResult::handled() })
+///     async fn handle(&self, cb: &mut Callback<'_>, _greedy: bool, _composer: &Composer) -> HandleResult {
+///         // inspect cb, cb.respond(..)
+///         HandleResult::Handled
 ///     }
 /// }
 /// ```
-pub trait Handler: Send + Sync {
-    fn handle<'a>(
+pub trait Handler: Send + Sync + 'static {
+    fn handle(
+        &self,
+        cb: &mut Callback<'_>,
+        greedy: bool,
+        composer: &Composer,
+    ) -> impl Future<Output = HandleResult> + Send;
+}
+
+/// The object-safe form of [`Handler`] a composer holds.
+pub(crate) trait DynHandler: Send + Sync {
+    fn dyn_handle<'a>(
         &'a self,
         cb: &'a mut Callback<'_>,
         greedy: bool,
         composer: &'a Composer,
     ) -> BoxFuture<'a, HandleResult>;
+}
+
+impl<H: Handler> DynHandler for H {
+    fn dyn_handle<'a>(
+        &'a self,
+        cb: &'a mut Callback<'_>,
+        greedy: bool,
+        composer: &'a Composer,
+    ) -> BoxFuture<'a, HandleResult> {
+        Box::pin(self.handle(cb, greedy, composer))
+    }
 }
 
 pub(crate) enum Reentry {
@@ -58,7 +83,7 @@ struct Frame {
 /// Every operation is async; from synchronous code use [`block_on`](crate::block_on).
 #[derive(Clone)]
 pub struct Composer {
-    handler: Arc<dyn Handler>,
+    handler: Arc<dyn DynHandler>,
     scope: Arc<Scope>,
     stack: Option<Arc<Frame>>,
     batch: Option<Arc<BatchState>>,
@@ -67,9 +92,9 @@ pub struct Composer {
 
 impl Composer {
     /// A composer over `handler` with its own root scope.
-    pub fn new(handler: Arc<dyn Handler>) -> Self {
+    pub fn new(handler: impl Handler) -> Self {
         Composer {
-            handler,
+            handler: Arc::new(handler),
             scope: Scope::root(),
             stack: None,
             batch: None,
@@ -79,47 +104,52 @@ impl Composer {
 
     pub async fn handle(&self, cb: &mut Callback<'_>, greedy: bool) -> HandleResult {
         if self.scope.is_ended() {
-            return HandleResult::failed(Error::Invalid(format!(
-                "context has ended; cannot handle {cb:?}"
-            )));
+            return HandleResult::Failed(Error::ContextEnded {
+                callback: format!("{cb:?}"),
+            });
         }
-        let mut result = HandleResult::not_handled();
+        let mut result = HandleResult::NotHandled;
         if cb.policy().is::<Provides>() {
             result = match StashFrame::lookup(self.stash.as_deref(), cb.key()) {
-                // A stash value (api::stash_*) wins; a hidden one also hides the context.
+                // A stash value (Composer::stash) wins; a hidden one also hides the context.
                 Lookup::Found(instance) if cb.name_constraint().is_none() => {
                     if cb.receive(crate::Outcome::Value(instance)) {
-                        HandleResult::handled()
+                        HandleResult::Handled
                     } else {
-                        HandleResult::not_handled()
+                        HandleResult::NotHandled
                     }
                 }
-                Lookup::Hidden => HandleResult::not_handled(),
+                Lookup::Hidden => HandleResult::NotHandled,
                 _ => self.scope.provide_stored(cb, greedy),
             };
             if result.is_handled() {
                 if let Some(single) = self.single_ancestor() {
-                    return HandleResult::failed(Error::Invalid(format!(
-                        "{} is stored in a context and cannot be injected into single {single}",
-                        cb.key()
-                    )));
+                    return HandleResult::Failed(Error::Captive {
+                        dependency: cb.key().to_string(),
+                        single: single.to_string(),
+                        stored: true,
+                    });
                 }
                 if !greedy {
                     return result;
                 }
             }
         }
-        result.or(self.handler.handle(cb, greedy, self).await)
+        result.or(self.handler.dyn_handle(cb, greedy, self).await)
     }
 
     /// Sends a command to the first handler that accepts it.
     pub async fn command<C: Any + Send + Sync>(&self, cmd: &C) -> Result<(), Error> {
-        self.send(Callback::handles(cmd), false).await.map(|_| ())
+        self.dispatch_callback(Callback::handles(cmd), false)
+            .await
+            .map(|_| ())
     }
 
     /// Sends a command to every handler that accepts it.
     pub async fn command_all<C: Any + Send + Sync>(&self, cmd: &C) -> Result<(), Error> {
-        self.send(Callback::handles(cmd), true).await.map(|_| ())
+        self.dispatch_callback(Callback::handles(cmd), true)
+            .await
+            .map(|_| ())
     }
 
     /// Sends a request and returns the first handler's response.
@@ -127,7 +157,10 @@ impl Composer {
         &self,
         req: &(impl Any + Send + Sync),
     ) -> Result<R, Error> {
-        take(self.send(Callback::handles(req), false).await?)
+        take(
+            self.dispatch_callback(Callback::handles(req), false)
+                .await?,
+        )
     }
 
     /// Sends callbacks under policy `P` (built-in or your own).
@@ -248,18 +281,16 @@ impl Composer {
             .await?
             .into_iter()
             .map(|i| {
-                i.get::<T>().ok_or_else(|| {
-                    Error::Invalid(format!(
-                        "{key} provided {} but {} was expected",
-                        i.type_name(),
-                        type_name::<T>()
-                    ))
+                i.get::<T>().ok_or_else(|| Error::TypeMismatch {
+                    context: format!("provider of {key}"),
+                    expected: type_name::<T>().into(),
+                    found: i.type_name().into(),
                 })
             })
             .collect()
     }
 
-    pub(crate) async fn send(
+    pub(crate) async fn dispatch_callback(
         &self,
         mut cb: Callback<'_>,
         greedy: bool,
@@ -390,16 +421,11 @@ impl Composer {
 }
 
 fn take<R: Send + Sync + 'static>(instances: Vec<Instance>) -> Result<R, Error> {
-    let response = instances
-        .into_iter()
-        .next()
-        .ok_or_else(|| Error::Invalid("handler returned no response".into()))?;
-    response.take::<R>().map_err(|other| {
-        Error::Invalid(format!(
-            "expected response {} but got {}",
-            type_name::<R>(),
-            other.type_name()
-        ))
+    let response = instances.into_iter().next().ok_or(Error::NoResponse)?;
+    response.take::<R>().map_err(|other| Error::TypeMismatch {
+        context: "response".into(),
+        expected: type_name::<R>().into(),
+        found: other.type_name().into(),
     })
 }
 
@@ -412,41 +438,41 @@ fn take<R: Send + Sync + 'static>(instances: Vec<Instance>) -> Result<R, Error> 
 /// | [`request_to`](Self::request_to) | | | ✓ (input → named target) |
 /// | [`resolve`](Self::resolve) / [`resolve_all`](Self::resolve_all) | | ✓ | |
 ///
-/// Other combinations fail with [`Error::Invalid`].
+/// Other combinations fail with [`Error::WrongVariance`].
 pub struct PolicyCall<'c, P> {
     composer: &'c Composer,
     _policy: PhantomData<fn() -> P>,
 }
 
 impl<P: Policy> PolicyCall<'_, P> {
-    fn key(&self, input: Option<Key>, output: Option<Key>, what: &str) -> Result<Key, Error> {
-        PolicyRef::of::<P>().key(input, output).ok_or_else(|| {
-            Error::Invalid(format!(
-                "{} is {:?}: {what} is not supported",
-                P::name(),
-                P::VARIANCE
-            ))
-        })
-    }
-
-    fn require(&self, allowed: &[Variance], what: &str) -> Result<(), Error> {
-        if allowed.contains(&P::VARIANCE) {
-            Ok(())
-        } else {
-            Err(Error::Invalid(format!(
-                "{} is {:?}: {what} needs a {} policy",
-                P::name(),
-                P::VARIANCE,
-                allowed
-                    .iter()
-                    .map(|v| format!("{v:?}").to_lowercase())
-                    .collect::<Vec<_>>()
-                    .join(" or ")
-            )))
+    fn wrong_variance(operation: &'static str) -> Error {
+        Error::WrongVariance {
+            policy: P::name(),
+            variance: P::VARIANCE,
+            operation,
         }
     }
 
-    fn contravariant(&self, what: &str) -> Result<(), Error> {
+    fn key(
+        &self,
+        input: Option<Key>,
+        output: Option<Key>,
+        operation: &'static str,
+    ) -> Result<Key, Error> {
+        PolicyRef::of::<P>()
+            .key(input, output)
+            .ok_or_else(|| Self::wrong_variance(operation))
+    }
+
+    fn require(&self, allowed: &[Variance], operation: &'static str) -> Result<(), Error> {
+        if allowed.contains(&P::VARIANCE) {
+            Ok(())
+        } else {
+            Err(Self::wrong_variance(operation))
+        }
+    }
+
+    fn contravariant(&self, what: &'static str) -> Result<(), Error> {
         self.require(&[Variance::Contravariant], what)
     }
 
@@ -454,14 +480,14 @@ impl<P: Policy> PolicyCall<'_, P> {
     pub async fn command<C: Any + Send + Sync>(&self, input: &C) -> Result<(), Error> {
         self.contravariant("command")?;
         let cb = Callback::with_input(PolicyRef::of::<P>(), Key::of::<C>(), input);
-        self.composer.send(cb, false).await.map(|_| ())
+        self.composer.dispatch_callback(cb, false).await.map(|_| ())
     }
 
     /// Sends `input` to every matching binding.
     pub async fn command_all<C: Any + Send + Sync>(&self, input: &C) -> Result<(), Error> {
         self.contravariant("command_all")?;
         let cb = Callback::with_input(PolicyRef::of::<P>(), Key::of::<C>(), input);
-        self.composer.send(cb, true).await.map(|_| ())
+        self.composer.dispatch_callback(cb, true).await.map(|_| ())
     }
 
     /// Sends `input` and returns the first response.
@@ -472,7 +498,7 @@ impl<P: Policy> PolicyCall<'_, P> {
         self.require(&[Variance::Contravariant, Variance::Bivariant], "request")?;
         let key = self.key(Some(Key::of_val(input)), Some(Key::of::<R>()), "request")?;
         let cb = Callback::with_input(PolicyRef::of::<P>(), key, input);
-        take(self.composer.send(cb, false).await?)
+        take(self.composer.dispatch_callback(cb, false).await?)
     }
 
     /// Sends `input` for a named target (a format such as `"application/json"`).
@@ -484,7 +510,7 @@ impl<P: Policy> PolicyCall<'_, P> {
         self.require(&[Variance::Bivariant], "request_to")?;
         let key = self.key(Some(Key::of_val(input)), Some(target), "request_to")?;
         let cb = Callback::with_input(PolicyRef::of::<P>(), key, input);
-        take(self.composer.send(cb, false).await?)
+        take(self.composer.dispatch_callback(cb, false).await?)
     }
 
     /// The first `T` from a covariant policy.
@@ -518,15 +544,30 @@ impl<P: Policy> PolicyCall<'_, P> {
         cb.into_results()
             .into_iter()
             .map(|i| {
-                i.get::<T>().ok_or_else(|| {
-                    Error::Invalid(format!(
-                        "{} produced {} but {} was expected",
-                        P::name(),
-                        i.type_name(),
-                        type_name::<T>()
-                    ))
+                i.get::<T>().ok_or_else(|| Error::TypeMismatch {
+                    context: format!("{} result", P::name()),
+                    expected: type_name::<T>().into(),
+                    found: i.type_name().into(),
                 })
             })
             .collect()
+    }
+}
+
+impl fmt::Debug for Composer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Composer")
+            .field("resolving", &self.stack.as_ref().map(|frame| &frame.key))
+            .field("batching", &self.batch.is_some())
+            .field("stash", &self.stash.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<P: Policy> fmt::Debug for PolicyCall<'_, P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PolicyCall")
+            .field("policy", &P::name())
+            .finish_non_exhaustive()
     }
 }

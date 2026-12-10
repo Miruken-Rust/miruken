@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use common::*;
 use miruken::{
-    block_on, handler, BoxFuture, Callback, Composer, DepSpec, Error, HandleResult, Handler,
-    Instance, Resolver, Setup,
+    block_on, handler, Callback, Composer, DepSpec, Error, HandleResult, Handler, Instance,
+    Resolver, Setup,
 };
 
 // --- simple handles -------------------------------------------------------
@@ -57,10 +57,10 @@ impl CounterHandler {
     fn handle_foo(&self, foo: &Foo) -> HandleResult {
         match foo.inc() {
             c if c % 3 == 0 => {
-                HandleResult::failed(Error::Invalid(format!("{c} is divisible by 3")))
+                HandleResult::Failed(Error::Invalid(format!("{c} is divisible by 3")))
             }
-            c if c % 2 == 0 => HandleResult::not_handled(),
-            _ => HandleResult::handled(),
+            c if c % 2 == 0 => HandleResult::NotHandled,
+            _ => HandleResult::Handled,
         }
     }
 }
@@ -122,7 +122,7 @@ fn request_falls_through_until_handled() {
         ));
         assert!(matches!(
             ctx.request::<u32>(&Ping(3)).await,
-            Err(Error::Invalid(_))
+            Err(Error::TypeMismatch { ref context, .. }) if context == "response"
         ));
     })
 }
@@ -139,9 +139,9 @@ impl EverythingHandler {
     fn everything(&self, cb: &dyn Any) -> HandleResult {
         if let Some(foo) = cb.downcast_ref::<Foo>() {
             foo.inc();
-            HandleResult::handled()
+            HandleResult::Handled
         } else {
-            HandleResult::not_handled()
+            HandleResult::NotHandled
         }
     }
 }
@@ -341,18 +341,14 @@ struct DateFormat(&'static str);
 struct Configuration(OnceLock<Arc<Config>>);
 
 impl Resolver<Arc<Config>> for Configuration {
-    fn resolve<'a>(
-        &'a self,
-        _: &'a Composer,
-        spec: &'a DepSpec,
-    ) -> BoxFuture<'a, Result<Arc<Config>, Error>> {
+    async fn resolve(&self, _: &Composer, spec: &DepSpec) -> Result<Arc<Config>, Error> {
         let config = self.0.get_or_init(|| {
             Arc::new(Config {
                 base_url: "https://server/api",
                 layout: spec.metadata::<DateFormat>().map_or("RFC1123", |f| f.0),
             })
         });
-        Box::pin(std::future::ready(Ok(config.clone())))
+        Ok(config.clone())
     }
 }
 
@@ -426,23 +422,21 @@ fn injects_composer_for_nested_calls() {
 struct RawFooHandler;
 
 impl Handler for RawFooHandler {
-    fn handle<'a>(
-        &'a self,
-        cb: &'a mut Callback<'_>,
+    async fn handle(
+        &self,
+        cb: &mut Callback<'_>,
         _greedy: bool,
-        composer: &'a Composer,
-    ) -> BoxFuture<'a, HandleResult> {
-        Box::pin(async move {
-            match cb.input::<Foo>() {
-                Some(foo) => {
-                    foo.inc();
-                    cb.respond(Instance::new("raw"));
-                    let bar = Bar::default();
-                    composer.handle(&mut Callback::handles(&bar), false).await
-                }
-                None => HandleResult::not_handled(),
+        composer: &Composer,
+    ) -> HandleResult {
+        match cb.input::<Foo>() {
+            Some(foo) => {
+                foo.inc();
+                cb.respond(Instance::new("raw"));
+                let bar = Bar::default();
+                composer.handle(&mut Callback::handles(&bar), false).await
             }
-        })
+            None => HandleResult::NotHandled,
+        }
     }
 }
 

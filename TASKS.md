@@ -1,0 +1,882 @@
+# Remaining work: autonomous tasks
+
+Each task below is self-contained. You don't need any earlier conversation or task history: read this
+file's **Ground rules** and then the task. A task should take 30 minutes or less. If a task turns out
+bigger, finish a coherent part, leave the code building and passing, and note what remains in the
+README log entry (see the definition of done).
+
+Tasks list their dependencies. Do a task only when every task it depends on is done. Tick a task's box in
+the index when it's finished.
+
+---
+
+## Ground rules (apply to every task)
+
+**The project.** `miruken` is a Rust port of the Go library
+[miruken-go](https://github.com/miruken-go/miruken). It provides callback-driven handlers, dependency
+injection, filters, policies, async, lifestyles, effects, batching, validation, an `api` messaging layer
+and JSON. Start with `README.md`, especially **Guide**, **Development → Conventions**, **Internals (for
+contributors)** and the **Development log**. Internals covers how a callback flows through the code, the
+macro's code generation, recipes for adding policies, filters, features and errors, testing patterns,
+known gotchas, and a Go → Rust cheat sheet. Read it before your first task.
+
+**Where the Go reference code is.** Each task names the Go files it ports. Read them in a local clone of
+miruken-go if there is one (on the original machine, `/Users/richard/Documents/GygerGroup/projects/miruken/miruken`).
+Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/<path>`.
+
+**Repository layout.**
+- `miruken/src/` is the library. `lib.rs` holds the crate docs and re-exports. The `api/` directory holds
+  messaging and json.
+- `miruken/tests/*.rs` holds integration tests, one file per feature area. They use `miruken::block_on`
+  and may `unwrap`.
+- `miruken-macros/src/lib.rs` is the `#[handler]` proc-macro.
+- `README.md` is the user guide plus the development log. `TASKS.md` is this file.
+
+**Key APIs you will use** (read the files for details):
+- `#[handler] impl T { #[handles] fn ..; #[provides] fn ..; #[validates] fn ..; #[policy(P)] fn .. }`.
+  See README → Guide → Handlers and policies.
+- `Setup::new().handler::<T>().instance(t).raw(h).filter_spec(spec).install(feature).build()` returns a
+  `Context`, which derefs to a `Composer`. See `miruken/src/setup.rs`. `Feature` is the trait for
+  reusable setup bundles.
+- `Composer`: `command`, `command_all`, `request::<R>`, `resolve::<T>`, `require::<T>`, `policy::<P>()`,
+  `map`/`map_to`, `create`, `batch`, `batcher::<B>()`, `validate`; the `api` methods `post`, `send`,
+  `publish`, `send_message`, `concurrent`, `sequential`, `send_routed`; and `stash()`. See
+  `miruken/src/composer.rs` and `miruken/src/api/`.
+- Extension traits are written with `async fn`: `Filter`, `Handler`, `Dependency`, `Resolver`,
+  `Effect`, `Batcher`. Look at an existing implementation in `miruken/tests/` and copy its shape.
+- Errors: `miruken::Error` (`miruken/src/error.rs`) is `#[non_exhaustive]` with specific variants. Add a
+  variant for a new kind of library failure, and use `Error::failed(e)` to wrap a foreign error.
+
+**Conventions (mandatory; README → Development → Conventions has the full text).**
+- Format with `cargo fmt --all` (rustfmt default style, no `rustfmt.toml`).
+- No `unwrap`/`expect` in library code: use `?`, `match`, `if let` or `let … else`. Tests may unwrap.
+- No `unreachable!()` in the proc-macro: return a `syn::Error`.
+- Every public type implements `Debug`. Builder types are `#[must_use]`. Public enums that may grow are
+  `#[non_exhaustive]`.
+- Prefer methods on the relevant type to free functions that take the composer first.
+- Extension points are `async fn` traits. If you need trait objects, add a private object-safe `Dyn*`
+  twin with a blanket impl, the way `miruken/src/filter.rs` does with `DynFilter`.
+- Panics are only for programming errors, and each one is documented in a `# Panics` doc section.
+- New optional dependencies go behind a cargo feature in `miruken/Cargo.toml`. Gate the module with
+  `#[cfg(feature = "...")]`.
+
+**Definition of done (every task).**
+1. These commands all succeed (they are what CI runs):
+   ```
+   cargo fmt --all --check
+   cargo clippy --workspace --all-features --all-targets -- -D warnings
+   cargo test --workspace --all-features
+   cargo test --workspace --no-default-features
+   cargo doc --no-deps -p miruken
+   ```
+   The last one must report no warnings.
+2. New behaviour has tests in `miruken/tests/` (or the new crate's `tests/`).
+3. `README.md` is updated: the relevant **Guide** section, the **Status**, **Differences from
+   miruken-go**, **Known limitations** and **Tests** tables if affected, and a new numbered entry at the end
+   of **Development log**, numbered one past the highest `### N.` heading there. The entry records the
+   request (the task ID and title), the decisions, the problems hit and the verification.
+4. Tick the task in the index below.
+5. Do not commit or push unless the person running you asks; leave the changes in the working tree.
+
+---
+
+## Index
+
+| ID | Task | Depends on |
+|---|---|---|
+| [ ] C1 | Run the core under tokio | — |
+| [ ] C2 | `Cascade::with_handler` | — |
+| [ ] C3 | Batch tags | — |
+| [ ] C4 | Batchers that are also handlers | — |
+| [ ] C5 | Handlers added to a child context | — |
+| [ ] C6 | Rooted scoped lifestyle: core | — |
+| [ ] C7 | Rooted scoped lifestyle: macro option and tests | C6 |
+| [ ] C8 | Decode untyped json arrays into `Vec<Instance>` | — |
+| [ ] V1 | Validation adapter for the `validator` crate | — |
+| [ ] V2 | Validation adapter for the `garde` crate | — |
+| [ ] L1 | `logs`: tracing filter and feature | — |
+| [ ] L2 | `logs`: tests | L1 |
+| [ ] G1 | `config`: provider trait, `Load<T>` dependency, feature | — |
+| [ ] G2 | `config`: port the Go provider tests | G1 |
+| [ ] G3 | `config`: adapter for the `config` crate (files, env, slices) | G1 |
+| [ ] S1 | `security`: `Subject` and principals | — |
+| [ ] S2 | `security`: `Authorizes` policy and `Composer::authorize` | S1 |
+| [ ] S3 | `security`: authorization filter and `Error::AccessDenied` | S2 |
+| [ ] S4 | `security::login`: callbacks, `Module` trait, flow configuration | S1 |
+| [ ] S5 | `security::login`: login `Context` (login/logout with rollback) | S4 |
+| [ ] S6 | `security::login`: port the Go login tests | S5 |
+| [ ] S7 | `security::password`: password login module | S5 |
+| [ ] S8 | `security::jwt`: JWT login module | S5 |
+| [ ] S9 | `security::jwt`: JWKS key set | S8 |
+| [ ] P1 | `api`: media types, `Content`, parts | — |
+| [ ] P2 | `api`: multipart writer | P1 |
+| [ ] P3 | `api`: multipart reader | P1 |
+| [ ] H1 | `miruken-http` crate skeleton | — |
+| [ ] H2 | HTTP server: `/process` and `/publish` (success path) | H1 |
+| [ ] H3 | HTTP server: error responses and status-code mapping | H2 |
+| [ ] H4 | HTTP client: route messages over http(s) | H1 |
+| [ ] H5 | HTTP end-to-end tests (port Go `poly_test`) | H3, H4 |
+| [ ] H6 | HTTP client policies (pipeline, basic auth) | H4 |
+| [ ] H7 | Request-scoped context for axum handlers | H2 |
+| [ ] H8 | HTTP authentication middleware (Basic, Bearer) | H7, S5, S7, S8 |
+| [ ] H9 | HTTP status codes for access denied (401/403) | H3, S3 |
+| [ ] O1 | OpenAPI: schema registry for message types | H2 |
+| [ ] O2 | OpenAPI: document `/process` and `/publish` | O1 |
+| [ ] O3 | OpenAPI: serve the document and Swagger UI | O2 |
+
+---
+
+## C — Core gaps
+
+### C1. Run the core under tokio
+
+- **Goal:** prove the runtime-agnostic core works under a real multi-threaded runtime, and remove the
+  "Not tested under tokio" known limitation.
+- **Background:** the core depends only on `futures` and uses `Send` futures. Tests use
+  `miruken::block_on`. The `single` lifestyle uses an async mutex (`miruken/src/rt.rs`); batching uses a
+  thread-local guard (`miruken/src/batch.rs`).
+- **Read first:** `miruken/tests/async.rs`, `miruken/tests/batch.rs`, `miruken/src/rt.rs`.
+- **Steps:**
+  1. Add `[dev-dependencies] tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }`
+     to `miruken/Cargo.toml`.
+  2. Create `miruken/tests/tokio.rs` with `#[tokio::test(flavor = "multi_thread", worker_threads = 4)]`
+     tests:
+     - an async `#[handles]` method that awaits `tokio::time::sleep`;
+     - 32 `tokio::spawn`ed tasks resolving the same `#[handler(single)]` type, whose async constructor
+       sleeps and counts its constructions. Assert exactly one construction and that all `Arc`s are
+       `ptr_eq`. `Composer` is `Clone + Send`; clone it into each task.
+     - a `ctx.batch(..)` that returns a `Deferred` which is awaited after the batch (copy a batcher from
+       `tests/batch.rs`);
+     - `ctx.concurrent([...])` with handlers that sleep different durations.
+  3. Remove the tokio bullet from README → Known limitations.
+- **Done when:** the definition of done holds, and the new tests pass reliably (run them 5 times).
+
+### C2. `Cascade::with_handler`
+
+- **Goal:** port Go's `Cascade.WithHandler`, which sends cascaded commands to a chosen composer instead of
+  the one that handled the original callback.
+- **Read first:** `miruken/src/effect.rs` (`Cascade`, `impl Effect for Cascade`) and
+  `miruken/tests/effects.rs`. Go: `effect.go` (`Cascade.WithHandler`).
+- **Steps:**
+  1. Add `handler: Option<Composer>` to `Cascade` and a builder `pub fn with_handler(mut self, composer:
+     Composer) -> Self`. Update its `Debug`.
+  2. In `apply`, send through `self.handler.as_ref().unwrap_or(ctx.composer)` (no `unwrap()`:
+     `Option::unwrap_or` is fine).
+  3. Test: two separate `Setup` contexts. A handler in context A returns
+     `Effects::none().effect(Cascade::new().command(X).with_handler(ctx_b.composer().clone()))`. Assert
+     that only context B's handler received `X`.
+  4. Remove `Cascade.WithHandler` from the "not ported" row in README → Differences.
+
+### C3. Batch tags
+
+- **Goal:** port Go's batch tags. `Batch(handler, configure, tags...)` batches only for batchers whose tag
+  is listed.
+- **Read first:** `miruken/src/batch.rs` and `miruken/tests/batch.rs`. Go: `batch.go`
+  (`newBatch(tags...)`, `ShouldBatch`, `GetBatch`).
+- **Design:**
+  - `Composer::batch_tagged<F, Fut, R>(&self, tags: impl IntoIterator<Item = &'static str>, configure:
+    F)` behaves like `batch`, but stores the tags in `BatchState`. Implement `batch` by calling
+    `batch_tagged` with no tags.
+  - `Composer::batcher_tagged::<B>(&self, tag: &str) -> Option<Arc<B>>` returns `None` when the batch has
+    tags and `tag` isn't one of them; otherwise it behaves like `batcher::<B>()`. An untagged batch accepts
+    every tag.
+- **Tests:**
+  - an untagged batch accepts any tag;
+  - a batch tagged `["email"]` gives a batcher for `"email"` but not for `"sms"`, so the `"sms"` request
+    is handled immediately;
+  - completion still runs for the tagged batcher.
+- **README:** remove "Batch tags" from Differences, and document the methods in Guide → Batching.
+
+### C4. Batchers that are also handlers
+
+- **Goal:** in Go, callbacks sent through a batching composer are first offered to batchers that are
+  themselves handlers (`batchHandler.Handle` → `batch.Handle`). Port this.
+- **Read first:**
+  - `miruken/src/batch.rs` (`BatchState`, `Entry`);
+  - `miruken/src/composer.rs` (`Composer::handle`, field `batch`);
+  - `miruken/src/binding.rs` (`HandlerDescriptor::dispatch`, which is `pub(crate)`, and `Source`);
+  - `miruken/src/setup.rs` (how the registry dispatches `Source::Instance`).
+- **Steps:**
+  1. Add `descriptor: Option<HandlerDescriptor>` to the batch `Entry`. Add
+     `pub fn batch_handler<B: Batcher + Describe + Default>(&self) -> Option<Arc<B>>` on `Composer`. It
+     works like `batcher`, but stores `B::describe()`.
+  2. In `Composer::handle`: when `self.batch` is active, not completed, and the callback policy is
+     **not** `Provides`, first dispatch the callback to every entry that has a descriptor, using
+     `Source::Instance(Instance::of(arc))`. If that result is handled and `!greedy`, return it. Otherwise
+     continue with the normal path.
+  3. Avoid holding the batch mutex across `.await`: clone the entries you need first. You may need to
+     store `Arc<HandlerDescriptor>`.
+  4. Test: an `#[handler] impl EmailBatcher { #[handles] fn send(&self, m: &SendEmail) -> Sent { .. } }`
+     that also implements `Batcher`. Inside a batch, `batch.request::<Sent>(&SendEmail(..))` is answered
+     by the batcher after calling `batch.batch_handler::<EmailBatcher>()` once. Outside a batch, the
+     normal handler answers.
+- **README:** remove "Batchers as handlers" from Differences, and update Guide → Batching.
+
+### C5. Handlers added to a child context
+
+- **Goal:** Go's `context.AddHandlers`, which adds handler instances to one context and is visible to it
+  and its descendants. Rust child contexts can only `store` values today.
+- **Read first:**
+  - `miruken/src/context.rs` (`Scope`, `Context::child`, `store`, `provide_stored`);
+  - `miruken/src/composer.rs` (`Composer::handle`);
+  - `miruken/src/binding.rs` (`HandlerDescriptor::dispatch`, `Source::Instance`).
+- **Steps:**
+  1. Add `handlers: Mutex<Vec<(Arc<HandlerDescriptor>, Instance)>>` to `Scope`.
+  2. Add `pub fn add_handler<T: Describe>(&self, handler: T)` and
+     `add_shared_handler<T: Describe>(&self, Arc<T>)` on `Context`.
+  3. In `Composer::handle`, after the stash and stored-value lookup and before the registry, dispatch to
+     the scope chain's handlers, nearest scope first. Use `Source::Instance`, and the registry's global
+     filters if they're reachable; otherwise pass an empty filter slice and note it. Respect
+     `greedy`/stop like `Registry::handle` in `setup.rs`. Don't hold a mutex across `.await`.
+  4. `Scope::end` clears the handlers too.
+  5. Tests:
+     - a handler added to a child context handles a command there and in a grandchild, but not in the
+       root or a sibling;
+     - a provider added to a child context supplies a dependency there;
+     - after `end()` it is gone.
+- **README:** update the "Rooted scopes; adding handlers to a child context" row in Differences (only the
+  rooted part remains), and Guide → Lifestyles and contexts.
+
+### C6. Rooted scoped lifestyle: core
+
+- **Goal:** Go's `context.Rooted`: a scoped instance that is cached in the **root** context, so every
+  child shares the root's one instance, but it's still released when the root ends.
+- **Read first:**
+  - `miruken/src/binding.rs` (`Lifestyle`, `Binding::scoped`, the invoke path that picks
+    `composer.scope().cell(..)`);
+  - `miruken/src/context.rs` (`Scope::cell`, `parent`).
+  - Go: `context/lifestyle.go` (`Rooted`, `rooted`, `getContext`).
+- **Steps:**
+  1. Add `Lifestyle::Rooted`. The enum is `#[non_exhaustive]`.
+  2. Add `Binding::rooted(self) -> Self`.
+  3. Add `Scope::root(self: &Arc<Self>) -> Arc<Scope>`, which walks `parent` to the top.
+  4. In invoke, a `Rooted` binding uses the root scope's cell. Apply the same rule that stops a `single`
+     capturing a scoped instance (`Error::Captive`), since a rooted instance is still scoped.
+  5. Test without the macro: implement `miruken::Describe` by hand for a test type. Its `describe()`
+     returns `HandlerDescriptor::new::<Self>().binding(Binding::new(PolicyRef::of::<Provides>(),
+     Key::of::<Thing>(), "thing", |_inv| Box::pin(async { Ok(Outcome::Value(Instance::new(Thing::new())))
+     })).rooted())`. Register it with `Setup::handler::<T>()`. Then assert that two child contexts
+     resolve the same `Arc<Thing>`. The macro option comes in C7.
+- **README:** add the lifestyle to Guide → Lifestyles and contexts.
+
+### C7. Rooted scoped lifestyle: macro option and tests
+
+- **Depends on:** C6.
+- **Goal:** `#[handler(rooted)]`, `#[provides(rooted)]` and `#[constructor(rooted)]`.
+- **Read first:** `miruken-macros/src/lib.rs`: `HandlerOpts`, `BindingOpts`, `lifestyle(..)`,
+  `LIFESTYLE_CONFLICT`, and how `scoped` is parsed.
+- **Steps:**
+  1. Add a `rooted` option wherever `scoped` is accepted. `single`, `scoped` and `rooted` are mutually
+     exclusive and should get the same conflict error.
+  2. Emit `.rooted()`.
+  3. Tests in `miruken/tests/scoped.rs`:
+     - a rooted instance resolved from two different children is the same `Arc`, and the same as the
+       root's;
+     - a rooted instance is released when the root ends;
+     - a `single` depending on a rooted instance fails with `Error::Captive`.
+  4. Remove "Rooted scopes" from README → Differences.
+
+### C8. Decode untyped json arrays into `Vec<Instance>`
+
+- **Goal:** Go decodes `[{"@type": ..}, ..]` into `[]any` with typed elements. Rust currently returns a
+  `serde_json::Value` for an untyped array.
+- **Read first:** `miruken/src/api/json.rs` (`Json::from_slice_any`, `Codec::decode_poly`) and
+  `miruken/tests/json.rs` (`from_json_late`).
+- **Steps:**
+  1. Add `Json::from_slice_many_any(&self, bytes: &[u8]) -> Result<Vec<Instance>, Error>`. It accepts a
+     plain array or a `{"@type": .., "@values": [..]}` wrapper, and decodes each element with
+     `decode_poly`. A non-array input is `Error::Json(JsonError::Malformed(..))`.
+  2. Test with `[{"@type":"test.TeamData",..}, "text", 5]`: the elements are `TeamData`, then
+     `serde_json::Value`, then `Value`.
+  3. Update the "decoding `[]any` into typed elements" row in README → Differences.
+
+---
+
+## V — Validation adapters
+
+### V1. Validation adapter for the `validator` crate
+
+- **Goal:** let types that `#[derive(validator::Validate)]` be validated by miruken's validation (Go
+  wraps `govalidator`). Rust can't detect a trait at runtime, so the adapter is registered per type.
+- **Read first:**
+  - `miruken/src/validates.rs` (`Validates` policy, `Validation`, `Outcome::add_error`, the filter);
+  - `miruken/src/composer.rs` (the `Handler` trait);
+  - `miruken/tests/handles.rs` (`RawFooHandler`, a hand-written `Handler`).
+  - Go: `validates/go/validator.go`.
+- **Steps:**
+  1. Add feature `validator = ["dep:validator"]` with `validator = { version = "0.21", optional = true,
+     features = ["derive"] }`. Create `miruken/src/validates/validator.rs`, or a submodule gated by the
+     feature. If `validates.rs` is a single file, convert it to `validates/mod.rs` first.
+  2. Add `pub struct ValidatorAdapter<T>(PhantomData<fn() -> T>)` and implement `Handler` for it. When
+     `cb.policy().is::<Validates>()` and `cb.input::<T>()` is `Some`, call `validator::Validate::validate`.
+     For each field error, call `validation.add_error(field, message)`. The `Validation` is the callback's
+     attachment: `cb.attachment::<Validation>()`. Use the error's `message`, falling back to its `code`.
+     Map nested struct and list errors to `field.sub` and `field[i]` paths. Return
+     `HandleResult::Handled`.
+  3. Add `validates::validator::register::<T>() -> impl Feature`, or `Setup::validator::<T>()` if that
+     reads better. It calls `setup.raw(ValidatorAdapter::<T>::new())`.
+  4. Tests:
+     - a struct with `#[validate(length(min = 1))] name` and a nested struct;
+     - `ctx.validate(&value)` reports `name` and `inner.field` errors;
+     - with `validates::filter()` installed, a command carrying invalid data is rejected with
+       `Error::Validation`.
+- **README:** update the "govalidator / play-validator adapters" row in Differences and Guide →
+  Validation.
+
+### V2. Validation adapter for the `garde` crate
+
+- Same as V1, but for `garde = "0.23"` (feature `garde`), with `garde::Validate::validate()` and its
+  `Report` (`report.iter()` yields `(path, error)`).
+- Put it in `validates/garde.rs` and the tests in `miruken/tests/validates_garde.rs`, gated with
+  `#![cfg(feature = "garde")]`.
+- **Read first:** V1's result, if done; otherwise follow V1's steps.
+
+---
+
+## L — Logging (Go `logs` package)
+
+### L1. `logs`: tracing filter and feature
+
+- **Goal:** port `logs`. In Go it is a global filter that logs "handling", "completed" (with duration)
+  and "failed" (with error) around each `handles` callback, plus a factory for loggers named after the
+  owner type. Rust idiom is `tracing`: a **span** per handled callback replaces named loggers, so a
+  handler's own `tracing::info!` calls nest inside the span.
+- **Read first:**
+  - `miruken/src/filter.rs` (`Filter`, `HandleContext`, `Next`, `FilterSpec::instance`);
+  - `miruken/src/validates.rs` (`Required`, a filter shipped as a `Feature`-style helper);
+  - `miruken/src/setup.rs` (`Feature`, `filter_spec`).
+  - Go: `logs/filter.go`, `logs/feature.go`.
+- **Steps:**
+  1. Add feature `logs = ["dep:tracing"]` with `tracing = { version = "0.1", optional = true }`. Create
+     `miruken/src/logs.rs` (`pub mod logs` in `lib.rs`, gated).
+  2. `pub struct Emit { level: tracing::Level }` implements `Filter` and applies only when
+     `ctx.callback.policy().is::<Handles>()`; otherwise it just pipes.
+     - Create a span with `tracing::span!` at the configured level, named `"miruken.handle"`, with fields
+       `handler = ctx.handler` and `callback = %ctx.callback.key()`.
+     - Use `tracing::Instrument` to run `next.pipe()` inside the span.
+     - Emit `debug!("handling")` before, then `info!(duration_us, "completed")` on `Ok` or
+       `error!(error = %e, duration_us, "failed")` on `Err`.
+     - Order: before validation (`validates::FILTER_ORDER` is 1000), e.g. `500`.
+  3. `pub struct Feature { level }` with `Feature::new()` (level `INFO`) and `.level(..)`. Its `install`
+     adds `filter_spec(FilterSpec::instance(Emit { .. }))`.
+- **Done when:** it builds and lints. Tests are L2, but add one smoke test here so the code runs.
+
+### L2. `logs`: tests
+
+- **Depends on:** L1.
+- **Goal:** verify the events and spans, porting the intent of Go's `logs/test/log_test.go`.
+- **Steps:**
+  1. Add `tracing-subscriber = { version = "0.3", features = ["registry"] }` and `tracing = "0.1"` as
+     dev-dependencies.
+  2. In `miruken/tests/logs.rs` (`#![cfg(feature = "logs")]`), write a small `tracing_subscriber::Layer`
+     that records `(span name, event message, fields)` into an `Arc<Mutex<Vec<..>>>`. Install it with
+     `tracing::subscriber::with_default` around `block_on(..)`.
+  3. Tests:
+     - a successful command records "handling" and "completed", nested under a `miruken.handle` span
+       whose `handler` field is the handler type;
+     - a failing handler records "failed" with the error;
+     - a handler that calls `tracing::info!("inside")` records it inside the span;
+     - `provides` callbacks produce no span.
+- **README:** add a Guide section "Logging (`logs` feature)", and update the Status row "Outer packages".
+
+---
+
+## G — Configuration (Go `config` package)
+
+### G1. `config`: provider trait, `Load<T>` dependency, feature
+
+- **Goal:** port `config`. In Go, handlers ask for configuration structs as dependencies, optionally at a
+  path (`_ *struct{config.Load `path:"Server"`}`). A `Provider` unmarshals them, the factory caches per
+  (type, path), and the struct may have a `Validate()` method.
+- **Read first:**
+  - `miruken/src/dependency.rs` (the `Dependency` trait, `DepSpec::metadata`, `Lazy` as an example
+    dependency type);
+  - `miruken/src/setup.rs` (`Feature`);
+  - `miruken/src/api/json.rs` (`JsonTypes`, an instance-registered handler that provides a shared
+    registry).
+  - Go: `config/factory.go`, `config/feature.go`.
+- **Design:**
+  - Feature `config = ["json"]`. It reuses `serde_json`.
+  - Module `miruken/src/config.rs`.
+  - `pub trait Provider: Send + Sync + 'static { fn get(&self, path: Option<&str>, flat: bool) ->
+    Result<serde_json::Value, Error>; }`.
+    - `path` uses `.` separators.
+    - `flat` means the keys under `path` are themselves dotted (Go's koanf `FlatPaths`).
+  - `pub struct ValueProvider(serde_json::Value)` implements it by walking the path.
+  - `pub trait Settings: DeserializeOwned + Send + Sync + 'static { fn validate(&self) -> Result<(),
+    String> { Ok(()) } }`.
+  - `pub struct Load<T>(Arc<T>)` implements `Deref<Target = T>`, and `Dependency` for `T: Settings`.
+    - Read the path from `#[meta(config::Path("server"))]`, i.e. `spec.metadata::<Path>()`.
+    - Resolve the `Arc<ConfigFactory>` through the composer.
+    - Load, deserialize and validate. A validation failure is a new `Error::Config(String)`; add it to
+      `error.rs` behind the feature. Then cache it.
+  - `ConfigFactory { provider: Box<dyn Provider>, cache: Mutex<HashMap<(TypeId, Option<String>, bool),
+    Instance>> }` is registered as an instance with a `#[provides]` of itself, like `JsonTypes`.
+  - `pub struct Feature` with `Feature::new(provider)` installs it.
+- **Done when:** it builds, and one smoke test loads a struct from a `ValueProvider`.
+
+### G2. `config`: port the Go provider tests
+
+- **Depends on:** G1.
+- **Read first:** Go `config/koanf/test/provider_test.go`, and G1's `miruken/src/config.rs`.
+- **Steps:** in `miruken/tests/config.rs`, port the scenarios that don't depend on koanf:
+  - **Load:** resolve, constructor dependency, method dependency, and validation failure
+    (`Error::Config`);
+  - **Partial:** path and flat;
+  - caching (the same `Arc` twice);
+  - an unknown path gives `Error::Unresolved` or `Error::Config`. Decide which, and document it.
+
+  Use `ValueProvider(serde_json::json!({...}))`.
+- **README:** add a Guide section "Configuration (`config` feature)" and update Status.
+
+### G3. `config`: adapter for the `config` crate
+
+- **Depends on:** G1.
+- **Goal:** a ready provider over [config-rs](https://docs.rs/config) (files, environment), the analogue
+  of Go's `config/koanf`.
+- **Steps:**
+  1. Add feature `config-rs = ["config", "dep:config_rs"]` with
+     `config_rs = { package = "config", version = "0.15", optional = true }`.
+  2. Add `pub struct ConfigRsProvider(config_rs::Config)` implementing `Provider`. Convert with
+     `config.get::<serde_json::Value>(path)`, or `try_deserialize` for the root.
+  3. Port Go's `ConvertSlices` as `pub fn convert_slices(value: &mut serde_json::Value)`. It turns objects
+     whose keys are all integers into arrays, recursively and with sparse indices filled with `null`, and
+     applies to values coming from environment variables. Unit-test it with Go's cases: Nothing, Simple,
+     Sparse, Nested (`config/koanf/test/provider_test.go` → `Slices`).
+  4. Test an environment source: `APP__SERVER__PORT=8080` with separator `__` loads `Server { port }`.
+     Use `config_rs::Environment::with_prefix("APP").separator("__")`, and set the variables with
+     `std::env::set_var` inside an `unsafe` block if your toolchain requires it. Prefer
+     `Environment::source(Some(map))` to avoid touching the real environment.
+
+---
+
+## S — Security (Go `security` packages)
+
+### S1. `security`: `Subject` and principals
+
+- **Goal:** port `security/subject.go`, `security/principal/{standard.go,helper.go}` and
+  `security/test/subject_test.go`.
+- **Design:**
+  - Feature `security`, no extra dependencies. Module `miruken/src/security/mod.rs`.
+  - `pub trait Principal: Send + Sync + fmt::Debug + 'static { fn name(&self) -> &str; }`.
+  - Standard principals as newtypes: `Id(String)`, `User`, `Email`, `Role`, `Group`, `Entitlement`. Each
+    has `new(..)` and equality by type and name.
+  - `Subject`:
+    - stores principals as `Vec<Arc<dyn Principal>>` and credentials as `Vec<Instance>`;
+    - methods `authenticated()`, `principals()`, `credentials()`, `add_principals`,
+      `remove_principals` and the credential equivalents;
+    - `Subject::system()` is an immutable system subject.
+    - Interior mutability: `Mutex` inside, `&self` methods, because subjects are shared as
+      `Arc<Subject>`.
+  - Helpers on `Subject`: `has_all(&[&dyn Principal])`, `has_any(..)`, `first::<P>() -> Option<Arc<P>>`
+    (this needs `Any`; add `as_any`), and `find::<P>() -> Vec<..>`. Implement principal equality as same
+    concrete type plus equal name.
+- **Tests:** port `security/test/subject_test.go` into `miruken/tests/security.rs`
+  (`#![cfg(feature = "security")]`).
+
+### S2. `security`: `Authorizes` policy and `Composer::authorize`
+
+- **Depends on:** S1.
+- **Goal:** port `security/authorizes/it.go`. Authorization is a contravariant policy. Handlers answer
+  "may the subject perform this action?" with a `bool`. `Access` returns that answer, or
+  `!require_policy` when no handler answers.
+- **Read first:**
+  - `miruken/src/policy.rs` (defining a `Policy`, `PolicyCall`);
+  - `miruken/src/validates.rs` (a policy plus `Composer` methods plus a callback attachment);
+  - README → Guide → Custom policies.
+- **Design:**
+  - `pub struct Authorizes;` with `Contravariant` variance.
+  - Handlers are written `#[policy(Authorizes)] fn can_x(&self, action: &DoX, subject: Arc<Subject>) ->
+    bool`.
+  - `Composer::authorize<A: Any + Send + Sync>(&self, action: &A) -> Result<bool, Error>` sends the
+    callback with `PolicyCall::request::<bool>`. A `NotHandled` result maps to `!require_policy`.
+  - `Composer::authorize_with(&self, action, options: AuthorizeOptions { require_policy: bool })`.
+  - The subject is resolved through the composer as `Arc<Subject>`, which callers typically `store` in a
+    request context.
+- **Tests:**
+  - granted;
+  - denied;
+  - no policy, with `require_policy` false and with it true.
+
+### S3. `security`: authorization filter and `Error::AccessDenied`
+
+- **Depends on:** S2.
+- **Goal:** port `security/authorizes/filter.go` and the relevant parts of
+  `security/authorizes/test/authorizes_test.go`.
+- **Design:**
+  - `Error::AccessDenied { action: String }`, behind the feature, in `miruken/src/error.rs`.
+  - `pub struct Required { principals: Vec<Arc<dyn Principal>> }` implements `Filter`. Its order comes
+    before validation, e.g. `750`.
+    - The system subject (`Subject::system()`) skips every check.
+    - The subject must have every principal listed on the filter (`Required::principals([Role::new(..)])`).
+    - Then call `composer.authorize(input)`. Access is denied unless it returns `true`.
+    - The input is erased (`ctx.callback.input_any()`), so you need an erased variant of `authorize`
+      taking `(Key, &dyn Any)`. Use `Callback::with_input_any`, as `validates.rs` does.
+  - `security::filter()` returns a `FilterSpec` for global use.
+- **Tests:**
+  - a command is denied without a policy grant;
+  - it is allowed with one;
+  - the role requirement fails or passes depending on the subject's roles;
+  - the system subject is always allowed.
+
+### S4. `security::login`: callbacks, `Module` trait, flow configuration
+
+- **Depends on:** S1.
+- **Goal:** port `security/login/{module.go,config.go,callback/*.go}`.
+- **Design:**
+  - The `Module` trait is `async fn`:
+    ```rust
+    pub trait Module: Send + Sync + 'static {
+        fn login(&self, subject: &Subject, composer: &Composer)
+            -> impl Future<Output = Result<(), Error>> + Send;
+        fn logout(&self, subject: &Subject, composer: &Composer)
+            -> impl Future<Output = Result<(), Error>> + Send;
+    }
+    ```
+    Add a private `DynModule` twin with a blanket impl; copy `DynFilter` in `miruken/src/filter.rs`.
+  - `ModuleEntry { module: String, options: serde_json::Map<String, Value> }` and `Flow(Vec<ModuleEntry>)`,
+    both `Deserialize`. Port Go's `validate()` checks, using a new error variant or `Error::Invalid`; S4
+    may add `Error::Login(String)` behind the feature.
+  - Callbacks are plain types a module sends to ask for input:
+    `NameCallback { prompt, default, name: Mutex<Option<String>> }` and `PasswordCallback`. They are
+    handled by `#[handles]` methods that fill them in, the way Go's `NameHandler`/`PasswordHandler` do.
+    Port those handlers as `NameHandler(String)` and `PasswordHandler(Vec<u8>)` handler types.
+- **Tests:** flow validation, and a module prompting for a name through the composer.
+
+### S5. `security::login`: login `Context`
+
+- **Depends on:** S4.
+- **Goal:** port `security/login/context.go`. Login runs each module in order. If one fails, it calls
+  `logout` on the modules that already succeeded, in reverse order, and returns the error. Logout runs
+  every module.
+- **Design:**
+  - `login::Context::new(flow: Flow)` validates the flow; an invalid flow is an error (no panic).
+  - `async fn login(&self, composer) -> Result<Arc<Subject>, Error>` caches the subject.
+  - `async fn logout(&self, composer) -> Result<Arc<Subject>, Error>` fails if nobody is logged in.
+  - Modules are created per entry by **name** (Go: `creates.Key[Module](h, "login.pwd")`). Today
+    `PolicyCall::resolve::<T>()` only looks up by type, and `#[creates]` has no `key` option. Two parts
+    are needed:
+    - Declaration: a factory method `#[policy(Creates, key = "login.pwd")] fn create(&self, ..) ->
+      Arc<dyn DynModule>`. The `key` option already exists on `#[policy]` and makes the binding key
+      `Key::name("login.pwd")`.
+    - Lookup: add `PolicyCall::resolve_key::<T>(&self, key: Key)` in `miruken/src/composer.rs`, mirroring
+      `resolve_many` but with the given key, and use it from the login context.
+
+    Pass the entry's `options` to the factory through a callback attachment (`Callback::attach`), read as
+    a `&ModuleOptions` parameter.
+  - Go's flow-by-alias (`login.New("flowName")`, loading `Flow` from configuration) is optional here. If
+    the `config` feature (G1) exists, add `Context::from_config(alias)`; otherwise note it in the log
+    entry.
+- **Tests:** two fake modules where the second fails. The first module's logout runs, and the error is
+  returned.
+
+### S6. `security::login`: port the Go login tests
+
+- **Depends on:** S5.
+- **Read first:** Go `security/login/test/login_test.go` (335 lines). Port its scenarios to
+  `miruken/tests/login.rs`, adapting module creation to S5's design.
+
+### S7. `security::password`: password login module
+
+- **Depends on:** S5.
+- **Goal:** port `security/password/login.go`.
+- **Design:**
+  - `pub trait Verifier: Send + Sync { fn verify(&self, username: &str, password: &[u8]) -> bool; }`.
+  - `Credentials(HashMap<String, Vec<u8>>)` implements it. Use a constant-time comparison if it's easy
+    (a manual XOR fold); otherwise document that it isn't.
+  - `LoginModule` gets its verifiers as dependencies (`Vec<Arc<dyn Verifier>>`), prompts through
+    `NameCallback`/`PasswordCallback`, verifies, and adds a `User` principal. Logout removes it.
+  - Port the Go errors as variants or messages: missing username, missing password, invalid
+    credentials.
+- **Tests:** port `security/password/test/login_test.go`.
+
+### S8. `security::jwt`: JWT login module
+
+- **Depends on:** S5.
+- **Goal:** port `security/jwt/login.go`.
+- **Design:**
+  - Feature `jwt = ["security", "dep:jsonwebtoken"]` with `jsonwebtoken = "12"`. Check its docs for the
+    `decode` and `Validation` API of that version.
+  - `pub trait KeySet: Send + Sync { async fn key(&self, kid: Option<&str>) -> Result<DecodingKey,
+    Error>; }`, using an RPITIT signature like the other traits.
+  - `LoginModule` reads a bearer token from the subject's credentials (a `Token(String)` credential),
+    validates it (audience and issuer from options), and adds principals: `sub` → `Id`, `scope` →
+    `Scope`, and known claims such as roles and groups. Copy Go's `addKnownPrincipals`.
+- **Tests:** sign a token with an HMAC secret (`EncodingKey::from_secret`), log in, and check the
+  principals. Also test an expired token and a wrong audience.
+
+### S9. `security::jwt`: JWKS key set
+
+- **Depends on:** S8.
+- **Goal:** port `security/jwt/jwks/keyset.go`: fetch a JWKS document from a URL, cache it, and pick the
+  key by `kid`.
+- **Design:**
+  - Use `reqwest = { version = "0.13", features = ["json"] }` behind feature `jwks`.
+  - Use `jsonwebtoken::jwk::JwkSet` and `DecodingKey::from_jwk`.
+  - Cache per URL with an expiry.
+- **Tests:** serve a JWKS document from a local `tokio`/`axum` test server on `127.0.0.1:0`, or with a
+  `tokio::net::TcpListener` and a hand-written HTTP response. Resolve a key by `kid`, and check that an
+  unknown `kid` is an error.
+
+---
+
+## P — Content: media types, parts, multipart (Go `api/{mime,parts,multipart}.go`)
+
+### P1. `api`: media types, `Content`, parts
+
+- **Goal:** port `api/mime.go` and `api/parts.go`.
+- **Design:**
+  - Use `mime = "0.3"` behind feature `content`.
+  - `pub trait Content: Send + Sync { fn media_type(&self) -> &str; fn metadata(&self) ->
+    &HashMap<String, serde_json::Value>; fn body(&self) -> &Instance; }`.
+  - `Part`: `Content` plus `filename()`.
+  - `PartContainer`: `Content` plus `parts()` (`HashMap<String, Vec<Part>>`) and `main_part()`.
+  - Builders `PartBuilder`, `ReadPartsBuilder` and `WritePartsBuilder` as in Go, `#[must_use]`.
+  - `parse_media_type(&str) -> Result<mime::Mime, Error>` and `format_media_type`.
+- **Tests:** build parts and a container, and parse and format media types with parameters.
+
+### P2. `api`: multipart writer
+
+- **Depends on:** P1.
+- **Goal:** port `MultipartMapper.Write`/`WriteParts` from `api/multipart.go`: encode a `PartContainer`
+  as `multipart/form-data` or `multipart/mixed`.
+- **Design:** `pub fn write_multipart(container: &impl PartContainer, json: &Json<'_>) ->
+  Result<(String /*content-type with boundary*/, Vec<u8>), Error>`.
+  - Each part's body is encoded by its media type: `application/json` through `api::json`, and
+    `Vec<u8>`/`String` bodies raw.
+  - Generate the boundary randomly from the system time and a counter. Don't add a `rand` dependency.
+- **Tests:** round-trip with P3 if it's done; otherwise assert the output structure (boundaries, headers,
+  bodies).
+
+### P3. `api`: multipart reader
+
+- **Depends on:** P1.
+- **Goal:** port `MultipartMapper.Read`: decode a multipart body into a `PartContainer`, choosing the
+  main part via the `start` parameter or the first part.
+- **Design:** use `multer = "3"` (async). Feed it a `futures::stream::once(async { Ok::<_,
+  Infallible>(bytes) })`. Decode JSON parts polymorphically with `Json::from_slice_any`.
+- **Tests:** parse the output of P2, or a handwritten multipart body, with a JSON main part and a file
+  part.
+
+---
+
+## H — HTTP (new crate `miruken-http`; Go `api/http`)
+
+The HTTP layer lives in its own workspace crate, so `miruken` itself stays runtime-agnostic. It uses
+axum 0.8 (server), reqwest 0.13 (client) and tokio 1.
+
+### H1. `miruken-http` crate skeleton
+
+- **Steps:**
+  1. Create the `miruken-http/` workspace member (add it to the root `Cargo.toml` `members`) with the
+     dependencies: `miruken` (path, features `json`), `axum = "0.8"`, `tokio = { version = "1", features
+     = ["rt-multi-thread", "macros", "net"] }`, `reqwest = { version = "0.13", features = ["json"] }`,
+     `serde_json`, `futures`, `tracing` (optional).
+  2. In `src/lib.rs`, add crate docs and the same `#![warn(...)]` lints as `miruken/src/lib.rs`. Add empty
+     modules `server` and `client` and a `pub struct Feature` implementing `miruken::Feature` that
+     installs `miruken::api::json::Feature`.
+  3. Add a smoke test that builds a context with the feature.
+- **README:** add the crate to Layout, and a Status row "`api/http` (`miruken-http` crate)" = In progress.
+
+### H2. HTTP server: `/process` and `/publish` (success path)
+
+- **Depends on:** H1.
+- **Goal:** port the success path of `api/http/httpsrv/poly.go` (`PolyHandler`). `POST /process` sends
+  the message (request/response); `POST /publish` publishes it.
+  - The body is the polymorphic envelope `{"payload": {"@type": .., ..}}`.
+  - The response is `{"payload": <result with type info>}`, or `{}` with no payload for a unit result.
+  - Note: Go's code sets `publish = false` for `/publish`, which looks like a bug; implement publish
+    properly and note it in the log entry.
+- **Read first:**
+  - `miruken/src/api/json.rs` (`Json::decode_message`, `encode_message`, `to_vec_any`);
+  - `miruken/src/api/mod.rs` (`Composer::send_message`, `publish_message`, `Message`).
+- **Design:**
+  - `pub fn router(ctx: miruken::Context) -> axum::Router` with the two `POST` routes and the context as
+    state.
+  - Check `Content-Type`: a missing one is 400; anything other than `application/json` is 415.
+  - Decode with `Json::new(&ctx).decode_message(&body)` and dispatch with
+    `ctx.send_message`/`publish_message`. Encode the result as a `Message`, or as `{}` when the response
+    is `()`.
+- **Tests:** use `tower::ServiceExt::oneshot` (dev-dep `tower = { version = "0.5", features =
+  ["util"] }`) against `router(ctx)`. Register a message type with `json::Feature::register` and a
+  handler; post a request and check the JSON response.
+
+### H3. HTTP server: error responses and status-code mapping
+
+- **Depends on:** H2.
+- **Goal:** port `api/http/httpsrv/error.go` and `PolyHandler.encodeError`. Failures are returned as
+  `{"payload": <error surrogate>}` with a status code.
+- **Design:**
+  - The status code comes from a mapping that applications can override. Use the `Maps` policy with
+    format `"http:status-code"`. A default `StatusCodeMapper` handler maps:
+    - `Error::NotHandled` → 404;
+    - `Error::Json(UnknownTypeId)` → 400;
+    - `Error::Validation` → 422;
+    - malformed json → 400;
+    - anything else → 500.
+
+    Errors aren't distinct Rust types, so map on the `Error` value itself: a `#[maps(key =
+    "http:status-code")] fn status(&self, e: &Error) -> u16`. Send it with `ctx.map_to::<u16>(&err,
+    "http:status-code")`.
+  - The error body uses the same surrogates `api/json` already writes: `json.Error {"Message"}` and
+    `json.Outcome` for validation. Reuse `Codec::encode_error` by making a `pub(crate)` or `pub` helper on
+    `Json`, e.g. `Json::encode_error_message(&Error)`.
+  - A panic in a handler is 500. `ctx.send` already turns panics into errors.
+- **Tests:** unknown message (404), unknown type id (400), validation failure (422 with the outcome
+  surrogate in the body), malformed json (400).
+
+### H4. HTTP client: route messages over http(s)
+
+- **Depends on:** H1.
+- **Goal:** port `api/http/router.go`: a handler for `api::Routed` messages with scheme `http`/`https`.
+  It POSTs the message to `<route>/process`, or `<route>/publish` when the callback is greedy
+  (`HandleContext::greedy`, available to handlers through a filter; see below), and decodes the response.
+- **Read first:**
+  - `miruken/src/api/route.rs` (`Routed`, `Routes` filter, `PassThroughRouter`, which is the model to
+    copy);
+  - `miruken/src/api/json.rs`.
+- **Design:**
+  - `#[handler] impl HttpRouter { #[handles] #[filter(instance = Routes::schemes(["http", "https"]))]
+    async fn route(&self, routed: &Routed, composer: Composer) -> Result<Instance, Error> }`.
+  - Inside a batch, the `Routes` filter already groups messages into a `ConcurrentBatch` per route, so the
+    router only sends single messages.
+  - Body: `Json::encode_message(&routed.message)`. Response handling:
+    - 2xx: decode the `{"payload"}` envelope (`decode_message`). An empty payload is `Instance::new(())`.
+    - Non-2xx: decode the payload as an error (`json.Error`/`json.Outcome`) and return it as
+      `Error::Failed(RemoteError)` or `Error::Validation`.
+  - Configurable options (`process_path`, `publish_path`, timeout) go in a `#[derive(Default)] pub struct
+    HttpOptions` stored in the context with `Context::store`, and resolved as `Option<Arc<HttpOptions>>`.
+  - Publish vs process: the handler can't see `greedy`. Either add a parameter-less dependency that
+    exposes it (e.g. extend `Invocation`), or decide by the `Published` wrapper the batch router already
+    uses. Document the choice.
+- **Tests:** a local axum server, built with H2's `router` if done or a minimal stub, on
+  `127.0.0.1:0`. Route a request through `ctx.send_routed(&Routed::new(msg, format!("http://{addr}")))`.
+
+### H5. HTTP end-to-end tests
+
+- **Depends on:** H3, H4.
+- **Read first:** Go `api/http/httpsrv/test/poly_test.go` (the `Route` cases).
+- **Steps:** in `miruken-http/tests/poly.rs`, start a server context on an ephemeral port and a client
+  context with `HttpRouter`, and port:
+  - Send;
+  - Publish;
+  - ConcurrentSingle and ConcurrentBatchSingle, using `ctx.batch`;
+  - ConcurrentSingleError and ConcurrentBatchSingleError;
+  - ConcurrentMixed;
+  - ValidationError (422 → `Error::Validation` on the client);
+  - UnknownFormat (415).
+
+### H6. HTTP client policies
+
+- **Depends on:** H4.
+- **Goal:** port `http.Policy`, `http.Pipeline`, `http.Client` and `http.BasicAuth`: middleware around
+  outgoing requests.
+- **Design:**
+  - `pub trait HttpPolicy: Send + Sync { async fn apply(&self, req: reqwest::Request, next: PolicyNext<'_>)
+    -> Result<reqwest::Response, Error>; }`, as an RPITIT. `PolicyNext` runs the rest of the chain and
+    finally the client.
+  - Policies are given in `HttpOptions.pipeline: Vec<Arc<dyn DynHttpPolicy>>`.
+  - Built-ins:
+    - `BasicAuth { username, password }` sets the `Authorization` header;
+    - `WithClient(reqwest::Client)` replaces the default client.
+- **Tests:** a policy that adds a header the test server echoes, and basic auth reaching the server.
+
+### H7. Request-scoped context for axum handlers
+
+- **Depends on:** H2.
+- **Goal:** the Rust equivalent of Go's `httpsrv.H[..]`/`M[..]`, which resolves HTTP handlers and
+  middleware through miruken with dependency injection per request. Rust idiom: an axum middleware layer
+  creates a **child `Context` per request**, stores the request's parts in it, and an extractor gives
+  handlers that context.
+- **Design:**
+  - `pub fn request_scope(ctx: Context) -> axum::middleware::FromFnLayer<..>`, or a
+    `tower::Layer`. For each request it creates `ctx.child()`, calls `store(http::request::Parts)`, inserts
+    the child into the request extensions, and ends it after the response.
+  - Extractor `pub struct RequestContext(pub Context)` implements `FromRequestParts`.
+  - Handlers then use `ctx.require::<Service>()`, where scoped services are per request.
+- **Tests:**
+  - two requests get different scoped instances;
+  - a handler sees the request headers through the stored `Parts`;
+  - the child context is ended after the response.
+
+### H8. HTTP authentication middleware
+
+- **Depends on:** H7, S5, S7, S8.
+- **Goal:** port `api/http/httpsrv/auth/{middleware,basic,bearer}.go`. It authenticates a request with a
+  login flow, and stores the resulting `Subject` in the request context. A failure gives a 401 with a
+  `WWW-Authenticate` challenge.
+- **Design:**
+  - `pub struct Authentication { flow: login::Flow, schemes: Vec<Scheme>, required: bool }`, built with
+    `Authentication::flow(..).basic()`, `.bearer()`, `.required()`, `#[must_use]`.
+  - Basic puts the username and password into the Name and Password callback handlers.
+  - Bearer adds a `Token` credential (from S8).
+  - On success, `store(Arc<Subject>)` in the request context.
+  - When there's no credential and authentication isn't required, continue anonymously.
+- **Tests:** port `api/http/httpsrv/auth/test/middleware_test.go`.
+
+### H9. HTTP status codes for access denied
+
+- **Depends on:** H3, S3.
+- **Goal:** Go maps `AccessDeniedError` to 401 when the subject isn't authenticated and 403 when it is.
+  Add this to the default status mapping, behind the `security` feature of `miruken-http`. The mapper
+  resolves `Option<Arc<Subject>>`.
+- **Tests:** an anonymous request gives 401; an authenticated request without permission gives 403.
+
+### O1. OpenAPI: schema registry for message types
+
+- **Depends on:** H2.
+- **Goal:** the first step towards porting `api/http/httpsrv/openapi/feature.go`: knowing the JSON schema
+  of every message and response type.
+- **Design:**
+  - Use `schemars = "1"`, optional feature `openapi` in `miruken-http`.
+  - `pub struct ApiSchema` collects `(type_id string, request schema, response schema)`, with
+    `register::<Req: JsonSchema, Res: JsonSchema>(type_id)`. It pairs with `json::Feature::register` for
+    the same id.
+  - Store it in the context like `json::TypeRegistry`.
+- **Tests:** register two message types and check the generated schemas contain their fields.
+
+### O2. OpenAPI: document `/process` and `/publish`
+
+- **Depends on:** O1.
+- **Goal:** generate an OpenAPI 3.1 document as `serde_json::Value`, to avoid a heavy dependency.
+  - `POST /process`: the request body is a `oneOf` of the `{"payload": <message with @type>}` variants,
+    and the 200 response is a `oneOf` of the response envelopes.
+  - Error responses use the `json.Error`/`json.Outcome` surrogates with the status codes from H3.
+  - `POST /publish`: same request body; 200 with an empty body.
+  - Include an example per message if one is registered (`register_example(value)`).
+- **Tests:** generate the document for two registered types and check paths, `oneOf` and status codes.
+  Snapshot-compare with an inline expected JSON fragment.
+
+### O3. OpenAPI: serve the document and Swagger UI
+
+- **Depends on:** O2.
+- **Goal:** `GET /openapi.json` returns the document. `GET /docs` returns a small HTML page that loads
+  Swagger UI from a CDN, pointed at `/openapi.json`, like Go's `openapi/ui`.
+- **Design:** `pub fn docs_router(ctx) -> axum::Router`, to be merged with H2's router.
+- **Tests:** both endpoints return 200 with the right content type, and the HTML references
+  `/openapi.json`.
+
+---
+
+## Decisions needed (not tasks)
+
+These came up but need a decision from the project owner before anyone works on them. Don't pick them
+up autonomously.
+
+- **Panicking constructors vs `Result`:** `Routed::new` (empty route), `Routes::schemes` (no schemes) and
+  validation paths like `Players[]` panic on programming errors, as Go does. Should they also get
+  fallible `try_*` variants?
+- **`effect.Async` / `effect.Group`:** effects already run in order and are awaited. `Async`
+  (fire-and-forget) would need an executor, which the core deliberately doesn't depend on.
+- **`SetValidationOutcome` on the source:** Go writes the outcome back onto the message. In Rust, messages
+  are shared references, so the outcome is returned instead.
+- **Cross-task `single` deadlock:** two concurrent tasks building `single`s that depend on each other can
+  deadlock (README → Known limitations). Fixing it needs a design, for example a global in-flight graph or
+  timeouts.
+- **Return-shape detection through type aliases:** the macro recognizes `Option`/`Result`/`Effects` by how
+  they're written. A trait-based approach needs specialization, which stable Rust lacks; autoref tricks
+  might cover some cases. This is research, not a 30-minute task.
+- **`Lazy<T>` and the captive check:** `Lazy` is detached from the resolution chain, so a `single`
+  holding a `Lazy` of a scoped type isn't rejected.
+- **`#![warn(missing_docs)]`:** desirable for a published crate, but it means documenting every public
+  item, which is more than 30 minutes. It could be split per module if wanted.

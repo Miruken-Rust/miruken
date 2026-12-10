@@ -207,7 +207,7 @@ impl OrderRules {
         if order.sku.is_empty() {
             violations.0.lock().unwrap().push("sku".into());
         }
-        HandleResult::handled()
+        HandleResult::Handled
     }
 
     /// The same message under `handles` is a different binding.
@@ -322,7 +322,14 @@ fn calls_must_fit_the_policy_variance() {
             .await
             .unwrap_err();
         assert!(
-            matches!(&err, Error::Invalid(m) if m.contains("Bivariant")),
+            matches!(
+                &err,
+                Error::WrongVariance {
+                    variance: Variance::Bivariant,
+                    operation: "command",
+                    ..
+                }
+            ),
             "{err}"
         );
         let err = ctx
@@ -331,7 +338,14 @@ fn calls_must_fit_the_policy_variance() {
             .await
             .unwrap_err();
         assert!(
-            matches!(&err, Error::Invalid(m) if m.contains("Covariant")),
+            matches!(
+                &err,
+                Error::WrongVariance {
+                    variance: Variance::Covariant,
+                    operation: "request",
+                    ..
+                }
+            ),
             "{err}"
         );
     })

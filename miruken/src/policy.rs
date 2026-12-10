@@ -60,6 +60,7 @@ pub trait Policy: Send + Sync + 'static {
 }
 
 /// Answers *commands and requests*: `#[handles]`. Contravariant.
+#[derive(Debug)]
 pub struct Handles;
 
 impl Policy for Handles {
@@ -68,6 +69,7 @@ impl Policy for Handles {
 
 /// Answers *dependency resolution*: `#[provides]`, constructors. Covariant. The only
 /// policy with lifestyles, cycle detection and stored context values.
+#[derive(Debug)]
 pub struct Provides;
 
 impl Policy for Provides {
@@ -76,6 +78,7 @@ impl Policy for Provides {
 
 /// Converts a value into another type or format: `#[maps]` (Go's `maps.It`).
 /// Bivariant: keyed by (source type, target type) or (source type, `key = "format"`).
+#[derive(Debug)]
 pub struct Maps;
 
 impl Policy for Maps {
@@ -84,6 +87,7 @@ impl Policy for Maps {
 
 /// Builds new instances on request: `#[creates]` (Go's `creates.It`). Covariant like
 /// [`Provides`], but never used for dependency injection and never cached.
+#[derive(Debug)]
 pub struct Creates;
 
 impl Policy for Creates {

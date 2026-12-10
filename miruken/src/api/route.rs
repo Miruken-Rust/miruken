@@ -17,14 +17,11 @@
 use std::sync::Mutex;
 
 use super::schedule::ScheduledResult;
-use super::{flatten, send, send_message, ConcurrentBatch, Message, Published};
+use super::{flatten, ConcurrentBatch, Message, Published};
 use crate::{
-    handler, Batcher, BoxFuture, Composer, Deferred, Error, Filter, Fulfill, HandleContext,
-    Instance, Next, Outcome,
+    handler, Batcher, Composer, Deferred, Error, Filter, Fulfill, HandleContext, Instance, Next,
+    Outcome,
 };
-
-/// Error message for batched route requests that got no response.
-pub const MISSING_RESPONSE: &str = "missing batch response";
 
 /// A message with a route (Go's `api.Routed`).
 #[derive(Clone, Debug)]
@@ -34,6 +31,20 @@ pub struct Routed {
 }
 
 impl Routed {
+    /// Wraps `message` for `route` (Go's `api.RouteTo`).
+    ///
+    /// # Panics
+    ///
+    /// If `route` is empty.
+    pub fn new<M: std::any::Any + Send + Sync>(message: M, route: impl Into<String>) -> Self {
+        let route = route.into();
+        assert!(!route.is_empty(), "route cannot be empty");
+        Routed {
+            message: Message::new(message),
+            route,
+        }
+    }
+
     /// The route's scheme (`"http"` for `"http://host"`), or the whole route.
     pub fn scheme(&self) -> &str {
         match self.route.split_once(':') {
@@ -43,27 +54,18 @@ impl Routed {
     }
 }
 
-/// Wraps `message` for `route` (Go's `api.RouteTo`).
-pub fn route_to<M: std::any::Any + Send + Sync>(message: M, route: impl Into<String>) -> Routed {
-    let route = route.into();
-    assert!(!route.is_empty(), "route cannot be empty");
-    Routed {
-        message: Message::new(message),
-        route,
+impl Composer {
+    /// Sends a routed message; await the returned `Deferred` for the response.
+    pub async fn send_routed(&self, routed: &Routed) -> Result<Deferred<Instance>, Error> {
+        self.send::<Deferred<Instance>>(routed).await
     }
-}
-
-/// Sends a routed message; await the returned `Deferred` for the response.
-pub async fn send_routed(
-    composer: &Composer,
-    routed: &Routed,
-) -> Result<Deferred<Instance>, Error> {
-    send::<Deferred<Instance>>(composer, routed).await
 }
 
 /// Restricts a `Routed` handler to some schemes and batches routed messages
 /// (Go's `api.Routes` filter with `scheme:".."`). Always required, so it runs
 /// even on `skip_filters` bindings.
+#[derive(Debug)]
+#[must_use]
 pub struct Routes {
     schemes: Vec<String>,
 }
@@ -94,39 +96,33 @@ impl Filter for Routes {
         true
     }
 
-    fn next<'a>(
-        &'a self,
-        ctx: &'a HandleContext<'a>,
-        next: Next<'a>,
-    ) -> BoxFuture<'a, Result<Outcome, Error>> {
-        Box::pin(async move {
-            let Some(routed) = ctx.callback.input::<Routed>() else {
-                return next.pipe().await;
-            };
-            if !self.satisfies(routed) {
-                return next.abort().await;
-            }
-            if let Some(batch) = ctx.composer.batcher::<BatchRouter>() {
-                let pending = batch.add(routed, ctx.greedy);
-                return Ok(Outcome::Value(Instance::new(pending)));
-            }
-            let response = match next.pipe().await? {
-                Outcome::NotHandled => return Ok(Outcome::NotHandled),
-                Outcome::Unit => Instance::new(()),
-                Outcome::Value(value) => flatten(value),
-                Outcome::Many(values) => values
-                    .into_iter()
-                    .next()
-                    .map_or_else(|| Instance::new(()), flatten),
-            };
-            Ok(Outcome::Value(Instance::new(Deferred::ready(response))))
-        })
+    async fn next(&self, ctx: &HandleContext<'_>, next: Next<'_>) -> Result<Outcome, Error> {
+        let Some(routed) = ctx.callback.input::<Routed>() else {
+            return next.pipe().await;
+        };
+        if !self.satisfies(routed) {
+            return next.abort();
+        }
+        if let Some(batch) = ctx.composer.batcher::<BatchRouter>() {
+            let pending = batch.add(routed, ctx.greedy);
+            return Ok(Outcome::Value(Instance::new(pending)));
+        }
+        let response = match next.pipe().await? {
+            Outcome::NotHandled => return Ok(Outcome::NotHandled),
+            Outcome::Unit => Instance::new(()),
+            Outcome::Value(value) => flatten(value),
+            Outcome::Many(values) => values
+                .into_iter()
+                .next()
+                .map_or_else(|| Instance::new(()), flatten),
+        };
+        Ok(Outcome::Value(Instance::new(Deferred::ready(response))))
     }
 }
 
 /// Forwards routed messages with the `pass-through` scheme to this handler graph
 /// (Go's `api.PassThroughRouter`).
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct PassThroughRouter;
 
 #[handler]
@@ -137,7 +133,7 @@ impl PassThroughRouter {
     // Spelled out: the macro reads return shapes syntactically, so the `Response`
     // alias would hide the `Result` from it.
     async fn pass(&self, routed: &Routed, composer: Composer) -> Result<Instance, Error> {
-        send_message(&composer, &routed.message).await
+        composer.send_message(&routed.message).await
     }
 }
 
@@ -170,50 +166,48 @@ impl BatchRouter {
 }
 
 fn missing() -> Error {
-    Error::Invalid(MISSING_RESPONSE.into())
+    Error::MissingResponse
 }
 
 impl Batcher for BatchRouter {
-    fn complete<'a>(&'a self, composer: &'a Composer) -> BoxFuture<'a, Result<(), Error>> {
-        Box::pin(async move {
-            let groups = std::mem::take(
-                &mut *self
-                    .groups
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
-            let mut first_error = None;
-            for (route, group) in groups {
-                let (messages, fulfills): (Vec<_>, Vec<_>) = group.into_iter().unzip();
-                let routed = Routed {
-                    message: Message::new(ConcurrentBatch { requests: messages }),
-                    route,
-                };
-                let reply = match send_routed(composer, &routed).await {
-                    Ok(pending) => pending.await,
-                    Err(e) => Err(e),
-                };
-                match reply {
-                    Ok(reply) => {
-                        let responses = reply.get::<ScheduledResult>();
-                        let mut responses = responses.as_ref().map(|r| r.responses.iter());
-                        for fulfill in fulfills {
-                            match responses.as_mut().and_then(Iterator::next) {
-                                Some(Ok(value)) => fulfill.resolve(value.clone()),
-                                Some(Err(e)) => fulfill.reject(e.clone()),
-                                None => fulfill.reject(missing()),
-                            }
+    async fn complete(&self, composer: &Composer) -> Result<(), Error> {
+        let groups = std::mem::take(
+            &mut *self
+                .groups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let mut first_error = None;
+        for (route, group) in groups {
+            let (messages, fulfills): (Vec<_>, Vec<_>) = group.into_iter().unzip();
+            let routed = Routed {
+                message: Message::new(ConcurrentBatch { requests: messages }),
+                route,
+            };
+            let reply = match composer.send_routed(&routed).await {
+                Ok(pending) => pending.await,
+                Err(e) => Err(e),
+            };
+            match reply {
+                Ok(reply) => {
+                    let responses = reply.get::<ScheduledResult>();
+                    let mut responses = responses.as_ref().map(|r| r.responses.iter());
+                    for fulfill in fulfills {
+                        match responses.as_mut().and_then(Iterator::next) {
+                            Some(Ok(value)) => fulfill.resolve(value.clone()),
+                            Some(Err(e)) => fulfill.reject(e.clone()),
+                            None => fulfill.reject(missing()),
                         }
-                    }
-                    Err(e) => {
-                        for fulfill in fulfills {
-                            fulfill.reject(Error::Invalid(format!("batch canceled: {e}")));
-                        }
-                        first_error.get_or_insert(e);
                     }
                 }
+                Err(e) => {
+                    for fulfill in fulfills {
+                        fulfill.reject(Error::BatchCanceled(Box::new(e.clone())));
+                    }
+                    first_error.get_or_insert(e);
+                }
             }
-            first_error.map_or(Ok(()), Err)
-        })
+        }
+        first_error.map_or(Ok(()), Err)
     }
 }

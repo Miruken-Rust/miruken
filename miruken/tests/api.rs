@@ -5,8 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use miruken::api::{self, Message, Routed, Routes};
 use miruken::{
-    block_on, handler, BoxFuture, Deferred, Error, Filter, HandleContext, Instance, Next, Outcome,
-    Setup,
+    block_on, handler, Deferred, Error, Filter, HandleContext, Instance, Next, Outcome, Setup,
 };
 
 // ===================================================================== messages
@@ -63,25 +62,22 @@ fn message_ctx() -> miruken::Context {
 #[test]
 fn post() {
     let ctx = message_ctx();
-    block_on(api::post(&ctx, &Launch { missile: "Patriot" })).unwrap();
+    block_on(ctx.post(&Launch { missile: "Patriot" })).unwrap();
 }
 
 #[test]
 fn send() {
     let ctx = message_ctx();
-    let code: String = block_on(api::send(&ctx, &Launch { missile: "Patriot" })).unwrap();
+    let code: String = block_on(ctx.send(&Launch { missile: "Patriot" })).unwrap();
     assert!(!code.is_empty());
 }
 
 #[test]
 fn send_panic_becomes_an_error() {
     let ctx = message_ctx();
-    let err = block_on(api::send::<String>(
-        &ctx,
-        &Launch {
-            missile: "Tomahawk",
-        },
-    ))
+    let err = block_on(ctx.send::<String>(&Launch {
+        missile: "Tomahawk",
+    }))
     .unwrap_err();
     assert_eq!(err.to_string(), "send: panic: launch misfire: Tomahawk");
 }
@@ -90,15 +86,13 @@ fn send_panic_becomes_an_error() {
 fn publish_reaches_every_handler() {
     block_on(async {
         let ctx = message_ctx();
-        let code: String = api::send(&ctx, &Launch { missile: "Patriot" })
-            .await
-            .unwrap();
+        let code: String = ctx.send(&Launch { missile: "Patriot" }).await.unwrap();
         assert!(!code.is_empty());
         let tracked = MissileTracked::default();
-        api::publish(&ctx, &tracked).await.unwrap();
+        ctx.publish(&tracked).await.unwrap();
         assert_eq!(tracked.count.load(Ordering::SeqCst), 2);
         // Publishing what nobody handles is fine.
-        api::publish(&ctx, &42u8).await.unwrap();
+        ctx.publish(&42u8).await.unwrap();
     })
 }
 
@@ -106,12 +100,13 @@ fn publish_reaches_every_handler() {
 fn untyped_messages() {
     block_on(async {
         let ctx = message_ctx();
-        let code = api::send_message(&ctx, &Message::new(Launch { missile: "Patriot" }))
+        let code = ctx
+            .send_message(&Message::new(Launch { missile: "Patriot" }))
             .await
             .unwrap();
         assert!(code.get::<String>().is_some());
         let tracked = Message::new(MissileTracked::default());
-        api::publish_message(&ctx, &tracked).await.unwrap();
+        ctx.publish_message(&tracked).await.unwrap();
         assert_eq!(
             tracked
                 .get::<MissileTracked>()
@@ -120,7 +115,7 @@ fn untyped_messages() {
                 .load(Ordering::SeqCst),
             2
         );
-        let unit = api::send_message(&ctx, &tracked).await.unwrap();
+        let unit = ctx.send_message(&tracked).await.unwrap();
         assert!(unit.is::<()>(), "commands respond with ()");
     })
 }
@@ -160,14 +155,10 @@ struct CancelOrderFilter;
 impl CancelOrderFilter {}
 
 impl Filter for CancelOrderFilter {
-    fn next<'a>(
-        &'a self,
-        ctx: &'a HandleContext<'a>,
-        next: Next<'a>,
-    ) -> BoxFuture<'a, Result<Outcome, Error>> {
+    async fn next(&self, ctx: &HandleContext<'_>, next: Next<'_>) -> Result<Outcome, Error> {
         let cancel = ctx.callback.input::<CancelOrder>().expect("CancelOrder");
-        api::stash_put(ctx.composer, Order::new(cancel.order_id));
-        next.pipe()
+        ctx.composer.stash().put(Order::new(cancel.order_id));
+        next.pipe().await
     }
 }
 
@@ -195,30 +186,29 @@ fn stash_ctx() -> miruken::Context {
 #[test]
 fn stash_put_and_get() {
     let ctx = stash_ctx();
-    let order = api::stash_put(&ctx, Order::new(1));
-    assert!(Arc::ptr_eq(&order, &api::stash_get::<Order>(&ctx).unwrap()));
+    let order = ctx.stash().put(Order::new(1));
+    assert!(Arc::ptr_eq(&order, &ctx.stash().get::<Order>().unwrap()));
 }
 
 #[test]
 fn stash_get_or_put() {
     block_on(async {
         let ctx = stash_ctx();
-        let order = api::stash_get_or_put(&ctx, Order::new(1));
-        assert!(Arc::ptr_eq(
-            &order,
-            &api::stash_get_or_put(&ctx, Order::new(2))
-        ));
-        assert_eq!(api::stash_get::<Order>(&ctx).unwrap().id, 1);
+        let order = ctx.stash().get_or_put(Order::new(1));
+        assert!(Arc::ptr_eq(&order, &ctx.stash().get_or_put(Order::new(2))));
+        assert_eq!(ctx.stash().get::<Order>().unwrap().id, 1);
 
-        let made = api::stash_get_or_put_with(&ctx, || async { Ok(String::from("made")) })
+        let made = ctx
+            .stash()
+            .get_or_put_with(|| async { Ok(String::from("made")) })
             .await
             .unwrap();
         assert_eq!(*made, "made");
-        let again = api::stash_get_or_put_with::<String, _, _>(&ctx, || async {
-            unreachable!("already stashed")
-        })
-        .await
-        .unwrap();
+        let again = ctx
+            .stash()
+            .get_or_put_with::<String, _, _>(|| async { unreachable!("already stashed") })
+            .await
+            .unwrap();
         assert!(Arc::ptr_eq(&made, &again));
     })
 }
@@ -242,41 +232,38 @@ fn with_child_stash(
     ctx: &miruken::Context,
     f: impl Fn(&miruken::Composer) + Send + Sync + 'static,
 ) {
-    block_on(api::post(ctx, &InStash(Box::new(f)))).unwrap();
+    block_on(ctx.post(&InStash(Box::new(f)))).unwrap();
 }
 
 #[test]
 fn stash_drop() {
     let ctx = Setup::new().handler::<StashProbe>().build();
     with_child_stash(&ctx, |child| {
-        api::stash_put(child, Order::new(1));
-        assert!(api::stash_drop::<Order>(child));
-        assert!(api::stash_get::<Order>(child).is_none());
+        child.stash().put(Order::new(1));
+        assert!(child.stash().remove::<Order>());
+        assert!(child.stash().get::<Order>().is_none());
     });
 }
 
 #[test]
 fn stash_cascades_to_enclosing_stashes() {
     let ctx = Setup::new().handler::<StashProbe>().build();
-    let order = api::stash_put(&ctx, Order::new(1));
+    let order = ctx.stash().put(Order::new(1));
     with_child_stash(&ctx, move |child| {
-        assert!(Arc::ptr_eq(
-            &order,
-            &api::stash_get::<Order>(child).unwrap()
-        ));
+        assert!(Arc::ptr_eq(&order, &child.stash().get::<Order>().unwrap()));
     });
 }
 
 #[test]
 fn stash_hide() {
     let ctx = Setup::new().handler::<StashProbe>().build();
-    api::stash_put(&ctx, Order::new(1));
+    ctx.stash().put(Order::new(1));
     with_child_stash(&ctx, |child| {
-        api::stash_hide::<Order>(child);
-        assert!(api::stash_get::<Order>(child).is_none());
+        child.stash().hide::<Order>();
+        assert!(child.stash().get::<Order>().is_none());
     });
     assert!(
-        api::stash_get::<Order>(&ctx).is_some(),
+        ctx.stash().get::<Order>().is_some(),
         "hidden only inside the call"
     );
 }
@@ -285,7 +272,7 @@ fn stash_hide() {
 fn stash_values_are_provided() {
     block_on(async {
         let ctx = stash_ctx();
-        let order = api::stash_put(&ctx, Order::new(1));
+        let order = ctx.stash().put(Order::new(1));
         let provided = ctx.require::<Order>().await.unwrap();
         assert!(Arc::ptr_eq(&order, &provided));
     })
@@ -295,11 +282,11 @@ fn stash_values_are_provided() {
 fn stash_access_from_filter() {
     block_on(async {
         let ctx = stash_ctx();
-        let order: Arc<Order> = api::send(&ctx, &CancelOrder { order_id: 1 }).await.unwrap();
+        let order: Arc<Order> = ctx.send(&CancelOrder { order_id: 1 }).await.unwrap();
         assert_eq!(order.id, 1);
         assert_eq!(*order.status.lock().unwrap(), OrderStatus::Canceled);
         assert!(
-            api::stash_get::<Order>(&ctx).is_none(),
+            ctx.stash().get::<Order>().is_none(),
             "the call's stash is gone afterwards"
         );
     })
@@ -381,9 +368,10 @@ fn sequential_success() {
         let batch = api::SequentialBatch {
             requests: quotes(&["APPL", "MSFT", "GOOGL"]),
         };
-        let result: api::ScheduledResult = api::send(&ctx, &batch).await.unwrap();
+        let result: api::ScheduledResult = ctx.send(&batch).await.unwrap();
         assert_eq!(fold(&result.responses), ["APPL", "MSFT", "GOOGL"]);
-        let variadic = api::sequential(&ctx, quotes(&["APPL", "MSFT", "GOOGL"]))
+        let variadic = ctx
+            .sequential(quotes(&["APPL", "MSFT", "GOOGL"]))
             .await
             .unwrap();
         assert_eq!(fold(&variadic), ["APPL", "MSFT", "GOOGL"]);
@@ -394,9 +382,7 @@ fn sequential_success() {
 fn sequential_stops_at_first_failure() {
     block_on(async {
         let ctx = schedule_ctx();
-        let responses = api::sequential(&ctx, quotes(&["APPL", "EX", "EX"]))
-            .await
-            .unwrap();
+        let responses = ctx.sequential(quotes(&["APPL", "EX", "EX"])).await.unwrap();
         assert_eq!(fold(&responses), ["APPL", "stock exchange is down"]);
     })
 }
@@ -408,9 +394,10 @@ fn concurrent_success() {
         let batch = api::ConcurrentBatch {
             requests: quotes(&["APPL", "MSFT", "GOOGL"]),
         };
-        let result: api::ScheduledResult = api::send(&ctx, &batch).await.unwrap();
+        let result: api::ScheduledResult = ctx.send(&batch).await.unwrap();
         assert_eq!(fold(&result.responses), ["APPL", "MSFT", "GOOGL"]);
-        let variadic = api::concurrent(&ctx, quotes(&["APPL", "MSFT", "GOOGL"]))
+        let variadic = ctx
+            .concurrent(quotes(&["APPL", "MSFT", "GOOGL"]))
             .await
             .unwrap();
         assert_eq!(fold(&variadic), ["APPL", "MSFT", "GOOGL"]);
@@ -421,13 +408,12 @@ fn concurrent_success() {
 fn concurrent_reports_every_failure() {
     block_on(async {
         let ctx = schedule_ctx();
-        let single = api::concurrent(&ctx, quotes(&["APPL", "EX", "GOOGL"]))
+        let single = ctx
+            .concurrent(quotes(&["APPL", "EX", "GOOGL"]))
             .await
             .unwrap();
         assert_eq!(fold(&single), ["APPL", "stock exchange is down", "GOOGL"]);
-        let multiple = api::concurrent(&ctx, quotes(&["APPL", "EX", "EX"]))
-            .await
-            .unwrap();
+        let multiple = ctx.concurrent(quotes(&["APPL", "EX", "EX"])).await.unwrap();
         assert_eq!(
             fold(&multiple),
             ["APPL", "stock exchange is down", "stock exchange is down"]
@@ -440,7 +426,8 @@ fn published_messages_reach_every_handler() {
     block_on(async {
         let ctx = message_ctx();
         let tracked = Message::new(MissileTracked::default());
-        let responses = api::concurrent(&ctx, [Message::new(api::Published(tracked.clone()))])
+        let responses = ctx
+            .concurrent([Message::new(api::Published(tracked.clone()))])
             .await
             .unwrap();
         assert!(responses[0].is_ok());
@@ -497,7 +484,8 @@ fn route_requests() {
         let ctx = route_ctx();
         let trash = ctx.require::<Trash>().await.unwrap();
         let get_quote = GetStockQuote { symbol: "GOOGL" };
-        let reply = api::send_routed(&ctx, &api::route_to(get_quote.clone(), "trash"))
+        let reply = ctx
+            .send_routed(&Routed::new(get_quote.clone(), "trash"))
             .await
             .unwrap()
             .await
@@ -518,9 +506,7 @@ fn route_without_response() {
             symbol: "EX",
             shares: 10,
         };
-        api::post(&ctx, &api::route_to(sell.clone(), "trash"))
-            .await
-            .unwrap();
+        ctx.post(&Routed::new(sell.clone(), "trash")).await.unwrap();
         assert_eq!(trash.items()[0].get::<SellStock>(), Some(&sell));
     })
 }
@@ -529,14 +515,15 @@ fn route_without_response() {
 fn route_pass_through() {
     block_on(async {
         let ctx = route_ctx();
-        let reply = api::send_routed(
-            &ctx,
-            &api::route_to(GetStockQuote { symbol: "GOOGL" }, "pass-through"),
-        )
-        .await
-        .unwrap()
-        .await
-        .unwrap();
+        let reply = ctx
+            .send_routed(&Routed::new(
+                GetStockQuote { symbol: "GOOGL" },
+                "pass-through",
+            ))
+            .await
+            .unwrap()
+            .await
+            .unwrap();
         let quote = reply.get::<StockQuote>().unwrap();
         assert_eq!(quote.symbol, "GOOGL");
         assert!(quote.value > 0.0);
@@ -547,9 +534,9 @@ fn route_pass_through() {
 fn route_unrecognized() {
     block_on(async {
         let ctx = route_ctx();
-        let routed = api::route_to(GetStockQuote { symbol: "GOOGL" }, "NoWhere");
+        let routed = Routed::new(GetStockQuote { symbol: "GOOGL" }, "NoWhere");
         assert!(matches!(
-            api::send_routed(&ctx, &routed).await,
+            ctx.send_routed(&routed).await,
             Err(Error::NotHandled { .. })
         ));
     })
@@ -557,9 +544,9 @@ fn route_unrecognized() {
 
 #[test]
 fn route_scheme_parsing() {
-    assert_eq!(api::route_to((), "http://host/api").scheme(), "http");
-    assert_eq!(api::route_to((), "trash").scheme(), "trash");
-    assert!(Routes::schemes(["HTTP", "https"]).satisfies(&api::route_to((), "http://x")));
+    assert_eq!(Routed::new((), "http://host/api").scheme(), "http");
+    assert_eq!(Routed::new((), "trash").scheme(), "trash");
+    assert!(Routes::schemes(["HTTP", "https"]).satisfies(&Routed::new((), "http://x")));
 }
 
 #[test]
@@ -570,13 +557,13 @@ fn route_batch_requests() {
         let get_quote = GetStockQuote { symbol: "GOOGL" };
         let pending = ctx
             .batch(|batch| {
-                let routed = api::route_to(get_quote.clone(), "trash");
-                async move { api::send_routed(&batch, &routed).await.unwrap() }
+                let routed = Routed::new(get_quote.clone(), "trash");
+                async move { batch.send_routed(&routed).await.unwrap() }
             })
             .await
             .unwrap();
         let err = pending.await.unwrap_err();
-        assert_eq!(err.to_string(), api::MISSING_RESPONSE);
+        assert!(matches!(err, Error::MissingResponse), "{err:?}");
 
         // The trash received one ConcurrentBatch holding the routed request.
         let items = trash.items();
@@ -593,18 +580,20 @@ fn route_batch_pass_through() {
         let ctx = route_ctx();
         let (googl, appl): (Deferred<Instance>, Deferred<Instance>) = ctx
             .batch(|batch| async move {
-                let a = api::send_routed(
-                    &batch,
-                    &api::route_to(GetStockQuote { symbol: "GOOGL" }, "pass-through"),
-                )
-                .await
-                .unwrap();
-                let b = api::send_routed(
-                    &batch,
-                    &api::route_to(GetStockQuote { symbol: "APPL" }, "pass-through"),
-                )
-                .await
-                .unwrap();
+                let a = batch
+                    .send_routed(&Routed::new(
+                        GetStockQuote { symbol: "GOOGL" },
+                        "pass-through",
+                    ))
+                    .await
+                    .unwrap();
+                let b = batch
+                    .send_routed(&Routed::new(
+                        GetStockQuote { symbol: "APPL" },
+                        "pass-through",
+                    ))
+                    .await
+                    .unwrap();
                 (a, b)
             })
             .await
@@ -626,18 +615,17 @@ fn route_batch_reports_individual_failures() {
         let ctx = route_ctx();
         let (ok, bad) = ctx
             .batch(|batch| async move {
-                let ok = api::send_routed(
-                    &batch,
-                    &api::route_to(GetStockQuote { symbol: "MSFT" }, "pass-through"),
-                )
-                .await
-                .unwrap();
-                let bad = api::send_routed(
-                    &batch,
-                    &api::route_to(GetStockQuote { symbol: "EX" }, "pass-through"),
-                )
-                .await
-                .unwrap();
+                let ok = batch
+                    .send_routed(&Routed::new(
+                        GetStockQuote { symbol: "MSFT" },
+                        "pass-through",
+                    ))
+                    .await
+                    .unwrap();
+                let bad = batch
+                    .send_routed(&Routed::new(GetStockQuote { symbol: "EX" }, "pass-through"))
+                    .await
+                    .unwrap();
                 (ok, bad)
             })
             .await

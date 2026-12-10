@@ -9,6 +9,7 @@ use std::hash::{Hash, Hasher};
 /// string from a `key:"..."` tag). Rust has no runtime reflection, so types are keyed
 /// by [`TypeId`] (which also works for trait objects such as `dyn Logging`).
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum Key {
     /// A concrete or trait-object type.
     Type { id: TypeId, name: &'static str },

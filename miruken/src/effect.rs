@@ -1,4 +1,6 @@
 use std::any::Any;
+use std::fmt;
+use std::future::Future;
 use std::sync::Arc;
 
 use crate::{BoxFuture, Composer, Error, HandleContext};
@@ -12,7 +14,7 @@ use crate::{BoxFuture, Composer, Error, HandleContext};
 ///
 /// ```
 /// use std::sync::{Mutex, PoisonError};
-/// use miruken::{BoxFuture, Effect, Error, HandleContext};
+/// use miruken::{Effect, Error, HandleContext};
 ///
 /// struct SendEmail { to: String }
 ///
@@ -20,18 +22,36 @@ use crate::{BoxFuture, Composer, Error, HandleContext};
 /// struct Outbox(Mutex<Vec<String>>);
 ///
 /// impl Effect for SendEmail {
-///     fn apply<'a>(&'a self, ctx: &'a HandleContext<'a>) -> BoxFuture<'a, Result<(), Error>> {
-///         Box::pin(async move {
-///             let outbox = ctx.composer.require::<Outbox>().await?;
-///             outbox.0.lock().unwrap_or_else(PoisonError::into_inner).push(self.to.clone());
-///             Ok(())
-///         })
+///     async fn apply(&self, ctx: &HandleContext<'_>) -> Result<(), Error> {
+///         let outbox = ctx.composer.require::<Outbox>().await?;
+///         outbox.0.lock().unwrap_or_else(PoisonError::into_inner).push(self.to.clone());
+///         Ok(())
 ///     }
 /// }
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub trait Effect: Send + Sync + 'static {
-    fn apply<'a>(&'a self, ctx: &'a HandleContext<'a>) -> BoxFuture<'a, Result<(), Error>>;
+    fn apply(&self, ctx: &HandleContext<'_>) -> impl Future<Output = Result<(), Error>> + Send;
+}
+
+/// The object-safe form of [`Effect`] that [`Effects`] stores.
+trait DynEffect: Send + Sync {
+    fn dyn_apply<'a>(&'a self, ctx: &'a HandleContext<'a>) -> BoxFuture<'a, Result<(), Error>>;
+}
+
+impl<E: Effect> DynEffect for E {
+    fn dyn_apply<'a>(&'a self, ctx: &'a HandleContext<'a>) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(self.apply(ctx))
+    }
+}
+
+/// The effects returned with a handler result, applied by generated code.
+pub struct EffectList(Vec<Box<dyn DynEffect>>);
+
+impl fmt::Debug for EffectList {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "EffectList({} effects)", self.0.len())
+    }
 }
 
 /// A handler result plus [`Effect`]s to apply once the handler succeeded (Go's
@@ -54,7 +74,16 @@ pub trait Effect: Send + Sync + 'static {
 #[must_use = "effects only run when returned from a handler method"]
 pub struct Effects<T = ()> {
     value: T,
-    effects: Vec<Box<dyn Effect>>,
+    effects: Vec<Box<dyn DynEffect>>,
+}
+
+impl<T: fmt::Debug> fmt::Debug for Effects<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Effects")
+            .field("value", &self.value)
+            .field("effects", &self.effects.len())
+            .finish()
+    }
 }
 
 impl<T> Effects<T> {
@@ -95,8 +124,8 @@ impl<T> Effects<T> {
     }
 
     /// The result and the effects to apply (used by generated code).
-    pub fn into_parts(self) -> (T, Vec<Box<dyn Effect>>) {
-        (self.value, self.effects)
+    pub fn into_parts(self) -> (T, EffectList) {
+        (self.value, EffectList(self.effects))
     }
 }
 
@@ -115,12 +144,9 @@ impl Default for Effects<()> {
 
 /// Applies `effects` in order; failures become hard errors so a cascade that is not
 /// handled fails the callback instead of making its handler look unmatched.
-pub(crate) async fn apply(
-    ctx: &HandleContext<'_>,
-    effects: &[Box<dyn Effect>],
-) -> Result<(), Error> {
-    for effect in effects {
-        effect.apply(ctx).await.map_err(|e| {
+pub(crate) async fn apply(ctx: &HandleContext<'_>, effects: &EffectList) -> Result<(), Error> {
+    for effect in &effects.0 {
+        effect.dyn_apply(ctx).await.map_err(|e| {
             if e.is_soft() {
                 Error::Failed(Arc::new(e))
             } else {
@@ -157,6 +183,7 @@ impl<C: Any + Send + Sync> Cascaded for Message<C> {
 /// The standard [`Effect`] for sending follow-up commands (Go's `miruken.Cascade` /
 /// `cascade.Handle`), through the composer that handled the original callback.
 #[derive(Default)]
+#[must_use]
 pub struct Cascade {
     messages: Vec<Box<dyn Cascaded>>,
     greedy: bool,
@@ -187,12 +214,19 @@ impl Cascade {
 }
 
 impl Effect for Cascade {
-    fn apply<'a>(&'a self, ctx: &'a HandleContext<'a>) -> BoxFuture<'a, Result<(), Error>> {
-        Box::pin(async move {
-            for message in &self.messages {
-                message.send(ctx.composer, self.greedy).await?;
-            }
-            Ok(())
-        })
+    async fn apply(&self, ctx: &HandleContext<'_>) -> Result<(), Error> {
+        for message in &self.messages {
+            message.send(ctx.composer, self.greedy).await?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for Cascade {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Cascade")
+            .field("messages", &self.messages.len())
+            .field("greedy", &self.greedy)
+            .finish()
     }
 }

@@ -74,7 +74,7 @@
 //! context and [`Context::child`] creates nested ones (for example per request), which
 //! can also hold per-request values via [`Context::store`]. A `single` that depends,
 //! directly or through transients, on a scoped or stored value fails with
-//! [`Error::Invalid`] instead of silently capturing it. Ending or dropping a context
+//! [`Error::Captive`] instead of silently capturing it. Ending or dropping a context
 //! releases its instances; ending also ends its descendants.
 //!
 //! # Attribute reference
@@ -89,7 +89,7 @@
 //! - `#[provides(any, ..)]` — an open provider: first parameter `key: &Key`, returns
 //!   [`Instance`] or `Vec<Instance>` (optionally in `Option` / `Result`) and is offered
 //!   every key. `single` / `scoped` cache per requested key. Returning an instance of
-//!   another type than requested fails with [`Error::Invalid`].
+//!   another type than requested fails with [`Error::TypeMismatch`].
 //! - `#[maps]`, `#[maps(key = "format")]` — first parameter `&Src` is the source, the
 //!   return value the target ([`Composer::map`], [`Composer::map_to`])
 //! - `#[creates]` — returns a new instance ([`Composer::create`])
@@ -118,6 +118,7 @@
 
 // Library code reports failures with `?` / pattern matching; `unwrap`/`expect` are for tests.
 #![warn(clippy::unwrap_used, clippy::expect_used)]
+#![warn(missing_debug_implementations)]
 
 // Lets the crate use its own `#[handler]` macro (which emits `::miruken::..` paths).
 extern crate self as miruken;
@@ -145,7 +146,7 @@ pub use callback::{Callback, Outcome};
 pub use composer::{Composer, Handler, PolicyCall};
 pub use context::Context;
 pub use dependency::{DepSpec, Dependency, Lazy, Resolver};
-pub use effect::{Cascade, Effect, Effects};
+pub use effect::{Cascade, Effect, EffectList, Effects};
 pub use error::{Error, HandleResult};
 pub use filter::{Filter, FilterSpec, HandleContext, Next};
 pub use instance::Instance;
@@ -156,11 +157,27 @@ pub use setup::{Feature, Setup};
 
 pub use miruken_macros::handler;
 
+// Compile-time guarantees: these travel across `.await` points and threads.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Composer>();
+    assert_send_sync::<Context>();
+    assert_send_sync::<Instance>();
+    assert_send_sync::<Error>();
+    assert_send_sync::<HandleResult>();
+    assert_send_sync::<Key>();
+    assert_send_sync::<Binding>();
+    assert_send_sync::<HandlerDescriptor>();
+    assert_send_sync::<FilterSpec>();
+    assert_send_sync::<api::Message>();
+};
+
 #[doc(hidden)]
 pub mod __private {
     #[cfg(feature = "discover")]
     pub use inventory;
 
+    #[derive(Debug)]
     pub struct Registration {
         pub type_id: fn() -> std::any::TypeId,
         pub describe: fn() -> crate::HandlerDescriptor,
@@ -194,7 +211,7 @@ pub mod __private {
     /// Applies a handler's returned effects (generated code, after a handled result).
     pub async fn apply_effects(
         inv: crate::Invocation<'_>,
-        effects: Vec<Box<dyn crate::Effect>>,
+        effects: crate::effect::EffectList,
     ) -> Result<(), crate::Error> {
         crate::effect::apply(&inv.context(), &effects).await
     }

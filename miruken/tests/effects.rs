@@ -9,9 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use common::*;
-use miruken::{
-    block_on, handler, BoxFuture, Cascade, Effect, Effects, Error, HandleContext, Setup,
-};
+use miruken::{block_on, handler, Cascade, Effect, Effects, Error, HandleContext, Setup};
 
 // --- the Go cascade test: reservations and seat inventory --------------------------------
 
@@ -246,16 +244,14 @@ struct SendEmail {
 }
 
 impl Effect for SendEmail {
-    fn apply<'a>(&'a self, ctx: &'a HandleContext<'a>) -> BoxFuture<'a, Result<(), Error>> {
-        Box::pin(async move {
-            let outbox = ctx.composer.require::<Outbox>().await?;
-            outbox
-                .0
-                .lock()
-                .unwrap()
-                .push(format!("{} (from {})", self.to, ctx.binding.name()));
-            Ok(())
-        })
+    async fn apply(&self, ctx: &HandleContext<'_>) -> Result<(), Error> {
+        let outbox = ctx.composer.require::<Outbox>().await?;
+        outbox
+            .0
+            .lock()
+            .unwrap()
+            .push(format!("{} (from {})", self.to, ctx.binding.name()));
+        Ok(())
     }
 }
 

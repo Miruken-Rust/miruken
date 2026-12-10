@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use miruken::{block_on, handler, Batcher, BoxFuture, Composer, Deferred, Error, Fulfill, Setup};
+use miruken::{block_on, handler, Batcher, Composer, Deferred, Error, Fulfill, Setup};
 
 struct SendEmail(&'static str);
 
@@ -92,22 +92,20 @@ impl EmailBatcher {
 
 impl Batcher for EmailBatcher {
     /// Go: `CompleteBatch(composer)`: settle the promises and send one aggregate.
-    fn complete<'a>(&'a self, composer: &'a Composer) -> BoxFuture<'a, Result<(), Error>> {
-        Box::pin(async move {
-            let mut failed = None;
-            for (fulfill, outcome) in std::mem::take(&mut *self.confirms.lock().unwrap()) {
-                match outcome {
-                    Ok(value) => fulfill.resolve(value),
-                    Err(e) => {
-                        failed.get_or_insert_with(|| e.clone());
-                        fulfill.reject(Error::Invalid(e));
-                    }
+    async fn complete(&self, composer: &Composer) -> Result<(), Error> {
+        let mut failed = None;
+        for (fulfill, outcome) in std::mem::take(&mut *self.confirms.lock().unwrap()) {
+            match outcome {
+                Ok(value) => fulfill.resolve(value),
+                Err(e) => {
+                    failed.get_or_insert_with(|| e.clone());
+                    fulfill.reject(Error::Invalid(e));
                 }
             }
-            let messages = std::mem::take(&mut *self.messages.lock().unwrap());
-            composer.command(&DeliverEmails(messages)).await?;
-            failed.map_or(Ok(()), |e| Err(Error::Invalid(e)))
-        })
+        }
+        let messages = std::mem::take(&mut *self.messages.lock().unwrap());
+        composer.command(&DeliverEmails(messages)).await?;
+        failed.map_or(Ok(()), |e| Err(Error::Invalid(e)))
     }
 }
 
@@ -187,7 +185,8 @@ fn batched_results_settle_on_completion() {
 
         let pending = ctx
             .batch(|batch| async move {
-                let pending: Deferred<String> = batch.request(&ConfirmSend("hello")).await.unwrap();
+                let mut pending: Deferred<String> =
+                    batch.request(&ConfirmSend("hello")).await.unwrap();
                 assert!(!pending.is_settled());
                 pending
             })

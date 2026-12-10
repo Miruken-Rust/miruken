@@ -4,16 +4,14 @@ use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-use crate::rt::SingleCell;
-use crate::{
-    BoxFuture, Callback, Composer, DepSpec, Dependency, Error, HandleResult, Instance, Key, Outcome,
-};
+use crate::rt::InstanceCell;
+use crate::{Callback, Composer, DepSpec, Dependency, Error, HandleResult, Instance, Key, Outcome};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-type ScopedCache = HashMap<(usize, Key), Arc<SingleCell<Outcome>>>;
+type ScopedCache = HashMap<(usize, Key), InstanceCell>;
 
 /// The state behind one [`Context`]: `scoped` instances and stored values.
 pub(crate) struct Scope {
@@ -57,10 +55,10 @@ impl Scope {
     }
 
     /// The cache cell for a scoped binding in this scope.
-    pub(crate) fn cell(&self, binding: usize, key: &Key) -> Arc<SingleCell<Outcome>> {
+    pub(crate) fn cell(&self, binding: usize, key: &Key) -> InstanceCell {
         lock(&self.cache)
             .entry((binding, key.clone()))
-            .or_insert_with(|| Arc::new(SingleCell::new()))
+            .or_default()
             .clone()
     }
 
@@ -93,7 +91,7 @@ impl Scope {
 
     /// Offers values stored in this scope and its ancestors (nearest first).
     pub(crate) fn provide_stored(&self, cb: &mut Callback<'_>, greedy: bool) -> HandleResult {
-        let mut result = HandleResult::not_handled();
+        let mut result = HandleResult::NotHandled;
         if cb.name_constraint().is_some() {
             return result;
         }
@@ -109,7 +107,7 @@ impl Scope {
                     return result;
                 }
                 if cb.receive(Outcome::Value(instance)) {
-                    result = result.or(HandleResult::handled());
+                    result = result.or(HandleResult::Handled);
                 }
             }
             scope = s.parent.as_deref();
@@ -227,9 +225,9 @@ impl fmt::Debug for Context {
 
 /// Injects the context the callback is being handled in, e.g. to create a child.
 impl Dependency for Context {
-    fn resolve<'a>(composer: &'a Composer, _: &'a DepSpec) -> BoxFuture<'a, Result<Self, Error>> {
-        Box::pin(std::future::ready(Ok(Context {
+    async fn resolve(composer: &Composer, _: &DepSpec) -> Result<Self, Error> {
+        Ok(Context {
             composer: composer.detached(),
-        })))
+        })
     }
 }

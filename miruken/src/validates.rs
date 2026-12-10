@@ -44,12 +44,13 @@ use std::fmt;
 use std::sync::{Mutex, MutexGuard};
 
 use crate::{
-    BoxFuture, Callback, Composer, Error, Filter, FilterSpec, HandleContext, Handles, Key, Next,
+    Callback, Composer, Error, Filter, FilterSpec, HandleContext, Handles, Key, Next,
     Outcome as BindingOutcome, Policy, PolicyRef, Variance,
 };
 
 /// The validation policy (Go's `validates.It`): contravariant on the validated
 /// source; every matching validator runs. Methods: `#[validates]`.
+#[derive(Debug)]
 pub struct Validates;
 
 impl Policy for Validates {
@@ -64,6 +65,7 @@ pub const FILTER_ORDER: i32 = 1_000;
 
 /// The validation in progress, given to `#[validates]` methods as a `&Validation`
 /// parameter (Go passes the `*validates.It` callback).
+#[derive(Debug)]
 pub struct Validation {
     groups: Vec<Cow<'static, str>>,
     outcome: Mutex<Outcome>,
@@ -331,6 +333,7 @@ impl Composer {
 /// Validates each command before its handler runs and, optionally, the result after
 /// (Go's `validates.Required` installed by `validates.Feature(..)`). Invalid input
 /// fails with [`Error::Validation`] and the handler is not called.
+#[derive(Debug)]
 pub struct Required {
     output: bool,
 }
@@ -359,26 +362,20 @@ impl Filter for Required {
         FILTER_ORDER
     }
 
-    fn next<'a>(
-        &'a self,
-        ctx: &'a HandleContext<'a>,
-        next: Next<'a>,
-    ) -> BoxFuture<'a, Result<BindingOutcome, Error>> {
-        Box::pin(async move {
-            let cb = ctx.callback;
-            let Some(input) = cb.input_any().filter(|_| cb.policy().is::<Handles>()) else {
-                return next.pipe().await;
-            };
-            check(run(ctx.composer, cb.key().clone(), input, Vec::new()).await?)?;
-            let out = next.pipe().await?;
-            if self.output {
-                if let BindingOutcome::Value(result) = &out {
-                    if let Some(value) = result.value_any() {
-                        check(run(ctx.composer, result.key(), value, Vec::new()).await?)?;
-                    }
+    async fn next(&self, ctx: &HandleContext<'_>, next: Next<'_>) -> Result<BindingOutcome, Error> {
+        let cb = ctx.callback;
+        let Some(input) = cb.input_any().filter(|_| cb.policy().is::<Handles>()) else {
+            return next.pipe().await;
+        };
+        check(run(ctx.composer, cb.key().clone(), input, Vec::new()).await?)?;
+        let out = next.pipe().await?;
+        if self.output {
+            if let BindingOutcome::Value(result) = &out {
+                if let Some(value) = result.value_any() {
+                    check(run(ctx.composer, result.key(), value, Vec::new()).await?)?;
                 }
             }
-            Ok(out)
-        })
+        }
+        Ok(out)
     }
 }

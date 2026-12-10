@@ -40,7 +40,7 @@ impl Config {
 }
 
 let ctx = Setup::new().handler::<Greeter>().handler::<Config>().build();
-let reply: String = block_on(ctx.request(&Greet("World".into()))).unwrap();
+let reply: String = block_on(ctx.request(&Greet("World".into())))?;
 assert_eq!(reply, "Hello World");
 ```
 
@@ -70,6 +70,7 @@ There are 134 integration tests and 6 doctests. Clippy (`--all-targets`) and rus
 ```
 miruken-rs/
 ├── Cargo.toml              workspace (resolver 2, edition 2021)
+├── TASKS.md                remaining work as self-contained tasks (≤30 min each)
 ├── miruken/                the library
 │   ├── src/
 │   │   ├── lib.rs          crate docs, re-exports, __private helpers for generated code
@@ -90,16 +91,22 @@ miruken-rs/
 │   │   │   ├── mod.rs      Message, post/send/publish, Feature, Panicked
 │   │   │   ├── stash.rs    per-call stash
 │   │   │   ├── schedule.rs Concurrent/SequentialBatch, Published, Scheduler
-│   │   │   ├── route.rs    Routed, route_to, Routes filter, pass-through, batch router
+│   │   │   ├── route.rs    Routed, Routes filter, pass-through, batch router
 │   │   │   └── json.rs     Json, TypeRegistry, Feature, surrogates (json feature)
 │   │   ├── error.rs        Error, HandleResult
-│   │   └── rt.rs           BoxFuture, block_on, SingleCell (async once-lock)
+│   │   └── rt.rs           re-exports of futures' BoxFuture/block_on; the single/scoped instance cell
 │   └── tests/              one file per feature area (see "Tests")
 └── miruken-macros/         the #[handler] proc-macro (syn 2 / quote)
 ```
 
-Dependencies: `miruken-macros`; `inventory` (optional, default `discover` feature); `serde` and
-`serde_json` with `preserve_order` (optional, default `json` feature). There is no async runtime dependency.
+Dependencies:
+- `miruken-macros`;
+- `futures` (without default features; `std` and `executor`), for `BoxFuture`, `block_on`, `join_all`,
+  panic catching, an async mutex and one-shot channels;
+- `inventory` (optional, default `discover` feature);
+- `serde` and `serde_json` with `preserve_order` (optional, default `json` feature).
+
+There is no dependency on a particular async runtime.
 
 ```bash
 cargo test
@@ -192,9 +199,11 @@ the `Composer`. That stack travels across `.await` points and uses no thread-loc
 ```rust
 impl Filter for LogFilter {
     fn order(&self) -> i32 { 1 }  // lower = outermost
-    fn next<'a>(&'a self, ctx: &'a HandleContext<'a>, next: Next<'a>)
-        -> BoxFuture<'a, Result<Outcome, Error>> {
-        Box::pin(async move { /* before */ let out = next.pipe().await; /* after */ out })
+    async fn next(&self, ctx: &HandleContext<'_>, next: Next<'_>) -> Result<Outcome, Error> {
+        // before
+        let out = next.pipe().await;
+        // after
+        out
     }
 }
 ```
@@ -206,7 +215,7 @@ impl Filter for LogFilter {
   (`Setup::filter::<F>()`).
 - `order = N` overrides `Filter::order`.
 - `#[skip_filters]` drops every filter that isn't `required`.
-- `next.abort()` treats the call as not handled.
+- `return next.abort();` treats the call as not handled.
 - Filters apply to every policy except `Provides`.
 
 ### Async
@@ -216,8 +225,9 @@ The core is async and doesn't depend on any particular runtime. Any handler, pro
 
 - **Using the results:** every `Composer` operation returns a `Send` future. Await it from tokio,
   async-std, smol and so on, or call `miruken::block_on` from synchronous code.
-- **Extension points:** `Filter`, `Dependency`, `Resolver`, `Effect`, `Batcher` and raw `Handler` impls
-  return `BoxFuture`.
+- **Extension points:** `Filter`, `Dependency`, `Resolver`, `Effect`, `Batcher` and raw `Handler` are
+  implemented with plain `async fn`s. The library boxes them internally, through private object-safe
+  twins, where it needs trait objects.
 - **Messages:** they must be `Send + Sync`, because handlers can hold them across `.await`.
 - **Singles under concurrency:** a `single` is built once even when requested concurrently. Other callers
   wait asynchronously. If construction is cancelled or fails, the next caller retries.
@@ -237,7 +247,7 @@ request.end();                                     // or drop it: releases scope
 - Lifestyles are transient (the default), `scoped` (one per `Context`), and `single` (one per application).
   `single` and `scoped` together is a compile error.
 - **Captive dependencies are rejected.** A `single` that depends on a scoped instance or a stored value,
-  even indirectly through a transient, fails with `Error::Invalid` naming both types.
+  even indirectly through a transient, fails with `Error::Captive` naming both types.
 - Ending a context ends its descendants, and later calls on them fail. A child created from an ended
   context starts ended.
 
@@ -254,7 +264,7 @@ fn settings(&self, key: &Key) -> Option<Instance> {
 - An open provider can return `Instance` or `Vec<Instance>`, optionally wrapped in `Option` or `Result`.
 - `single` and `scoped` cache one instance **per requested key**, which is Go's `singleCovar` behaviour.
 - If the returned instance has a different type from the one requested, the call fails with
-  `Error::Invalid` naming the method and both types.
+  `Error::TypeMismatch` naming the method and both types.
 - Open providers never answer for their own handler type, and they are skipped while they are being
   constructed. A dependency loop that only appears because an open provider was being *tried* counts as
   "not handled". A genuine cycle is still reported.
@@ -279,7 +289,8 @@ ctx.policy::<Validates>().command_all(&order).await?;
 
 - A method whose shape doesn't fit its policy's variance is a **compile-time** error. The error comes from
   a const assertion and points at `#[handler]`.
-- A call that doesn't fit the policy, such as `command` on `Maps`, fails at runtime with `Error::Invalid`.
+- A call that doesn't fit the policy, such as `command` on `Maps`, fails at runtime with
+  `Error::WrongVariance`.
 - Built-in policies:
   - `Maps`: `ctx.map::<Dto>(&entity)`, `ctx.map_to::<String>(&entity, "application/json")`.
   - `Creates`: `ctx.create::<Foo>()`, which always builds a fresh instance and isn't used for injection.
@@ -359,30 +370,35 @@ Setup::new()....filter_spec(validates::filter()).build();            // or filte
 ```rust
 let ctx = Setup::new().install(api::Feature).handler::<Quotes>().build();
 
-let quote: Quote = api::send(&ctx, &GetQuote("MSFT")).await?;  // Go's api.Send
-api::post(&ctx, &Launch { .. }).await?;                         // api.Post
-api::publish(&ctx, &MissileTracked { .. }).await?;              // api.Publish (nobody listening is fine)
+let quote: Quote = ctx.send(&GetQuote("MSFT")).await?;  // Go's api.Send
+ctx.post(&Launch { .. }).await?;                         // api.Post
+ctx.publish(&MissileTracked { .. }).await?;              // api.Publish (nobody listening is fine)
 
 // Untyped messages and batches (Go's []any + either results)
-let responses = api::concurrent(&ctx, [Message::new(GetQuote("A")), Message::new(GetQuote("B"))]).await?;
-let responses = api::sequential(&ctx, requests).await?;         // stops after the first failure
+let responses = ctx.concurrent([Message::new(GetQuote("A")), Message::new(GetQuote("B"))]).await?;
+let responses = ctx.sequential(requests).await?;         // stops after the first failure
 // each response: Result<Instance, Error>; responses[0]?.get::<Quote>()
+
+ctx.stash().put(Order::new(1));                           // the nearest stash
+let reply = ctx.send_routed(&Routed::new(GetQuote("A"), "pass-through")).await?.await?;
 ```
 
-- `post`, `send` and `publish` give each call a fresh **stash** and turn handler panics into errors such as
+- These are methods on `Composer` (and so on `Context`). Unlike the core `command`/`request`, `post`, `send`
+  and `publish` give each call a fresh **stash** and turn handler panics into errors such as
   `send: panic: launch misfire`. `Setup::install(api::Feature)` registers the scheduler and the
   pass-through router; `Feature` is a small trait for reusable setup bundles.
-- **Stash:** `api::stash_put/get/get_or_put/get_or_put_with/hide/drop`. Values stashed during a call, for
+- **Stash:** `ctx.stash()` returns a handle with `put/put_shared/get/get_or_put/get_or_put_with/hide/remove`.
+  Values stashed during a call, for
   example by a filter, are visible to that call's handlers and are **injected as dependencies**. Lookups
   fall back to enclosing stashes and then to the `Context`, which acts as the root stash.
 - **Scheduling:** `ConcurrentBatch`, `SequentialBatch` and `Published` messages are run by the
   `Scheduler`. Concurrent requests are interleaved on the current task, so no executor is needed.
-- **Routing:** `api::route_to(msg, "trash")` wraps a message in a `Routed`. Handlers declare their schemes
+- **Routing:** `Routed::new(msg, "trash")` wraps a message for a route. Handlers declare their schemes
   with the always-required `Routes` filter. `"pass-through"` sends the message back into the same handler
-  graph. Sending a `Routed` answers with a `Deferred<Instance>`; use `api::send_routed` and then await it.
+  graph. Sending a `Routed` answers with a `Deferred<Instance>`; use `ctx.send_routed(..)` and then await it.
 - **Routing inside a batch:** routed messages are grouped per route and sent as one `ConcurrentBatch` each
   when the batch completes. Each `Deferred` then settles with its own response or error. A route that gives
-  no per-message responses settles them with `missing batch response`.
+  no per-message responses settles them with `Error::MissingResponse`.
 - `HandleContext::greedy` tells filters whether the message is being published.
 
 ### JSON (`api::json`, `json` feature)
@@ -450,7 +466,8 @@ let late: Instance = Json::new(&ctx).decode_slice_any(bytes).await?;  // type fr
 | govalidator / play-validator adapters | not ported | `validator`/`garde` crates weren't available offline |
 | Rooted scopes; adding handlers to a child context | not ported; child contexts can only store values | |
 | Constraints in general | `named` (callback-required) and `group` (binding-required) | covers the tested uses |
-| `api.Send` returns a value *or* a promise | `api::send` is async; routed sends return `Deferred<Instance>` | Rust has no transparent promises |
+| `api.Send(h, msg)` returns a value *or* a promise | `ctx.send(&msg)` is async; routed sends return `Deferred<Instance>` | Rust has no transparent promises |
+| `api.Post/Send/Publish(handler, ..)`, `api.StashPut(handler, ..)` free functions | methods: `ctx.post(..)`, `ctx.stash().put(..)` | methods are discoverable on the type |
 | `either.Monad[error, any]` results | `Result<Instance, Error>` (`api::Response`) | native `Result` |
 | Stash added as a front handler (`AddHandlers`) | stash chain carried on the `Composer`; the `Context` is the root stash | no composite handlers in the port |
 | `BatchAsync` results include `RouteReply` lists | batch returns the closure's value | |
@@ -471,6 +488,9 @@ let late: Instance = Json::new(&ctx).decode_slice_any(bytes).await?;  // type fr
 - Transient open providers registered by type may be constructed just to answer "not mine". Register them
   as instances or as `single`.
 - Open providers and custom-policy values are type-checked at runtime, not at compile time.
+- The macro recognizes return shapes (`Option`, `Result`, `Effects`, ..) from how the type is written, so a
+  type alias over one of them is treated as a plain value. A trait-based approach would need
+  specialization, which stable Rust does not have. Spell the wrapper out.
 - Not tested under tokio, because it wasn't available offline. The core only requires `Send` futures and
   was tested with `block_on`, real threads and manual polling.
 
@@ -514,6 +534,10 @@ Fix formatting with `cargo fmt --all`. `git commit --no-verify` skips the hook.
 
 ### Conventions
 
+- **Formatting follows rustfmt.** All code, including tests and the proc-macro, is formatted with
+  `cargo fmt --all` using rustfmt's default style; there is no `rustfmt.toml`. Don't hand-format around
+  it or add `#[rustfmt::skip]` without a stated reason. CI runs `cargo fmt --all --check`, and the
+  pre-commit hook rejects unformatted code.
 - **No `unwrap`/`expect` in library code.** Propagate failures with `?`, or handle them with `match`,
   `if let` or `let … else`. When a value is "always present", encode that in the types (for example a
   struct with a guaranteed last segment rather than a non-empty `Vec`), or return an error. Both crates
@@ -521,6 +545,19 @@ Fix formatting with `cargo fmt --all`. `git commit --no-verify` skips the hook.
   Tests and doctests compile as separate crates and may unwrap; doctests should still prefer `?`.
 - **No `unreachable!()` in the proc-macro.** Match exhaustively and return a `syn::Error`, so a bug shows
   up as a compile error at the user's code instead of a panic inside the macro.
+- **Extension traits use `async fn`.** Public traits declare `fn x(..) -> impl Future<Output = ..> + Send`,
+  so implementors write `async fn`. Where the library needs trait objects, a crate-private object-safe
+  twin (`DynFilter`, `DynHandler`, `DynEffect`, `DynBatcher`) with a blanket impl does the boxing.
+  `BoxFuture` never appears in what users implement.
+- **Errors are specific.** The library reports its own failures with dedicated `Error` variants
+  (`Captive`, `TypeMismatch`, `WrongVariance`, `ContextEnded`, `MissingResponse`, `Json(..)`, ..) so they
+  can be matched without comparing strings. `Error::Invalid(String)` is reserved for handler authors.
+  `Error` and the other enums that may grow are `#[non_exhaustive]`.
+- **Every public type implements `Debug`** (`#![warn(missing_debug_implementations)]`), builder types
+  are `#[must_use]`, and compile-time assertions keep the core types `Send + Sync`.
+- **Prefer methods to free functions** taking the composer first: `ctx.send(..)`, `ctx.stash().put(..)`.
+  Free functions are kept where they mirror a well-known API, such as `json::to_vec` and
+  `serde_json::to_vec`.
 - **Panics are only for programming errors**, such as an empty route or `Routes` with no schemes, and
   are documented in a `# Panics` doc section. The `check_shape` panics run during const evaluation and
   are how a bad `#[policy]` method becomes a compile error.
@@ -529,6 +566,210 @@ Fix formatting with `cargo fmt --all`. `git commit --no-verify` skips the hook.
   numbered entry in the development log below.
 
 ---
+
+## Internals (for contributors)
+
+Background for implementing the tasks in [TASKS.md](TASKS.md). It describes the code as it is; verify a
+detail in the source before relying on it for something subtle.
+
+### Where to change what
+
+| To… | Look in |
+|---|---|
+| change how a callback reaches handlers | `composer.rs` (`Composer::handle`), `setup.rs` (`Registry::handle`), `binding.rs` (`HandlerDescriptor::dispatch`, `invoke`) |
+| add a dependency (parameter) type | `dependency.rs` (`Dependency`, `DepSpec`, `Lazy` as a model) |
+| add a lifestyle or change caching | `binding.rs` (`Lifestyle`, invoke), `context.rs` (`Scope::cell`), `rt.rs` (`InstanceCell`) |
+| add a policy or `Composer` call shape | `policy.rs` (`Policy`, `Variance`, `PolicyRef`), `composer.rs` (`PolicyCall`) |
+| add a filter | `filter.rs` (`Filter`, `DynFilter`, `FilterSpec`); `validates.rs` (`Required`) and `api/route.rs` (`Routes`) as models |
+| add an error | `error.rs` (`Error` + `Display` + `source`) |
+| add a feature module | `setup.rs` (`Feature`), `api/json.rs` (`Feature` + `JsonTypes`) as a model, `Cargo.toml` `[features]` |
+| change attributes or generated code | `miruken-macros/src/lib.rs` |
+| add messaging / transport pieces | `api/mod.rs` (`Message`, `post`/`send`/`publish`, `Feature`), `api/route.rs`, `api/schedule.rs` |
+
+### How a callback is handled
+
+1. **`Composer::handle(cb, greedy)`** (`composer.rs`):
+   - fails with `Error::ContextEnded` if the context has ended;
+   - for `Provides` callbacks only, first tries the **stash** chain (`api/stash.rs`) and then the
+     context's **stored values** (`Context::store`), rejecting them with `Error::Captive` if a `single` is
+     being built;
+   - then calls the registry.
+2. **`Registry::handle`** (`setup.rs`) walks the registered entries **in registration order**: instances
+   (`Setup::instance`/`shared`), types (`Setup::handler`) and raw `Handler`s (`Setup::raw`). It stops at the
+   first handled result unless `greedy`, and always stops at a failure.
+3. **`HandlerDescriptor::dispatch`** (`binding.rs`) tries the handler's bindings **in declaration
+   order**.
+   - `Binding::matches` checks the same policy, `key.accepts(cb.key())`, the `named` constraint and
+     `group`s.
+   - Each match is invoked. A **soft** error (`NotHandled`, `Unresolved`) means "this binding doesn't
+     apply" and is swallowed; any other error fails the callback.
+   - `Outcome`s are collected with `Callback::receive`.
+4. **`invoke`** (`binding.rs`), in order:
+   1. A `Constructor` binding on a registered instance returns the instance.
+   2. For `Provides`:
+      - open providers skip their own type and speculative loops;
+      - otherwise `reentry` detects a cycle (`Error::Cycle`);
+      - a `Scoped` binding under a `single` gives `Error::Captive`;
+      - the composer then **pushes a frame** (key, lifestyle, open flag) onto the resolution stack.
+   3. `Single`/`Scoped` bindings lock their `InstanceCell` (an async mutex) and return the cached outcome
+      if present. The lock is held while constructing.
+   4. Filters are created: global and handler-level ones for every policy except `Provides`, plus the
+      binding's own. `skip_filters` drops the non-required ones. They are sorted by `order`.
+   5. `Next::pipe` runs the filters and then the generated binding closure.
+   6. Open-provider results are type-checked. A handled outcome is cached for `Single`/`Scoped`.
+
+### Composer state
+
+A `Composer` is cheap to clone. It carries:
+
+| Field | What it is |
+|---|---|
+| `handler` | the registry |
+| `scope` | the `Context`: stored values, scoped caches, child links |
+| `stack` | resolution frames, for cycle and captive detection |
+| `batch` | the active batch, if any |
+| `stash` | per-call stash frames |
+
+- `push` (a new frame) keeps everything.
+- `detached()` clears only the stack; it is used for `Lazy` and the `Context` dependency.
+- `with_scope` (child contexts), `with_batch` and `with_stash` replace one field.
+
+The batch and stash travel into nested calls automatically, because handlers receive the composer.
+
+### Values, keys and outcomes
+
+- **`Instance`** is an erased `Arc<T>`.
+  - `Instance::new(value)` can also expose the value as `&dyn Any` (`value_any()`). `Instance::of(arc)`
+    cannot. Erased sending (`api::Message`, output validation) needs `new`.
+  - `take::<T>()` only succeeds when the `Arc` is unique, which is why `request::<R>()` works for values a
+    handler returns by value.
+- **`Key`** is one of:
+  - `Type` (`TypeId` and name);
+  - `Name` (string keys, formats);
+  - `Pair` (bivariant `Maps`: source → target);
+  - `Any` (a wildcard on a binding, which also makes an open provider).
+
+  `accepts` matches part by part.
+- **`Outcome`** is what one binding produced: `NotHandled | Unit | Value | Many`. `Unit` counts as
+  handled only for contravariant policies.
+- **`HandleResult`** is what a whole dispatch produced: `Handled | NotHandled | Failed(Error)`.
+  Combining keeps the first failure.
+
+### How `#[handler]` generates code
+
+The macro is in `miruken-macros/src/lib.rs`:
+
+1. **Collecting.** `collect_methods` reads each method's attributes, listed in `METHOD_ATTRS`, into a
+   `MethodInfo` with a `Role` (Handles, Provides, Policy, Constructor or Init). It reads parameter
+   attributes, listed in `PARAM_ATTRS`, into `ParamInfo`s, and strips both so rustc never sees them. Each
+   attribute's options are parsed by `parse_binding_opts(attr, allowed)`, where `allowed` lists the valid
+   option names. Add new options there and in `BindingOpts`.
+2. **Generating.** `expand` emits `impl Describe for T { fn describe() -> HandlerDescriptor }` plus a
+   `__register!` call (link-time discovery).
+   - Bindings come from `gen_method_binding` (handles/provides), `gen_policy_binding` (`#[policy]`,
+     `#[maps]`, `#[creates]`, `#[validates]`) and `gen_constructor`, with `#[init]` calls from
+     `gen_inits`.
+   - `binding_modifiers` emits builder calls such as `.single()`, `.named(..)`, `.group(..)` and
+     `.filter(..)`.
+3. **The binding closure.** `gen_binding` emits `Binding::new(policy, key, name, move |__inv| { ..
+   __private::boxed(async move { body; conv }) })`.
+   - Per-parameter state is created **once per `describe()`** and cloned into each call: an
+     `Arc<DepSpec>`, plus the `#[resolver]` instance.
+   - `gen_dependencies` turns parameters into `<T as Dependency>::resolve(..).await?`. A `&T` parameter
+     after the input is read from the callback's **attachment** instead (`Callback::attach`).
+4. **Return values.** `convert` peels the return type **syntactically**: `Result`, `Option` (`None` means
+   not handled), `Effects`, `HandleResult`, then `Arc`/`Vec` for providers. A type alias hides this
+   shape; see Known limitations.
+5. **Policy shape check.** For `#[policy(P)]`, a `const _: () = __private::check_shape::<P>(..)` makes a
+   wrong method shape a compile error. The binding key comes from `__private::policy_key::<P>`.
+6. **Generated paths.** Generated code refers to `::miruken::…`.
+   - The library itself can use `#[handler]` because of `extern crate self as miruken;` in `lib.rs`.
+   - Another crate must depend on the library under the name `miruken`.
+
+### Recipes
+
+- **A new policy:** add a marker type implementing `Policy` with a `Variance`. Methods use
+  `#[policy(P)]` (`key = ".."` and `group = ".."` are optional). Calls use `ctx.policy::<P>()`. A short
+  attribute such as `#[validates]` is a macro alias that maps to `Role::Policy` with a fixed policy path.
+- **A `Composer` method in a feature module:** write an inherent `impl Composer { .. }` block in that
+  module. That's allowed within the same crate; see `api/mod.rs`, `validates.rs` and `batch.rs`.
+- **A shared service for a feature:** register it with `Setup::instance` as a `#[handler(no_constructor)]`
+  type with a `#[provides] fn x(&self) -> Arc<X>`, as `api/json.rs` (`JsonTypes`) does. Wrap it in a
+  `Feature` whose `install` adds it, plus any handlers and filters. A feature can install another
+  (`setup.install(api::Feature)`).
+- **A filter:**
+  - write `impl Filter` with `async fn next`, and override `required()` if it must survive
+    `skip_filters`;
+  - ship it globally with `FilterSpec::instance(..)` through `Setup::filter_spec`, or per method with
+    `#[filter(instance = expr)]`;
+  - order bands in use: `Routes` 0, validation 1000, default `i32::MAX / 2`. TASKS.md plans logging at 500
+    and authorization at 750.
+- **Erased dispatch** (sending a value whose type is only known at runtime): use
+  `Callback::with_input_any(PolicyRef::of::<P>(), key, &dyn Any)`. Add `.attach(&ctx)` to pass context to
+  methods, and `.group(..)` to select grouped bindings. Then call `composer.dispatch_callback(cb,
+  greedy)`, which is `pub(crate)`, or `composer.handle(&mut cb, greedy)`. See `validates.rs` (`run`) and
+  `api/mod.rs` (`dispatch`).
+- **Trait objects of a user trait:** keep the public trait `async fn`-shaped
+  (`-> impl Future<Output = ..> + Send`). Add a private `Dyn*` twin with a blanket impl that boxes, as
+  `filter.rs`, `composer.rs`, `effect.rs` and `batch.rs` do.
+- **An error:**
+  - add a variant to `Error` with a `Display` arm (and a `source` arm if it wraps something);
+  - gate it with `#[cfg(feature = "..")]` when it belongs to a feature, with matching `#[cfg]` match arms;
+  - `Error` is `#[non_exhaustive]`;
+  - decide whether it is soft (`Error::is_soft`), meaning "this binding doesn't apply".
+
+### Testing patterns
+
+- Tests live in `miruken/tests/<area>.rs`. They `mod common;` for `Counted` and the ready-made message
+  types `Foo`, `Bar`, `Baz`, `Bam` and `Boo` (each wraps an atomic counter, with `inc()` and `count()`).
+- Use `#![allow(clippy::disallowed_names)]` when tests use `foo`/`bar` names.
+- Drive async code with `miruken::block_on(async { .. })`. A file for a feature starts with
+  `#![cfg(feature = "x")]`.
+- `cargo test` stops at the first failing test binary; use `--no-fail-fast` to see every failure.
+- For HTTP, bind servers to `127.0.0.1:0` and read the assigned port.
+
+### Gotchas
+
+- `Option<T>` returned from a handler method means **not handled** when it is `None`. To return "no
+  value", use your own type, such as `struct Sent(Option<String>)`.
+- Messages must be `Send + Sync`, because handlers may hold them across `.await`.
+- **A `single` is cached per binding, and bindings are created by `describe()` at registration.** So a
+  singleton is per `Setup`/root context, not process-wide.
+- `Setup::discover()` registers **every** `#[handler]` type linked in, including the library's own
+  (`api::Scheduler`, `api::PassThroughRouter`).
+- Open providers (`#[provides(any)]`) are offered every `Provides` key, so keep their checks cheap.
+- Filters never run for `Provides` (dependency resolution).
+- Effects that fail with a soft error are turned into hard errors (`effect.rs`), so a cascade that
+  nothing handles doesn't make the original handler look unmatched.
+- **Never hold a `std::sync::Mutex` guard across `.await`.** Clone what you need out first. Poisoned
+  locks are recovered with `PoisonError::into_inner`.
+- **Batches:** a `Deferred` awaited inside its own batch returns `Error::AwaitedInBatch` (a thread-local
+  guard). `Deferred` is `IntoFuture`, so returning one from an async block doesn't trip clippy.
+- `pub(crate)` APIs (`dispatch_callback`, `HandlerDescriptor::dispatch`, the json `Codec`, `Scope`) are
+  **not** available to other crates such as `miruken-http`. If a task there needs one, add a small public
+  wrapper in `miruken`.
+- The json feature enables serde_json's `preserve_order`, so key order follows declaration order as in
+  Go. Tests compare JSON text exactly.
+
+### Go → Rust cheat sheet
+
+| Go | Rust |
+|---|---|
+| `_ *handles.It, cmd Cmd` | `#[handles] fn f(&self, cmd: &Cmd)` |
+| `_ *struct{ provides.It; provides.Single }` | `#[provides(single)]` |
+| `Constructor(...)` / `Init(...)` / `NoConstructor()` | `#[constructor]` / `#[init]` / `#[handler(no_constructor)]` |
+| `*struct{ args.Optional }`, `args.Strict` | `Option<Arc<T>>`, `#[strict]` |
+| `key:"x"` / named constraint | `#[provides(key = "x")]` / `#[provides(named = "x")]` + `resolve_named` |
+| struct-tag metadata read by a resolver | `#[meta(expr)]` + `DepSpec::metadata::<M>()` |
+| `*promise.Promise[T]` | `async fn` / `Future`; `Deferred<T>` for batching; `Lazy<T>` parameter |
+| `miruken.Handler` (interface) | `Handler` trait (raw) or `Composer` (to send) |
+| `creates.Key[T](h, "id")` | `#[policy(Creates, key = "id")]` (lookup by name: TASKS.md S5) |
+| `maps.Out[T](h, v, maps.To("fmt"))` | `ctx.map_to::<T>(&v, "fmt")` |
+| `FilterProvider` + `Filter` | `Filter` + `FilterSpec` |
+| `setup.Feature` / `Installer` | `Feature` trait + `Setup::install` |
+| `context.AddHandlers` / `Store` | `Context::store` (TASKS.md C5 adds handlers) |
+| `api.Post/Send/Publish(h, m)` | `ctx.post/send/publish(&m)` |
+| `either.Monad[error, any]` | `Result<Instance, Error>` (`api::Response`) |
 
 ## Development log
 
@@ -728,10 +969,123 @@ types or control flow, not just behind a `?`:
 - The CI checks pass: `cargo fmt --check`, clippy with `-D warnings`, and 140 tests and doctests. The build
   without default features passes too.
 
+### 13. Idiomatic-Rust refactor
+
+**Request:** "do 1": the refactor list from the review of how idiomatic the code is.
+
+- **`futures` instead of hand-rolled async helpers.**
+  - The network turned out to be reachable, so `futures` 0.3 (without default features; `std`,
+    `executor`) was added.
+  - `BoxFuture` and `block_on` are re-exports. `join_all` and `catch_unwind` come from `futures`.
+  - The `single`/`scoped` once-cell became `futures::lock::Mutex<Option<Outcome>>`, held while
+    constructing. It keeps the same guarantees: one construction at a time, and release on cancellation
+    or failure.
+  - `Deferred` now wraps `futures::channel::oneshot`. It keeps the guard against awaiting inside its own
+    batch. `is_settled` takes `&mut self`, and `Settled` is `Unpin`.
+- **`async fn` extension traits.**
+  - `Filter`, `Handler`, `Dependency`, `Resolver`, `Effect` and `Batcher` declare
+    `-> impl Future<..> + Send`, so implementors write `async fn`.
+  - Private `Dyn*` twins with blanket impls box them where trait objects are stored.
+  - `Composer::new` takes `impl Handler`. `Effects::into_parts` returns an opaque `EffectList`.
+  - `Next::abort()` returns a `Result` directly.
+  - All test implementations lost their `Box::pin(async move { .. })` wrappers. They were converted with
+    a script, plus a few by hand. The script first matched too greedily, across a trait declaration; that
+    was caught by the compiler and fixed.
+- **`HandleResult` is an enum:** `Handled | NotHandled | Failed(Error)`. Combining keeps the first
+  failure. The constructor functions were replaced by the variants, and `is_stop` became `is_failed`.
+- **Specific errors.**
+  - 22 library uses of `Error::Invalid(String)` became `Captive`, `ContextEnded`, `TypeMismatch`,
+    `NoResponse`, `NoInput`, `WrongVariance`, `Unsettled`, `AlreadyTaken`, `AwaitedInBatch`,
+    `MissingResponse`, `BatchCanceled` and `Json(JsonError)`.
+  - The json module's remote-error surrogate was renamed to `RemoteError`, to free the name for the new
+    `JsonError` enum.
+  - The `MISSING_RESPONSE` string constant was removed.
+  - Five tests that compared message strings now match variants and fields.
+- **Methods instead of Go-style free functions.**
+  - `api::post/send/publish/*_message/sequential/concurrent/send_routed(&ctx, ..)` became `Composer`
+    methods.
+  - The `stash_*` functions became a `ctx.stash()` handle, with `drop` renamed to `remove`.
+  - `route_to` became `Routed::new`.
+  - The composer's internal `send` was renamed `dispatch_callback` to free the name.
+- **Polish:**
+  - `#![warn(missing_debug_implementations)]`, with `Debug` derived or written for 27 types;
+  - `#[non_exhaustive]` on `Error`, `JsonError`, `BindingKind`, `Lifestyle`, `Key` and `json::Options`;
+  - `#[must_use]` on the builder types;
+  - compile-time `Send + Sync` assertions.
+- **Kept on purpose:**
+  - the `Outcome` / `validates::Outcome` names, which are module-qualified like `io::Error` and
+    `fmt::Error`;
+  - the syntactic return-shape detection in the macro, since stable Rust has no specialization (see
+    Known limitations);
+  - the `json` free functions, which mirror serde_json.
+- **Verification:** `cargo fmt --check`, clippy `--all-features --all-targets -D warnings` (one
+  `or_default` fix), 140 tests and doctests, the build without default features, and rustdoc without
+  warnings (after fixing intra-doc links to the moved functions).
+
+### 14. rustfmt formatting rule
+
+**Request:** add a rule that the code formatting follows rustfmt.
+
+- Added it as the first item under Development → Conventions. It records the existing practice: rustfmt's
+  default style, no `rustfmt.toml`, `cargo fmt --all` before committing, enforced by CI's
+  `cargo fmt --all --check` and the pre-commit hook.
+- No code changes; `cargo fmt --all --check` passes.
+
+### 15. Remaining work as autonomous tasks
+
+**Request:** a list of autonomous tasks in a `TASKS.md` file, covering all the remaining work identified
+so far. Each task needs no prior context, takes 30 minutes or less, and can be worked by a less capable
+model.
+
+- Collected the remaining work from this README (Status, Differences, Known limitations, Possible next
+  steps) and from the Go packages not yet ported. Skimmed the Go `logs`, `config`, `security`
+  (2,279 lines), `api/http` (3,560 lines) and `api` mime/parts/multipart code to split them into small
+  steps.
+- Checked which Rust crates the tasks name are available and current: tokio 1, axum 0.8, reqwest 0.13,
+  tower 0.5, tracing 0.1, tracing-subscriber 0.3, jsonwebtoken 12, mime 0.3, config 0.15, validator 0.21,
+  garde 0.23, schemars 1. `multer` 4 is only a release candidate, so the tasks use 3.
+- `TASKS.md` has:
+  - shared ground rules (project overview, where the Go reference lives, key APIs, conventions, and a
+    definition of done that includes the CI commands and a README log entry);
+  - an index with dependencies;
+  - 39 tasks in groups: core gaps (C1–C8), validation adapters (V1–V2), logging (L1–L2), config (G1–G3),
+    security (S1–S9), content and multipart (P1–P3), HTTP in a new `miruken-http` crate (H1–H9) and
+    OpenAPI (O1–O3);
+  - a "Decisions needed" list of items that shouldn't be picked up autonomously.
+- **Design choices made while splitting the work:**
+  - `tracing` spans replace Go's named loggers;
+  - configuration is loaded through a `Load<T>` dependency type;
+  - HTTP goes in its own crate so the core stays runtime-agnostic;
+  - status codes come from an overridable `Maps` mapping, as in Go;
+  - OpenAPI is generated as `serde_json` with schemas from schemars.
+- No code changes.
+
+### 16. Internals notes for task implementers
+
+**Request:** write into the README any context that can help implement the tasks.
+
+- Added a top-level **Internals (for contributors)** section before this log. Its parts are:
+  - a "where to change what" table;
+  - the exact path of a callback: `Composer::handle` (ended check, stash, stored values) →
+    `Registry::handle` (registration order) → `HandlerDescriptor::dispatch` (declaration order, soft
+    errors) → `invoke` (constructor shortcut, cycles and open providers, captive check, frame push,
+    instance cell, filters, pipe, caching);
+  - the composer's fields and which operations keep them;
+  - `Instance`/`Key`/`Outcome`/`HandleResult` semantics;
+  - the macro's stages (collect → expand → `gen_binding`/`gen_dependencies`/`convert`, `check_shape`,
+    `::miruken` paths);
+  - recipes for policies, `Composer` methods in modules, feature services, filters (including the
+    order bands in use), erased dispatch, `Dyn*` twins and errors;
+  - testing patterns;
+  - gotchas: `Option` means not handled, a `single` is per `Setup`, `discover()` includes the library's
+    own handlers, never hold a mutex across `.await`, and `pub(crate)` APIs aren't visible to other
+    crates;
+  - a Go → Rust cheat sheet.
+- Each claim was checked against the current source: the invoke order, the composer's `handle`, the
+  macro's function names, the filter orders, when `describe()` runs, and `tests/common`.
+- TASKS.md's ground rules now tell workers to read this section before their first task.
+- No code changes.
+
 ### Possible next steps
 
-- The rest of the outer packages: `api/http` (e.g. axum, using `api::json` for bodies and the mime/part
-  pieces of `api`), `security`, `config`, `logs`.
-- Validation adapters for the `validator` / `garde` crates.
-- Batch tags; batchers as handlers.
-- Exercising the core under a real runtime (tokio) in CI.
+See [TASKS.md](TASKS.md) for the remaining work, split into self-contained tasks.

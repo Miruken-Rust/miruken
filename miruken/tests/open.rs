@@ -262,7 +262,8 @@ fn open_providers_must_return_the_requested_type() {
     let ctx = Setup::new().handler::<Liar>().build();
     let err = block_on(ctx.resolve::<Foo>()).map(|_| ()).unwrap_err();
     assert!(
-        matches!(&err, Error::Invalid(m) if m.contains("Liar::provide returned") && m.contains("Bar")),
+        matches!(&err, Error::TypeMismatch { context, found, .. }
+            if context.ends_with("Liar::provide") && found.ends_with("Bar")),
         "{err}"
     );
 }

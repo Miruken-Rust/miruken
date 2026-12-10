@@ -211,7 +211,7 @@ fn singles_cannot_capture_scoped_dependencies() {
 
         let err = request.resolve::<Captive>().await.map(|_| ()).unwrap_err();
         assert!(
-            matches!(&err, Error::Invalid(m) if m.contains("scoped") && m.contains("UnitOfWork")),
+            matches!(&err, Error::Captive { dependency, stored: false, .. } if dependency.ends_with("UnitOfWork")),
             "{err}"
         );
         let err = request
@@ -220,7 +220,7 @@ fn singles_cannot_capture_scoped_dependencies() {
             .map(|_| ())
             .unwrap_err();
         assert!(
-            matches!(&err, Error::Invalid(m) if m.contains("single")),
+            matches!(&err, Error::Captive { single, .. } if single.ends_with("IndirectCaptive")),
             "{err}"
         );
         let err = request
@@ -229,7 +229,7 @@ fn singles_cannot_capture_scoped_dependencies() {
             .map(|_| ())
             .unwrap_err();
         assert!(
-            matches!(&err, Error::Invalid(m) if m.contains("RequestId")),
+            matches!(&err, Error::Captive { dependency, stored: true, .. } if dependency.ends_with("RequestId")),
             "{err}"
         );
 
@@ -271,7 +271,7 @@ fn ending_a_context_releases_its_instances_and_descendants() {
         assert!(weak_grand.upgrade().is_none());
         assert!(matches!(
             grandchild.resolve::<Tracked>().await,
-            Err(Error::Invalid(m)) if m.contains("ended")
+            Err(Error::ContextEnded { .. })
         ));
         assert!(
             child.child().is_ended(),

@@ -1,13 +1,15 @@
 use std::any::{type_name, Any};
 use std::borrow::Cow;
 use std::fmt;
+use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use crate::{BoxFuture, Composer, Error, Key};
+use crate::{Composer, Error, Key};
 
 /// Per-parameter metadata collected from attributes such as `#[key]`, `#[named]`,
 /// `#[strict]` and `#[meta]` (Go encodes the same in `*struct{ args.Key `of:"x"` }`).
+#[must_use]
 pub struct DepSpec {
     name: &'static str,
     key: Option<Cow<'static, str>>,
@@ -96,60 +98,46 @@ impl DepSpec {
 /// `T` may be a trait object (`Arc<dyn Logging>`). Resolution is async: providers
 /// that the dependency reaches may themselves be `async fn`.
 pub trait Dependency: Sized + Send {
-    fn resolve<'a>(composer: &'a Composer, spec: &'a DepSpec)
-        -> BoxFuture<'a, Result<Self, Error>>;
+    fn resolve(
+        composer: &Composer,
+        spec: &DepSpec,
+    ) -> impl Future<Output = Result<Self, Error>> + Send;
 }
 
 impl<T: ?Sized + Send + Sync + 'static> Dependency for Arc<T> {
-    fn resolve<'a>(
-        composer: &'a Composer,
-        spec: &'a DepSpec,
-    ) -> BoxFuture<'a, Result<Self, Error>> {
-        Box::pin(async move {
-            spec.lookup::<T>(composer, false)
-                .await?
-                .into_iter()
-                .next()
-                .ok_or_else(|| Error::unresolved(spec.describe::<T>(), "no provider found"))
-        })
+    async fn resolve(composer: &Composer, spec: &DepSpec) -> Result<Self, Error> {
+        spec.lookup::<T>(composer, false)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::unresolved(spec.describe::<T>(), "no provider found"))
     }
 }
 
 impl<T: ?Sized + Send + Sync + 'static> Dependency for Option<Arc<T>> {
-    fn resolve<'a>(
-        composer: &'a Composer,
-        spec: &'a DepSpec,
-    ) -> BoxFuture<'a, Result<Self, Error>> {
-        Box::pin(async move { Ok(spec.lookup::<T>(composer, false).await?.into_iter().next()) })
+    async fn resolve(composer: &Composer, spec: &DepSpec) -> Result<Self, Error> {
+        Ok(spec.lookup::<T>(composer, false).await?.into_iter().next())
     }
 }
 
 impl<T: ?Sized + Send + Sync + 'static> Dependency for Vec<Arc<T>> {
-    fn resolve<'a>(
-        composer: &'a Composer,
-        spec: &'a DepSpec,
-    ) -> BoxFuture<'a, Result<Self, Error>> {
-        Box::pin(async move {
-            if spec.strict {
-                Ok(spec
-                    .lookup::<Vec<Arc<T>>>(composer, false)
-                    .await?
-                    .into_iter()
-                    .next()
-                    .map_or_default(|all| (*all).clone()))
-            } else {
-                spec.lookup::<T>(composer, true).await
-            }
-        })
+    async fn resolve(composer: &Composer, spec: &DepSpec) -> Result<Self, Error> {
+        if spec.strict {
+            Ok(spec
+                .lookup::<Vec<Arc<T>>>(composer, false)
+                .await?
+                .into_iter()
+                .next()
+                .map_or_default(|all| (*all).clone()))
+        } else {
+            spec.lookup::<T>(composer, true).await
+        }
     }
 }
 
 impl Dependency for Composer {
-    fn resolve<'a>(
-        composer: &'a Composer,
-        _spec: &'a DepSpec,
-    ) -> BoxFuture<'a, Result<Self, Error>> {
-        Box::pin(std::future::ready(Ok(composer.clone())))
+    async fn resolve(composer: &Composer, _spec: &DepSpec) -> Result<Self, Error> {
+        Ok(composer.clone())
     }
 }
 
@@ -209,17 +197,14 @@ impl<T: ?Sized> fmt::Debug for Lazy<T> {
 }
 
 impl<T: ?Sized + Send + Sync + 'static> Dependency for Lazy<T> {
-    fn resolve<'a>(
-        composer: &'a Composer,
-        spec: &'a DepSpec,
-    ) -> BoxFuture<'a, Result<Self, Error>> {
-        Box::pin(std::future::ready(Ok(Lazy {
+    async fn resolve(composer: &Composer, spec: &DepSpec) -> Result<Self, Error> {
+        Ok(Lazy {
             composer: composer.detached(),
             key: spec.key_for::<T>(),
             named: spec.named.clone(),
             name: spec.name,
             _marker: PhantomData,
-        })))
+        })
     }
 }
 
@@ -229,9 +214,21 @@ impl<T: ?Sized + Send + Sync + 'static> Dependency for Lazy<T> {
 /// Unlike Go's runtime `Validate` hook, the parameter type is checked at compile time
 /// by the `Resolver<T>` bound.
 pub trait Resolver<T>: Send + Sync + 'static {
-    fn resolve<'a>(
-        &'a self,
-        composer: &'a Composer,
-        spec: &'a DepSpec,
-    ) -> BoxFuture<'a, Result<T, Error>>;
+    fn resolve(
+        &self,
+        composer: &Composer,
+        spec: &DepSpec,
+    ) -> impl Future<Output = Result<T, Error>> + Send;
+}
+
+impl fmt::Debug for DepSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DepSpec")
+            .field("name", &self.name)
+            .field("key", &self.key)
+            .field("named", &self.named)
+            .field("strict", &self.strict)
+            .field("metadata", &self.metadata.len())
+            .finish()
+    }
 }
