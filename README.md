@@ -66,9 +66,9 @@ assert_eq!(reply, "Hello World");
 | `config`: typed configuration as `Load<T>` dependencies; provider over the `config` crate | Done (`config`, `config-rs` features) |
 | `security`: subjects and principals, `Authorizes` policy, authorization filter, login modules, callbacks and the login context; password module | Done (`security` feature) |
 | `security/jwt` and `security/jwt/jwks`: JWT login module, JWKS documents over http(s) | Done (`jwt`, `jwks` features) |
-| `api/http` (`miruken-http` crate): server `/process` and `/publish` with mapped error status codes; client router for `http(s)` routes | In progress (H1–H4 done; end-to-end tests, client policies, request contexts, authentication and OpenAPI remain) |
+| `api/http` (`miruken-http` crate): server `/process` and `/publish` with mapped error status codes; client router for `http(s)` routes | In progress (H1–H5 done; client policies, request contexts, authentication and OpenAPI remain) |
 
-There are 327 integration tests: 296 in `miruken` (168 with the default features; one of them runs the compile-fail cases) and 31 in `miruken-http`. There are 29 doctests: 26 in `miruken` (10 with the default features; 2 more are `ignore`d illustrations) and 3 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 336 integration tests: 296 in `miruken` (168 with the default features; one of them runs the compile-fail cases) and 40 in `miruken-http`. There are 29 doctests: 26 in `miruken` (10 with the default features; 2 more are `ignore`d illustrations) and 3 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -91,30 +91,30 @@ miruken-rs/
 │   │   ├── setup.rs        Setup builder, Registry
 │   │   ├── effect.rs       Effect, Effects<T>, Cascade
 │   │   ├── batch.rs        Composer::batch, Batcher, Deferred/Fulfill
-│   │   ├── validates/      Go's validates package
-│   │   │   ├── mod.rs      Validates policy, Validation, Outcome, filter
+│   │   ├── validates.rs    Go's validates package: Validates policy, Validation, Outcome, filter
+│   │   ├── validates/
 │   │   │   ├── validator.rs adapter for the validator crate (validator feature)
 │   │   │   └── garde.rs    adapter for the garde crate (garde feature)
 │   │   ├── logs.rs         Emit filter and Feature: tracing spans per handled callback (logs feature)
 │   │   ├── config.rs       Provider, Settings, Load<T>, ConfigFactory, Feature (config feature)
 │   │   ├── config/
 │   │   │   └── config_rs.rs ConfigRsProvider over the config crate (config-rs feature)
-│   │   ├── security/       Go's security packages (security feature)
-│   │   │   ├── mod.rs      Principal, standard principals, System, Subject
+│   │   ├── security.rs     Go's security packages (security feature): Principal, standard principals, System, Subject
+│   │   ├── security/
 │   │   │   ├── authorizes.rs Authorizes policy, Composer::authorize, Required filter
 │   │   │   ├── login.rs    Module, AnyModule, Flow/ModuleEntry/Configuration, login Context, Name/Password callbacks
 │   │   │   ├── password.rs Verifier, Credentials, the login.pwd module and its Feature
-│   │   │   └── jwt/        Go's security/jwt (jwt feature)
-│   │   │       ├── mod.rs  KeySet, Token, Claims, Scope, the login.jwt module and its Feature
+│   │   │   ├── jwt.rs      Go's security/jwt (jwt feature): KeySet, Token, Claims, Scope, the login.jwt module and its Feature
+│   │   │   └── jwt/
 │   │   │       └── jwks.rs JwksCache: JWKS documents fetched and cached by url (jwks feature)
-│   │   ├── api/            messaging (Go's api package)
-│   │   │   ├── mod.rs      Message, post/send/publish, Feature, Panicked
+│   │   ├── api.rs          messaging (Go's api package): Message, post/send/publish, Feature, Panicked
+│   │   ├── api/
 │   │   │   ├── stash.rs    per-call stash
 │   │   │   ├── schedule.rs Concurrent/SequentialBatch, Published, Scheduler
 │   │   │   ├── route.rs    Routed, Routes filter, pass-through, batch router
 │   │   │   ├── json.rs     Json, TypeRegistry, Feature, surrogates (json feature)
-│   │   │   └── content/    Go's api/{mime,parts,multipart}.go (content feature)
-│   │   │       ├── mod.rs  Content, Part, PartContainer, builders, parse/format_media_type, headers
+│   │   │   ├── content.rs  Go's api/{mime,parts,multipart}.go (content feature): Content, Part, PartContainer, builders, parse/format_media_type, headers
+│   │   │   └── content/
 │   │   │       └── multipart.rs write_multipart, read_multipart
 │   │   ├── error.rs        Error, HandleResult
 │   │   └── rt.rs           re-exports of futures' BoxFuture/block_on; the single/scoped/rooted instance cell
@@ -986,6 +986,7 @@ client.publish(&routed).await?;                            // POST http://quotes
 | `miruken-http/tests/feature.rs` (2) | the feature installs json (its own or a given `json::Feature`), the status mapper and the router |
 | `miruken-http/tests/server.rs` (18) | `/process` (response, `{}` for commands, `charset`, sub-paths, one handler), `/publish` (every handler, none), missing (400) and other (415) content types, 405; errors: unhandled (404), unknown type id (400), validation (422 with the outcome surrogate), malformed json, missing payload and a wrongly typed field (400), handler failure and panic (500), an application's own status mapper |
 | `miruken-http/tests/client.rs` (11) | against local axum servers: requests, commands, publish to `/publish`, custom paths, validation errors, remote errors, 415 as not handled, non-json failures as `HttpError`, timeouts, unreachable servers, other schemes, a batch sent as one `ConcurrentBatch` |
+| `miruken-http/tests/poly.rs` (9) | end to end (port of Go's `poly_test` `Route` cases): a client context routing to a server on `127.0.0.1:0` with validated `CreateTeam` handlers; send (and the published `TeamCreated` seen by `GetTeamNotifications`), publish, a routed `ConcurrentBatch` with one request, one failing request and a mix, the same through `ctx.batch`, validation errors (422 → `Error::Validation`), an unknown content type (415) |
 | `tests/ui.rs` (1) | `trybuild` compile-fail cases in `tests/ui/`: `#[init]` without a receiver, `&mut self` and `self` by value on `#[handles]`, conflicting lifestyles |
 
 ---
@@ -1019,6 +1020,10 @@ Fix formatting with `cargo fmt --all`. `git commit --no-verify` skips the hook.
   struct with a guaranteed last segment rather than a non-empty `Vec`), or return an error. Both crates
   set `#![warn(clippy::unwrap_used, clippy::expect_used)]`, so CI's `-D warnings` rejects new ones.
   Tests and doctests compile as separate crates and may unwrap; doctests should still prefer `?`.
+- **Non-`mod.rs` module layout.** A module with submodules is `foo.rs` next to a `foo/` folder holding
+  only the submodules, never `foo/mod.rs`. Every crate sets `#![warn(clippy::mod_module_files)]`, so CI's
+  `-D warnings` rejects a new `mod.rs`. Integration tests are separate crates and keep the usual
+  `tests/common/mod.rs` for shared fixtures (a `tests/common.rs` would be built as a test of its own).
 - **No `unreachable!()` in the proc-macro.** Match exhaustively and return a `syn::Error`, so a bug shows
   up as a compile error at the user's code instead of a panic inside the macro.
 - **Extension traits use `async fn`.** Public traits declare `fn x(..) -> impl Future<Output = ..> + Send`,
@@ -1056,12 +1061,12 @@ detail in the source before relying on it for something subtle.
 | add a dependency (parameter) type | `dependency.rs` (`Dependency`, `DepSpec`, `Lazy` as a model) |
 | add a lifestyle or change caching | `binding.rs` (`Lifestyle`, invoke), `context.rs` (`Scope::cell`), `rt.rs` (`InstanceCell`) |
 | add a policy or `Composer` call shape | `policy.rs` (`Policy`, `Variance`, `PolicyRef`), `composer.rs` (`PolicyCall`) |
-| add a filter | `filter.rs` (`Filter`, `DynFilter`, `FilterSpec`); `validates/mod.rs` (`Required`) and `api/route.rs` (`Routes`) as models |
+| add a filter | `filter.rs` (`Filter`, `DynFilter`, `FilterSpec`); `validates.rs` (`Required`) and `api/route.rs` (`Routes`) as models |
 | add an error | `error.rs` (`Error` + `Display` + `source`) |
 | add a feature module | `setup.rs` (`Feature`), `api/json.rs` (`Feature` + `JsonTypes`) as a model, `Cargo.toml` `[features]` |
 | change attributes or generated code | `miruken-macros/src/lib.rs` |
 | change how a role attribute works on a free function | `free_function` and `role_attribute!` in `miruken-macros/src/lib.rs` |
-| add messaging / transport pieces | `api/mod.rs` (`Message`, `post`/`send`/`publish`, `Feature`), `api/route.rs`, `api/schedule.rs` |
+| add messaging / transport pieces | `api.rs` (`Message`, `post`/`send`/`publish`, `Feature`), `api/route.rs`, `api/schedule.rs` |
 
 ### How a callback is handled
 
@@ -1183,7 +1188,7 @@ The macro is in `miruken-macros/src/lib.rs`:
   To add one, put its name in `METHOD_ATTRS` and in `collect_method`'s match, then in the `role_attribute!`
   list and the `pub use miruken_macros::{..}` line in `lib.rs`, so it also works on free functions.
 - **A `Composer` method in a feature module:** write an inherent `impl Composer { .. }` block in that
-  module. That's allowed within the same crate; see `api/mod.rs`, `validates/mod.rs` and `batch.rs`.
+  module. That's allowed within the same crate; see `api.rs`, `validates.rs` and `batch.rs`.
 - **A shared service for a feature:** register it with `Setup::instance` as a `#[handler(no_constructor)]`
   type with a `#[provides] fn x(&self) -> Arc<X>`, as `api/json.rs` (`JsonTypes`) does. Wrap it in a
   `Feature` whose `install` adds it, plus any handlers and filters. A feature can install another
@@ -1198,8 +1203,8 @@ The macro is in `miruken-macros/src/lib.rs`:
 - **Erased dispatch** (sending a value whose type is only known at runtime): use
   `Callback::with_input_any(PolicyRef::of::<P>(), key, &dyn Any)`. Add `.attach(&ctx)` to pass context to
   methods, and `.group(..)` to select grouped bindings. Then call `composer.dispatch_callback(cb,
-  greedy)`, which is `pub(crate)`, or `composer.handle(&mut cb, greedy)`. See `validates/mod.rs` (`run`) and
-  `api/mod.rs` (`dispatch`).
+  greedy)`, which is `pub(crate)`, or `composer.handle(&mut cb, greedy)`. See `validates.rs` (`run`) and
+  `api.rs` (`dispatch`).
 - **Trait objects of a user trait:** keep the public trait `async fn`-shaped
   (`-> impl Future<Output = ..> + Send`). Add a private `Dyn*` twin with a blanket impl that boxes, as
   `filter.rs`, `composer.rs`, `effect.rs` and `batch.rs` do.
@@ -2075,6 +2080,26 @@ reader).
 - **Verification:** `cargo fmt --all --check`, `cargo clippy --workspace --all-features --all-targets -- -D
   warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features`, and
   `cargo doc --no-deps` for `miruken` and `miruken-http` (no warnings) all pass.
+
+### 33. H5: HTTP end-to-end tests
+
+- **Request:** H5, port the `Route` cases of Go's `api/http/httpsrv/test/poly_test.go`.
+- **Decisions:** `miruken-http/tests/poly.rs` defines Go's team messages (`CreateTeam`, `TeamData`,
+  `TeamCreated`, `GetTeamNotifications`) and handlers. `TeamApiHandler` and `TeamApiConsumer` are
+  `#[handler(single)]` so the id counter and the notifications live for the server context; each test
+  starts its own server, so ids start at 1 as in Go's per-test `SetupTest`. The "Name is required" rule
+  is a `#[validates]` method run by `validates::filter()` on the server, and `CreateTeam` publishes
+  `TeamCreated` through the injected `Composer`. Go's `ConcurrentBatchSingle*` cases check the batch's
+  `RouteReply` results; Rust's `batch` returns the closure's output, so they await the `Deferred`
+  instead. `Pipeline` is left to H6. `UnknownFormat`: the Rust client only speaks json (Go's
+  `http.Format("bad")` has no equivalent), so the test posts an `application/bad` body with `reqwest` and
+  checks the 415; the client's mapping of 415 to `Error::NotHandled` is already in `tests/client.rs`.
+- **Problems hit:** none; the existing server, router, batch router and json surrogates
+  (`json.Concurrent`, `stdjson.ScheduledResult`, `json.Outcome`, `[]test.TeamCreated`) handled every case.
+- **Tests:** `miruken-http/tests/poly.rs` (9); passed 5 runs in a row.
+- **Verification:** `cargo fmt --all --check`, `cargo clippy --workspace --all-features --all-targets -- -D
+  warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features` and
+  `cargo doc --no-deps -p miruken` (no warnings) all pass.
 
 ### Possible next steps
 

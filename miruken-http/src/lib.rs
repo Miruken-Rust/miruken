@@ -56,6 +56,7 @@
 //! ```
 
 #![warn(clippy::unwrap_used, clippy::expect_used)]
+#![warn(clippy::mod_module_files)]
 #![warn(missing_debug_implementations)]
 
 pub mod client;

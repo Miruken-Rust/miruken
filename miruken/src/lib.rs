@@ -172,6 +172,7 @@
 
 // Library code reports failures with `?` / pattern matching; `unwrap`/`expect` are for tests.
 #![warn(clippy::unwrap_used, clippy::expect_used)]
+#![warn(clippy::mod_module_files)]
 #![warn(missing_debug_implementations)]
 
 // Lets the crate use its own `#[handler]` macro (which emits `::miruken::..` paths).

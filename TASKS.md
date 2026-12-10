@@ -121,7 +121,7 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] H2 | HTTP server: `/process` and `/publish` (success path) | H1 |
 | [x] H3 | HTTP server: error responses and status-code mapping | H2 |
 | [x] H4 | HTTP client: route messages over http(s) | H1 |
-| [ ] H5 | HTTP end-to-end tests (port Go `poly_test`) | H3, H4 |
+| [x] H5 | HTTP end-to-end tests (port Go `poly_test`) | H3, H4 |
 | [ ] H6 | HTTP client policies (pipeline, basic auth) | H4 |
 | [ ] H7 | Request-scoped context for axum handlers | H2 |
 | [ ] H8 | HTTP authentication middleware (Basic, Bearer) | H7, S5, S7, S8 |
@@ -314,7 +314,7 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 - **Steps:**
   1. Add feature `validator = ["dep:validator"]` with `validator = { version = "0.21", optional = true,
      features = ["derive"] }`. Create `miruken/src/validates/validator.rs`, or a submodule gated by the
-     feature. If `validates.rs` is a single file, convert it to `validates/mod.rs` first.
+     feature, declared from `validates.rs` (the crate uses the non-`mod.rs` layout).
   2. Add `pub struct ValidatorAdapter<T>(PhantomData<fn() -> T>)` and implement `Handler` for it. When
      `cb.policy().is::<Validates>()` and `cb.input::<T>()` is `Some`, call `validator::Validate::validate`.
      For each field error, call `validation.add_error(field, message)`. The `Validation` is the callback's
@@ -351,7 +351,7 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
   handler's own `tracing::info!` calls nest inside the span.
 - **Read first:**
   - `miruken/src/filter.rs` (`Filter`, `HandleContext`, `Next`, `FilterSpec::instance`);
-  - `miruken/src/validates/mod.rs` (`Required`, a filter shipped as a `Feature`-style helper);
+  - `miruken/src/validates.rs` (`Required`, a filter shipped as a `Feature`-style helper);
   - `miruken/src/setup.rs` (`Feature`, `filter_spec`).
   - Go: `logs/filter.go`, `logs/feature.go`.
 - **Steps:**
@@ -465,7 +465,7 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 - **Goal:** port `security/subject.go`, `security/principal/{standard.go,helper.go}` and
   `security/test/subject_test.go`.
 - **Design:**
-  - Feature `security`, no extra dependencies. Module `miruken/src/security/mod.rs`.
+  - Feature `security`, no extra dependencies. Module `miruken/src/security.rs`.
   - `pub trait Principal: Send + Sync + fmt::Debug + 'static { fn name(&self) -> &str; }`.
   - Standard principals as newtypes: `Id(String)`, `User`, `Email`, `Role`, `Group`, `Entitlement`. Each
     has `new(..)` and equality by type and name.
@@ -490,7 +490,7 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
   `!require_policy` when no handler answers.
 - **Read first:**
   - `miruken/src/policy.rs` (defining a `Policy`, `PolicyCall`);
-  - `miruken/src/validates/mod.rs` (a policy plus `Composer` methods plus a callback attachment);
+  - `miruken/src/validates.rs` (a policy plus `Composer` methods plus a callback attachment);
   - README → Guide → Custom policies.
 - **Design:**
   - `pub struct Authorizes;` with `Contravariant` variance.
@@ -519,7 +519,7 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
     - The subject must have every principal listed on the filter (`Required::principals([Role::new(..)])`).
     - Then call `composer.authorize(input)`. Access is denied unless it returns `true`.
     - The input is erased (`ctx.callback.input_any()`), so you need an erased variant of `authorize`
-      taking `(Key, &dyn Any)`. Use `Callback::with_input_any`, as `validates/mod.rs` does.
+      taking `(Key, &dyn Any)`. Use `Callback::with_input_any`, as `validates.rs` does.
   - `security::filter()` returns a `FilterSpec` for global use.
 - **Tests:**
   - a command is denied without a policy grant;
@@ -697,7 +697,7 @@ axum 0.8 (server), reqwest 0.13 (client) and tokio 1.
     properly and note it in the log entry.
 - **Read first:**
   - `miruken/src/api/json.rs` (`Json::decode_message`, `encode_message`, `to_vec_any`);
-  - `miruken/src/api/mod.rs` (`Composer::send_message`, `publish_message`, `Message`).
+  - `miruken/src/api.rs` (`Composer::send_message`, `publish_message`, `Message`).
 - **Design:**
   - `pub fn router(ctx: miruken::Context) -> axum::Router` with the two `POST` routes and the context as
     state.

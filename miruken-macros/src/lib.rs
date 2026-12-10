@@ -3,6 +3,7 @@
 
 // Library code reports failures with `?` / pattern matching; `unwrap`/`expect` are for tests.
 #![warn(clippy::unwrap_used, clippy::expect_used)]
+#![warn(clippy::mod_module_files)]
 
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
