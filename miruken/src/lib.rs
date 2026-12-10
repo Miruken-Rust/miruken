@@ -43,6 +43,36 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! # Free functions
+//!
+//! The role attributes ([`handles`], [`provides`], [`maps`], [`creates`], [`macro@validates`]
+//! and [`policy`]) also work on a plain function. The function becomes a handler type of
+//! the same name, so injection, filters, lifestyles and discovery behave as in an `impl`
+//! block:
+//!
+//! ```
+//! use std::sync::Arc;
+//! use miruken::{block_on, handles, provides, Setup};
+//!
+//! struct Greet(&'static str);
+//! struct Prefix(&'static str);
+//!
+//! #[handles]
+//! fn greet(cmd: &Greet, prefix: Arc<Prefix>) -> String {
+//!     format!("{} {}", prefix.0, cmd.0)
+//! }
+//!
+//! #[provides(single)]
+//! fn prefix() -> Prefix {
+//!     Prefix("Hello")
+//! }
+//!
+//! let ctx = Setup::new().handler::<greet>().handler::<prefix>().build();
+//! let reply: String = block_on(ctx.request(&Greet("World")))?;
+//! assert_eq!(reply, "Hello World");
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
 //! # Async
 //!
 //! The core is async and runtime-agnostic: every [`Composer`] operation returns a

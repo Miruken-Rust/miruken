@@ -56,6 +56,10 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 - Every public type implements `Debug`. Builder types are `#[must_use]`. Public enums that may grow are
   `#[non_exhaustive]`.
 - Prefer methods on the relevant type to free functions that take the composer first.
+- A handler written for a task can be an `impl` method or a free function (`#[handles] fn f(..)` becomes
+  the handler type `f`, registered with `.handler::<f>()`). A new short role attribute, like
+  `#[validates]`, must be added to `METHOD_ATTRS`, to `role_attribute!` and to the re-export in
+  `miruken/src/lib.rs`, so it works in both forms.
 - Extension points are `async fn` traits. If you need trait objects, add a private object-safe `Dyn*`
   twin with a blanket impl, the way `miruken/src/filter.rs` does with `DynFilter`.
 - Panics are only for programming errors, and each one is documented in a `# Panics` doc section.

@@ -64,7 +64,7 @@ assert_eq!(reply, "Hello World");
 | `api`: mime parts, multipart | Not started (belongs with `http`) |
 | Outer packages: `api/http`, `security`, `config`, `logs` | Not started |
 
-There are 155 integration tests (one of them runs the compile-fail cases) and 6 doctests. Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 155 integration tests (one of them runs the compile-fail cases) and 7 doctests. Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -128,7 +128,7 @@ annotated methods become bindings.
 
 | Attribute | Go equivalent | Method shape |
 |---|---|---|
-| `#[handles]` | `_ *handles.It, cmd Cmd` | first parameter `&Msg` (or `&dyn Any` to handle everything); `&self` optional |
+| `#[handles]` | `_ *handles.It, cmd Cmd` | first parameter `&Msg` (or `&dyn Any` to handle everything); `&self` optional; also on a free function |
 | `#[provides]` | `_ *provides.It` | returns the provided value; key = return type; `&self` optional |
 | `#[maps]`, `#[maps(key = "fmt")]` | `_ *maps.It` / `maps.Format` | `&Src` → target value |
 | `#[creates]` | `_ *creates.It` | returns a new instance |
@@ -548,6 +548,14 @@ let late: Instance = Json::new(&ctx).decode_slice_any(bytes).await?;  // type fr
 - The macro recognizes return shapes (`Option`, `Result`, `Effects`, ..) from how the type is written, so a
   type alias over one of them is treated as a plain value. A trait-based approach would need
   specialization, which stable Rust does not have. Spell the wrapper out.
+- **Free functions** (`#[handles] fn f(..)` and the other role attributes):
+  - the function becomes a type named `f`, so `f(..)` is no longer a call; use `f::f(..)`;
+  - the name `f` must be free in the type namespace of its module (no other struct, enum, trait or module
+    called `f`);
+  - they can't be generic, and `#[constructor]`, `#[init]` and the `#[handler(..)]` options
+    (`single`, `scoped`, `implements`, handler-wide filters) need an `impl` block;
+  - the role macros must be imported (`use miruken::handles;`), unlike inside an `impl`, where
+    `#[handler]` strips them first.
 
 ## Tests
 
@@ -643,6 +651,7 @@ detail in the source before relying on it for something subtle.
 | add an error | `error.rs` (`Error` + `Display` + `source`) |
 | add a feature module | `setup.rs` (`Feature`), `api/json.rs` (`Feature` + `JsonTypes`) as a model, `Cargo.toml` `[features]` |
 | change attributes or generated code | `miruken-macros/src/lib.rs` |
+| change how a role attribute works on a free function | `free_function` and `role_attribute!` in `miruken-macros/src/lib.rs` |
 | add messaging / transport pieces | `api/mod.rs` (`Message`, `post`/`send`/`publish`, `Feature`), `api/route.rs`, `api/schedule.rs` |
 
 ### How a callback is handled
@@ -718,6 +727,11 @@ The batch and stash travel into nested calls automatically, because handlers rec
 
 The macro is in `miruken-macros/src/lib.rs`:
 
+0. **Free functions.** `#[handles]`, `#[provides]`, `#[maps]`, `#[creates]`, `#[validates]` and
+   `#[policy]` are also real attribute macros, declared by `role_attribute!`. On a function,
+   `free_function` rewrites it into `struct f {}` plus a `#[::miruken::handler] impl f` that holds the
+   function with its attributes, then stops: stages 1 to 6 run on that impl. On a method with a receiver it
+   reports "needs #[handler] on the impl block". Inside a `#[handler]` impl they never expand.
 1. **Collecting.** `collect_methods` reads each method's attributes, listed in `METHOD_ATTRS`, into a
    `MethodInfo` with a `Role` (Handles, Provides, Policy, Constructor or Init). It reads parameter
    attributes, listed in `PARAM_ATTRS`, into `ParamInfo`s, and strips both so rustc never sees them. Each
@@ -752,6 +766,8 @@ The macro is in `miruken-macros/src/lib.rs`:
 - **A new policy:** add a marker type implementing `Policy` with a `Variance`. Methods use
   `#[policy(P)]` (`key = ".."` and `group = ".."` are optional). Calls use `ctx.policy::<P>()`. A short
   attribute such as `#[validates]` is a macro alias that maps to `Role::Policy` with a fixed policy path.
+  To add one, put its name in `METHOD_ATTRS` and in `collect_method`'s match, then in the `role_attribute!`
+  list and the `pub use miruken_macros::{..}` line in `lib.rs`, so it also works on free functions.
 - **A `Composer` method in a feature module:** write an inherent `impl Composer { .. }` block in that
   module. That's allowed within the same crate; see `api/mod.rs`, `validates.rs` and `batch.rs`.
 - **A shared service for a feature:** register it with `Setup::instance` as a `#[handler(no_constructor)]`
@@ -1228,8 +1244,7 @@ polymorphic types could be supported, then to add that capability to the end of 
 - **Verification:** `cargo fmt --all --check`, clippy `--workspace --all-features --all-targets
   -D warnings`, `cargo test --workspace` with all features and with no default features, and
   `cargo doc --no-deps -p miruken` (no warnings) all pass.
-- Free functions with `#[handles]` are not supported yet; this change only makes `self` optional inside
-  an `impl` block.
+- Free functions with `#[handles]` were not supported by this change; entry 22 adds them.
 - **Decision:** the first version skipped resolving the handler for a method without `&self`. That was
   reverted so a method's signature can't change construction, lifestyle or cycle checks: a method
   without `&self` is a style choice, not an optimization.
