@@ -246,6 +246,63 @@ struct BindingOpts {
     open: bool,
     /// `group = ".."` (repeatable): only match callbacks requesting the group.
     groups: Vec<LitStr>,
+    /// `meta(k = "v")`, `qualifier = Q`, `for_type = P`, `for_graph = P`,
+    /// `constraint = expr`: constraint expressions for the binding.
+    constraints: Vec<TokenStream2>,
+}
+
+/// The binding constraint options every binding attribute accepts.
+const CONSTRAINT_OPTS: &[&str] = &["named", "meta", "qualifier", "constraint"];
+/// `for_type` / `for_graph`: only for bindings that provide (`#[provides]`, `#[constructor]`).
+const FOR_OPTS: &[&str] = &["for_type", "for_graph"];
+
+/// `meta(k = "v", ..)` as a `Metadata` constraint expression.
+fn metadata_constraint(pairs: &[(LitStr, LitStr)]) -> TokenStream2 {
+    let with = pairs.iter().map(|(k, v)| quote!(.with(#k, #v)));
+    quote!(::miruken::constraint::Metadata::new() #(#with)*)
+}
+
+/// A constraint option given as `name = value` (`qualifier`, `for_type`, `for_graph`,
+/// `constraint`).
+fn constraint_option(name: &str, input: ParseStream) -> syn::Result<TokenStream2> {
+    Ok(match name {
+        "qualifier" => {
+            let ty: Type = input.parse()?;
+            quote_spanned!(ty.span()=> ::miruken::constraint::Qualifier::<#ty>::new())
+        }
+        "for_type" => {
+            let ty: Type = input.parse()?;
+            quote_spanned!(ty.span()=> ::miruken::constraint::For::<#ty>::new())
+        }
+        "for_graph" => {
+            let ty: Type = input.parse()?;
+            quote_spanned!(ty.span()=> ::miruken::constraint::ForGraph::<#ty>::new())
+        }
+        _ => {
+            let expr: Expr = input.parse()?;
+            quote_spanned!(expr.span()=> #expr)
+        }
+    })
+}
+
+/// The pairs of `meta(k = "v", ..)` (keys are identifiers or strings).
+fn parse_meta_pairs(content: ParseStream) -> syn::Result<Vec<(LitStr, LitStr)>> {
+    let mut pairs = Vec::new();
+    while !content.is_empty() {
+        let key = if content.peek(LitStr) {
+            content.parse::<LitStr>()?
+        } else {
+            let ident: Ident = content.parse()?;
+            LitStr::new(&ident.to_string(), ident.span())
+        };
+        content.parse::<Token![=]>()?;
+        pairs.push((key, content.parse()?));
+        if content.is_empty() {
+            break;
+        }
+        content.parse::<Token![,]>()?;
+    }
+    Ok(pairs)
 }
 
 impl BindingOpts {
@@ -260,6 +317,16 @@ fn lifestyle(lifestyle: Option<LifestyleOpt>) -> Option<TokenStream2> {
         LifestyleOpt::Scoped => Some(quote!(.scoped())),
         LifestyleOpt::Rooted => Some(quote!(.rooted())),
     }
+}
+
+/// `options` plus the constraint options (and `for_type`/`for_graph` when `provides`).
+fn with_constraints<'a>(options: &[&'a str], provides: bool) -> Vec<&'a str> {
+    let mut all = options.to_vec();
+    all.extend_from_slice(CONSTRAINT_OPTS);
+    if provides {
+        all.extend_from_slice(FOR_OPTS);
+    }
+    all
 }
 
 fn parse_binding_opts(attr: &Attribute, allowed: &[&str]) -> syn::Result<BindingOpts> {
@@ -286,6 +353,16 @@ fn parse_binding_opts(attr: &Attribute, allowed: &[&str]) -> syn::Result<Binding
             "skip_filters" => opts.skip_filters = true,
             "any" => opts.open = true,
             "group" => opts.groups.push(meta.value()?.parse()?),
+            "meta" => {
+                let content;
+                parenthesized!(content in meta.input);
+                let pairs = parse_meta_pairs(&content)?;
+                opts.constraints.push(metadata_constraint(&pairs));
+            }
+            "qualifier" | "for_type" | "for_graph" | "constraint" => {
+                let value = meta.value()?;
+                opts.constraints.push(constraint_option(&name, value)?);
+            }
             other => return Err(meta.error(format!("unsupported option `{other}`"))),
         }
         Ok(())
@@ -317,6 +394,8 @@ struct PolicyAttr {
     key: Option<LitStr>,
     skip_filters: bool,
     groups: Vec<LitStr>,
+    named: Option<LitStr>,
+    constraints: Vec<TokenStream2>,
 }
 
 impl Parse for PolicyAttr {
@@ -326,6 +405,8 @@ impl Parse for PolicyAttr {
             key: None,
             skip_filters: false,
             groups: Vec::new(),
+            named: None,
+            constraints: Vec::new(),
         };
         while input.peek(Token![,]) {
             input.parse::<Token![,]>()?;
@@ -343,10 +424,24 @@ impl Parse for PolicyAttr {
                     input.parse::<Token![=]>()?;
                     attr.groups.push(input.parse()?);
                 }
+                "named" => {
+                    input.parse::<Token![=]>()?;
+                    attr.named = Some(input.parse()?);
+                }
+                "meta" => {
+                    let content;
+                    parenthesized!(content in input);
+                    let pairs = parse_meta_pairs(&content)?;
+                    attr.constraints.push(metadata_constraint(&pairs));
+                }
+                name @ ("qualifier" | "constraint") => {
+                    input.parse::<Token![=]>()?;
+                    attr.constraints.push(constraint_option(name, input)?);
+                }
                 _ => {
                     return Err(syn::Error::new(
                         ident.span(),
-                        "unsupported option; expected one of: key, group, skip_filters",
+                        "unsupported option; expected one of: key, group, skip_filters, named, meta, qualifier, constraint",
                     ))
                 }
             }
@@ -385,6 +480,8 @@ struct ParamInfo {
     ty: Type,
     key: Option<LitStr>,
     named: Option<LitStr>,
+    /// `#[constraint(expr)]` (repeatable): constraints the resolution requires.
+    constraints: Vec<Expr>,
     strict: bool,
     resolver: Option<Type>,
     meta: Vec<Expr>,
@@ -504,7 +601,7 @@ const METHOD_ATTRS: &[&str] = &[
     "skip_filters",
     "meta",
 ];
-const PARAM_ATTRS: &[&str] = &["key", "named", "strict", "resolver", "meta"];
+const PARAM_ATTRS: &[&str] = &["key", "named", "constraint", "strict", "resolver", "meta"];
 
 fn is_ours(attr: &Attribute, names: &[&str]) -> bool {
     attr.path()
@@ -564,27 +661,34 @@ fn collect_method(f: &mut ImplItemFn) -> syn::Result<Option<MethodInfo>> {
         };
         let result = match name.as_str() {
             "handles" => set_role(Role::Handles)
-                .and_then(|_| parse_binding_opts(attr, &["skip_filters"]))
+                .and_then(|_| parse_binding_opts(attr, &with_constraints(&["skip_filters"], false)))
                 .map(|o| opts = o),
             "provides" => set_role(Role::Provides)
                 .and_then(|_| {
                     parse_binding_opts(
                         attr,
-                        &[
-                            "any",
-                            "key",
-                            "named",
-                            "single",
-                            "scoped",
-                            "rooted",
-                            "strict",
-                            "skip_filters",
-                        ],
+                        &with_constraints(
+                            &[
+                                "any",
+                                "key",
+                                "single",
+                                "scoped",
+                                "rooted",
+                                "strict",
+                                "skip_filters",
+                            ],
+                            true,
+                        ),
                     )
                 })
                 .map(|o| opts = o),
             "constructor" => set_role(Role::Constructor)
-                .and_then(|_| parse_binding_opts(attr, &["single", "scoped", "rooted"]))
+                .and_then(|_| {
+                    parse_binding_opts(
+                        attr,
+                        &with_constraints(&["single", "scoped", "rooted"], true),
+                    )
+                })
                 .map(|o| opts = o),
             "policy" => set_role(Role::Policy)
                 .and_then(|_| attr.parse_args::<PolicyAttr>())
@@ -593,21 +697,29 @@ fn collect_method(f: &mut ImplItemFn) -> syn::Result<Option<MethodInfo>> {
                     opts.key = pa.key;
                     opts.skip_filters = pa.skip_filters;
                     opts.groups = pa.groups;
+                    opts.named = pa.named;
+                    opts.constraints = pa.constraints;
                 }),
             "maps" => set_role(Role::Policy)
-                .and_then(|_| parse_binding_opts(attr, &["key", "skip_filters"]))
+                .and_then(|_| {
+                    parse_binding_opts(attr, &with_constraints(&["key", "skip_filters"], false))
+                })
                 .map(|o| {
                     policy = Some(syn::parse_quote!(::miruken::Maps));
                     opts = o;
                 }),
             "validates" => set_role(Role::Policy)
-                .and_then(|_| parse_binding_opts(attr, &["group", "skip_filters"]))
+                .and_then(|_| {
+                    parse_binding_opts(attr, &with_constraints(&["group", "skip_filters"], false))
+                })
                 .map(|o| {
                     policy = Some(syn::parse_quote!(::miruken::validates::Validates));
                     opts = o;
                 }),
             "creates" => set_role(Role::Policy)
-                .and_then(|_| parse_binding_opts(attr, &["key", "skip_filters"]))
+                .and_then(|_| {
+                    parse_binding_opts(attr, &with_constraints(&["key", "skip_filters"], false))
+                })
                 .map(|o| {
                     policy = Some(syn::parse_quote!(::miruken::Creates));
                     opts = o;
@@ -688,6 +800,7 @@ fn collect_method(f: &mut ImplItemFn) -> syn::Result<Option<MethodInfo>> {
                     ty: (*pt.ty).clone(),
                     key: None,
                     named: None,
+                    constraints: Vec::new(),
                     strict: false,
                     resolver: None,
                     meta: Vec::new(),
@@ -705,6 +818,7 @@ fn collect_method(f: &mut ImplItemFn) -> syn::Result<Option<MethodInfo>> {
                     let r = match name.as_str() {
                         "key" => attr.parse_args().map(|k| param.key = Some(k)),
                         "named" => attr.parse_args().map(|n| param.named = Some(n)),
+                        "constraint" => attr.parse_args().map(|c| param.constraints.push(c)),
                         "strict" => attr.meta.require_path_only().map(|_| param.strict = true),
                         "resolver" => attr.parse_args().map(|t| param.resolver = Some(t)),
                         "meta" => attr.parse_args().map(|m| param.meta.push(m)),
@@ -795,8 +909,12 @@ fn gen_dependencies(params: &[ParamInfo], prefix: &str, args: &mut Args) {
         let named = p.named.as_ref().map(|n| quote!(.named(#n)));
         let strict = p.strict.then(|| quote!(.strict()));
         let meta = p.meta.iter().map(|m| quote!(.meta(#m)));
+        let constraints = p
+            .constraints
+            .iter()
+            .map(|c| quote_spanned!(c.span()=> .constraint(#c)));
         args.setup.push(quote_spanned! {p.span=>
-            let #spec = ::std::sync::Arc::new(::miruken::DepSpec::new(#name) #key #named #strict #(#meta)*);
+            let #spec = ::std::sync::Arc::new(::miruken::DepSpec::new(#name) #key #named #(#constraints)* #strict #(#meta)*);
         });
         args.captures.push(spec.clone());
         if let (Type::Reference(r), None) = (&p.ty, &p.resolver) {
@@ -1107,6 +1225,18 @@ fn gen_inits(inits: &[&MethodInfo], args: &mut Args) -> syn::Result<TokenStream2
     Ok(quote!(#(#stmts)*))
 }
 
+/// `.named(..)` and `.constraint(..)` calls for a binding's constraint options.
+fn constraint_modifiers(opts: &BindingOpts) -> Vec<TokenStream2> {
+    let mut mods = Vec::new();
+    if let Some(n) = &opts.named {
+        mods.push(quote!(.named(#n)));
+    }
+    for c in &opts.constraints {
+        mods.push(quote!(.constraint(#c)));
+    }
+    mods
+}
+
 fn binding_modifiers(m: &MethodInfo) -> TokenStream2 {
     let mut mods = Vec::new();
     mods.extend(m.opts.lifestyle());
@@ -1116,9 +1246,7 @@ fn binding_modifiers(m: &MethodInfo) -> TokenStream2 {
     if m.opts.skip_filters {
         mods.push(quote!(.skip_filters()));
     }
-    if let Some(n) = &m.opts.named {
-        mods.push(quote!(.named(#n)));
-    }
+    mods.extend(constraint_modifiers(&m.opts));
     for g in &m.opts.groups {
         mods.push(quote!(.group(#g)));
     }
@@ -1483,10 +1611,14 @@ fn gen_constructor(
         body,
         conv.expr,
     );
+    let constraints = ctor
+        .map(|c| constraint_modifiers(&c.opts))
+        .unwrap_or_default();
     Ok(quote! {
         #binding
         .kind(::miruken::BindingKind::Constructor)
         #lifestyle
+        #(#constraints)*
     })
 }
 
@@ -1571,7 +1703,13 @@ fn expand(
                 },
                 quote!(::core::result::Result::Ok(::miruken::Outcome::Value(::miruken::Instance::of::<#ty>(__this)))),
             );
-            bindings.push(quote!(#binding .kind(::miruken::BindingKind::Implements)));
+            // Each `implements` binding answers like the constructor: same constraints.
+            let constraints = ctors
+                .first()
+                .map(|c| constraint_modifiers(&c.opts))
+                .unwrap_or_default();
+            bindings
+                .push(quote!(#binding .kind(::miruken::BindingKind::Implements) #(#constraints)*));
         }
     }
 

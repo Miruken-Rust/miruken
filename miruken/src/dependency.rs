@@ -5,15 +5,17 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use crate::constraint::{Constraint, Named};
 use crate::{Composer, Error, Key};
 
 /// Per-parameter metadata collected from attributes such as `#[key]`, `#[named]`,
-/// `#[strict]` and `#[meta]` (Go encodes the same in `*struct{ args.Key `of:"x"` }`).
+/// `#[constraint]`, `#[strict]` and `#[meta]` (Go encodes the same in `*struct{ args.Key `of:"x"` }`).
 #[must_use]
 pub struct DepSpec {
     name: &'static str,
     key: Option<Cow<'static, str>>,
-    named: Option<Cow<'static, str>>,
+    /// Constraints the resolution requires (`#[named]`, `#[constraint]`).
+    constraints: Vec<Arc<dyn Constraint>>,
     strict: bool,
     metadata: Vec<Box<dyn Any + Send + Sync>>,
 }
@@ -23,7 +25,7 @@ impl DepSpec {
         DepSpec {
             name,
             key: None,
-            named: None,
+            constraints: Vec::new(),
             strict: false,
             metadata: Vec::new(),
         }
@@ -34,9 +36,20 @@ impl DepSpec {
         self
     }
 
-    pub fn named(mut self, name: impl Into<Cow<'static, str>>) -> Self {
-        self.named = Some(name.into());
+    /// Requires a [`Named`] constraint.
+    pub fn named(self, name: impl Into<Cow<'static, str>>) -> Self {
+        self.constraint(Named::new(name))
+    }
+
+    /// Requires `constraint` (`#[constraint(expr)]`).
+    pub fn constraint(mut self, constraint: impl Constraint) -> Self {
+        self.constraints.push(Arc::new(constraint));
         self
+    }
+
+    /// The constraints the resolution requires.
+    pub fn constraints(&self) -> &[Arc<dyn Constraint>] {
+        &self.constraints
     }
 
     pub fn strict(mut self) -> Self {
@@ -75,7 +88,7 @@ impl DepSpec {
         many: bool,
     ) -> Result<Vec<Arc<T>>, Error> {
         composer
-            .provide_typed::<T>(self.key_for::<T>(), self.named.clone(), many)
+            .provide_constrained::<T>(self.key_for::<T>(), &self.constraints, many)
             .await
     }
 
@@ -151,7 +164,7 @@ impl Dependency for Composer {
 pub struct Lazy<T: ?Sized> {
     composer: Composer,
     key: Key,
-    named: Option<Cow<'static, str>>,
+    constraints: Vec<Arc<dyn Constraint>>,
     name: &'static str,
     _marker: PhantomData<fn() -> Arc<T>>,
 }
@@ -171,7 +184,7 @@ impl<T: ?Sized + Send + Sync + 'static> Lazy<T> {
     pub async fn try_get(&self) -> Result<Option<Arc<T>>, Error> {
         Ok(self
             .composer
-            .provide_typed::<T>(self.key.clone(), self.named.clone(), false)
+            .provide_constrained::<T>(self.key.clone(), &self.constraints, false)
             .await?
             .into_iter()
             .next())
@@ -183,7 +196,7 @@ impl<T: ?Sized> Clone for Lazy<T> {
         Lazy {
             composer: self.composer.clone(),
             key: self.key.clone(),
-            named: self.named.clone(),
+            constraints: self.constraints.clone(),
             name: self.name,
             _marker: PhantomData,
         }
@@ -201,7 +214,7 @@ impl<T: ?Sized + Send + Sync + 'static> Dependency for Lazy<T> {
         Ok(Lazy {
             composer: composer.detached(),
             key: spec.key_for::<T>(),
-            named: spec.named.clone(),
+            constraints: spec.constraints.clone(),
             name: spec.name,
             _marker: PhantomData,
         })
@@ -226,7 +239,7 @@ impl fmt::Debug for DepSpec {
         f.debug_struct("DepSpec")
             .field("name", &self.name)
             .field("key", &self.key)
-            .field("named", &self.named)
+            .field("constraints", &self.constraints)
             .field("strict", &self.strict)
             .field("metadata", &self.metadata.len())
             .finish()

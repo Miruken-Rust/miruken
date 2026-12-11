@@ -51,6 +51,7 @@ assert_eq!(reply, "Hello World");
 | Handles / provides, dependency injection, constructors, `#[init]` | Done |
 | Filters (handler, method, global; ordering, `required`, `skip_filters`) | Done |
 | What a handler can see: `&HandleContext` parameters, public callbacks and results, binding metadata (`#[meta]`) | Done |
+| Constraints: `Named`, `Metadata`, `Qualifier<Q>`, custom `Constraint`s on bindings and calls; contextual providers (`for_type`, `for_graph`); constraints on authorization | Done |
 | Async (runtime-agnostic, `async fn` everywhere) | Done |
 | Lifestyles: transient, `single`, `scoped`, `rooted`; child contexts, handlers added to a context | Done |
 | Per-call builders (Go's `BuildUp`): `with`, `with_handler(s)`, mutable handler lists, call semantics (`broadcast`, `best_effort`, `notify`), options (`#[derive(Options)]`, `with_options`, `FromOptions`), per-call filters and interceptors | Done |
@@ -71,7 +72,7 @@ assert_eq!(reply, "Hello World");
 | `security/jwt` and `security/jwt/jwks`: JWT login module, JWKS documents over http(s) | Done (`jwt`, `jwks` features) |
 | `api/http` (`miruken-http` crate): server `/process` and `/publish` with mapped error status codes; client router for `http(s)` routes with policies; request-scoped contexts; Basic/Bearer authentication and 401/403 for access denied; OpenAPI 3.1 document and Swagger UI | Done (`security`, `openapi` features) |
 
-There are 511 integration tests: 425 in `miruken` (291 with the default features; one of them runs the compile-fail cases) and 86 in `miruken-http` (53 without its `security` and `openapi` features). There are 41 doctests: 34 in `miruken` (17 with the default features; 3 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 539 integration tests: 453 in `miruken` (317 with the default features; one of them runs the compile-fail cases) and 86 in `miruken-http` (53 without its `security` and `openapi` features). There are 43 doctests: 36 in `miruken` (19 with the default features; 3 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -88,6 +89,7 @@ miruken-rs/
 │   │   ├── policy.rs       Policy trait, Variance, Handles/Provides/Maps/Creates
 │   │   ├── binding.rs      Binding, Invocation, HandlerDescriptor, dispatch/invoke
 │   │   ├── composer.rs     Composer (all async operations), PolicyCall
+│   │   ├── constraint.rs   Constraint trait; Named, Metadata, Qualifier, Group, For, ForGraph
 │   │   ├── dependency.rs   Dependency, DepSpec, Resolver, Lazy
 │   │   ├── filter.rs       Filter, Next, HandleContext, FilterSpec
 │   │   ├── context.rs      Context (scopes, child contexts, stored values)
@@ -346,7 +348,8 @@ fn anything(key: &Key, ctx: &HandleContext<'_>) -> Option<Instance> {
 }
 ```
 
-Parameter attributes are `#[key("..")]`, `#[named("..")]`, `#[strict]`, `#[resolver(R)]` and `#[meta(expr)]`.
+Parameter attributes are `#[key("..")]`, `#[named("..")]`, `#[constraint(expr)]` (see
+[Constraints](#constraints)), `#[strict]`, `#[resolver(R)]` and `#[meta(expr)]`.
 A `Resolver<T>` is a custom per-parameter resolver. One resolver instance exists per binding, so it may
 cache, and it can read `#[meta]` values. This is the equivalent of Go's tag-driven `DependencyResolver`.
 
@@ -355,6 +358,80 @@ cache, and it can read `#[meta]` values. This is the equivalent of Go's tag-driv
 An unresolvable dependency is a *soft* error, as with Go's `UnresolvedArgError`: that binding doesn't match
 and dispatch tries the next one. Dependency **cycles** are detected through a resolution stack carried by
 the `Composer`. That stack travels across `.await` points and uses no thread-locals.
+
+### Constraints
+
+Constraints (Go's `constraint.go`, `provides/for.go`; `miruken::constraint`) decide which bindings may
+answer a call beyond its policy and key. **Bindings declare** them, **calls require** them:
+
+```rust
+use miruken::constraint::{Metadata, Named, Qualifier};
+
+struct Programmer;                                         // a marker type (Go's Qualifier[Programmer])
+
+#[handler]
+impl People {
+    #[provides(single, meta(job = "Doctor"))]              // Metadata: string key/value pairs
+    fn doctor() -> Arc<dyn Person> { .. }
+    #[provides(single, qualifier = Programmer)]            // Qualifier<Programmer>
+    fn programmer() -> Arc<dyn Person> { .. }
+}
+
+#[handler(implements(dyn AppSettings))]
+impl LocalSettings {
+    #[constructor(single, named = "local")]                // also applies to the implements bindings
+    fn new() -> Self { .. }
+}
+
+#[handler]
+impl Hospital {
+    #[constructor]
+    fn new(
+        #[constraint(Metadata::new().with("job", "Doctor"))] doctor: Arc<dyn Person>,
+        #[constraint(Qualifier::<Programmer>::new())] programmer: Arc<dyn Person>,
+        #[named("local")] settings: Arc<dyn AppSettings>,
+    ) -> Self { .. }
+}
+
+let local = ctx.with_constraint(Named::new("local")).require::<dyn AppSettings>().await?;
+```
+
+- **On bindings:** `named = ".."`, `meta(k = "v", ..)`, `qualifier = Q`, `constraint = expr` (any
+  `Constraint` value) on `#[handles]`, `#[provides]`, `#[constructor]`, `#[policy(P, ..)]`, `#[maps]`,
+  `#[creates]` and `#[validates]`; `for_type = P` and `for_graph = P` on `#[provides]` and
+  `#[constructor]`. By hand: `Binding::constraint(c)`, `named(..)`, `group(..)`. Constructor constraints
+  also go on the handler's `implements(..)` bindings, so `dyn AppSettings` resolves by name.
+- **On calls:** `ctx.with_constraint(c)` (a layer: it applies to the calls made through that composer, not
+  to the nested calls their handlers make), `resolve_named`, the parameter attributes `#[named("..")]` and
+  `#[constraint(expr)]`, or `Callback::constrain(c)` / `CallbackBuilder::constraint(c)`.
+- **Matching** (Go's `constraintFilter`). A call that requires nothing matches any binding without
+  *required* constraints whose *implied* ones hold. A call that requires something matches only a binding
+  with constraints: each required one satisfied by one of the binding's, and the binding's required ones
+  all matched. Stored values and `with(..)` values never answer a constrained call (Go's
+  `provides.With`).
+- **Built-ins:** `Named` and `Metadata` (equal names, equal maps), `Qualifier<Q>` (same `Q`), `Group`
+  (validation groups, required and implied: it checks the callback's groups, so bindings without groups
+  still run for any group), `For<P>` and `ForGraph<P>` below.
+- **Your own:** implement `Constraint` (`required()`, `implied()`, `satisfies(required, &HandleContext)`);
+  `required.downcast_ref::<C>()` reads what the call asked for. An implied constraint is checked against the
+  `HandleContext` alone (the callback, the binding, `greedy()`, the composer).
+
+**Contextual providers** (Go's `provides.For[T]` / `ForGraph[T]`). `#[provides(for_type = P)]` applies only
+when the value is a dependency of a `P` being resolved right now; `#[provides(for_graph = P)]` when a `P` is
+anywhere up the resolution chain. Other requests skip them, so declare a fallback after them:
+
+```rust
+#[handler]
+impl ApiProvider {
+    #[provides(for_type = ApiService1)]  fn client1(&self) -> Arc<ApiClient> { .. }
+    #[provides(for_graph = ApiService3)] fn client3(&self) -> Arc<ApiClient> { .. }
+    #[provides]                          fn default_client(&self) -> Arc<ApiClient> { .. }
+}
+```
+
+Rust has no assignability, so "a `P` is being resolved" means a resolution frame whose requested key is
+`P`, whose provider method returns `P`, or whose constructor builds `P` or a handler declaring
+`implements(P)` (so `for_type = dyn Worker` matches every worker's dependencies).
 
 ### Filters
 
@@ -777,6 +854,9 @@ let balance: Money = request.request(&TransferFunds { amount: 20_000 }).await?;
   require_policy: true }` is passed to `authorize_with` or added as options (`ctx.with_options(..)` for
   one call, `Setup::with_options(..)` for all). An `AuthorizeOptions` stored in the context is still read,
   after the layers', for one release. `authorize_any(key, &dyn Any, options)` is the erased form.
+  Constrained policies (Go's `authorizes.Access(h, action, "fast")`): declare
+  `#[policy(Authorizes, named = "fast")]` and ask with `ctx.with_constraint(Named::new("fast"))
+  .authorize(&action)`; only policy methods with a matching constraint answer.
 - **The filter.** `security::Required` authorizes `#[handles]` callbacks at order 750
   (`security::FILTER_ORDER`, between logging and validation) and is `required`, so `skip_filters` keeps
   it. Without a resolvable subject the binding is not handled; a subject with the `System` principal skips
@@ -1128,7 +1208,11 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `FilterFunc(callback, greedy, composer, proceed)`, `Reentrant` | `Interceptor` trait with `Proceed`, `ctx.intercept(i)`, `ctx.reentrant(i)` | a closure can't return a future that borrows its arguments |
 | `UseFilters`, `ProvideFilters`, `DisableFilters`, `EnableFilters` | `use_filters([..])`, `skip_filters()`, `enable_filters()` (`FilterOptions`) | |
 | `SuppressDispatch` | not needed | layers never dispatch to themselves as plain instances |
-| Constraints in general | `named` (callback-required) and `group` (binding-required) | covers the tested uses |
+| Constraints passed to `Resolve`/`Command` (`"local"`, `map[any]any{..}`, `Doctor{}`) | `ctx.with_constraint(c)`, `resolve_named`, `#[named]` / `#[constraint(expr)]` parameters | typed values instead of `any` arguments |
+| Constraints from struct tags (`constraint.Named` with a `name` tag, embedded `Metadata`, `Qualifier[T]`) | binding options `named`, `meta(k = "v")`, `qualifier = T`, `constraint = expr` | `Metadata` holds strings (all a tag can give) |
+| `provides.For[T]`/`ForGraph[T]` match by assignability to `T` | `for_type`/`for_graph` match a frame's key, provided type, constructed handler or its `implements` traits | no runtime assignability |
+| Constraints checked by a filter (`constraintFilter`) | checked when a binding is matched | the binding is skipped before its filters run |
+| `validates.Group` on a callback rejects bindings without groups | bindings without groups run for every group (unchanged) | keeps the port's documented validation behaviour |
 | `api.Send(h, msg)` returns a value *or* a promise | `ctx.send(&msg)` is async; routed sends return `Deferred<Instance>` | Rust has no transparent promises |
 | `api.Post/Send/Publish(handler, ..)`, `api.StashPut(handler, ..)` free functions | methods: `ctx.post(..)`, `ctx.stash().put(..)` | methods are discoverable on the type |
 | `either.Monad[error, any]` results | `Result<Instance, Error>` (`api::Response`) | native `Result` |
@@ -1164,7 +1248,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | Principals compared with `==` on string kinds | same concrete type and same `name()` | trait objects have no `==` |
 | `principal.Parse`, `InitWithTag` on principals | not ported | no struct tags |
 | `authorizes.Access(h, action)` returns `(bool, *Promise, error)`; options read from the handler | `ctx.authorize(&action)` is async; options from `authorize_with` or `AuthorizeOptions` options (a stored one is still read for one release) | native async |
-| `authorizes.Access(h, action, "fast")` (constraints) | not ported | add `named` when a use appears |
+| `authorizes.Access(h, action, "fast")` (constraints) | `ctx.with_constraint(Named::new("fast")).authorize(&action)` | constraints are a layer, not variadic arguments |
 | `authorizes.Required` reads principals from binding metadata | `Requires` metadata (`#[meta(Requires::roles([..]))]`), plus `Required::principals([..])` on the filter instance | metadata is type-erased, so principals travel in a `Requires` value rather than as bare principals |
 | `AccessDeniedError{Action}` | `Error::AccessDenied { action: String }` (the action's type name) | `Error` is `Clone` and printable |
 | `http.Policy` with `Apply(req, composer, next)`; `http.Client(c)` ends the pipeline | `HttpPolicy::apply(request, next)` with `next.composer()`; `WithClient(c)` swaps the client and lets later policies run | async trait; a policy after it still applies |
@@ -1250,6 +1334,8 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `tests/builders.rs` (31) | per-call layers: `with` (overrides a stored value without leaking, before providers, trait objects), `with_handler`/`with_handlers` (before registered handlers, most recent first, greedy, raw handlers), nested calls see the layers, captive values from layers and layer handlers, `Setup::with`, ended contexts; semantics (Go's `CallSemantics` Broadcast and BestEffort, not reaching nested calls, best-effort requests and failures, `notify`, merging, `publish`); per-call filters (once per binding, Go's `Skip Pipeline` Implicit/Explicit/Override, skipping per-call filters); interceptors (Go's `Intercept` Default and Reentrant, short-circuit, one added by a handler); `HandlerList` (append, insert, remove, reset, clear) and context handler insert/remove seen by children |
 | `tests/options.rs` (14) | port of Go's options test (Inline, Creates, MergesInline, MergesCreate, Combines, AppendsSlice, NoMatch, FromOptions); per-call `FromOptions`, optional `FromOptions`, per-call before root options, `nested`/`skip` fields, tuple structs |
 | `tests/handles.rs` (13) | commands, requests, `HandleResult`/`Option`/`Result`, greedy, `&dyn Any`, DI (required/optional/many/strict/keyed), custom resolver with metadata, composer injection, raw handlers |
+| `tests/constraints.rs` (17) | port of Go's constraint test (No Constraints Resolve/ResolveAll/Context, Named Resolve/ResolveAll/Inject, Metadata Resolve/ResolveAll/Inject, Qualifier); metadata must match every pair, qualifiers by type, constraints not reaching nested calls, stored and `with` values ignoring constrained calls, layered constraints combining; custom, required and implied constraints on commands; callback and binding constraint accessors |
+| `tests/provides_for.rs` (9) | port of Go's `provides.For` test (Default, Constructor, Method, Interface, Hierarchy); direct requests get the default; `for_type` on the immediate parent only and `for_graph` on any ancestor; `for_type` naming a trait the parent implements |
 | `tests/provides.rs` (8) | providers, constructors, `#[init]`, lifestyles, fallible constructors, `implements(dyn Trait)`, named, cycle detection |
 | `tests/handle_context.rs` (7) | `&HandleContext` parameters: `greedy()` under `command`, `command_all` and `broadcast`; callback, key and policy; a provider reading the requested key (typed and string keys); an open provider reading its binding; a constructor; a free function |
 | `tests/callbacks.rs` (17) | port of Go's callback test (`#Result` single and multiple, async results, `#ReceiveResult`): typed results, `receive` with `many`, `Unit` and `Stop`; `Callback::builder` (input, erased input, named, many, groups, attachment); not handled without an error; a hand-written handler responding |
@@ -1272,7 +1358,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `tests/logs.rs` (7) | `logs` feature: "handling"/"completed" inside a `miruken.handle` span with the handler and callback fields, "failed" with the error, handler events nested in the span, no span for `provides`, configurable span level, nothing without the feature installed |
 | `tests/config.rs` (18) | `config` feature, port of Go's koanf provider test over `ValueProvider`: load (resolve, constructor, method with a nested command, validation), partial (path, array index, flat, method with `Flat` and `Path` metadata), flattening, caching per type/path/flatness and across `Load` parameters, unknown paths and `Option`, no feature installed, `convert_slices` (Go's Nothing, Simple, Sparse, Nested, plus mixed keys) |
 | `tests/config_rs.rs` (4) | `config-rs` feature: an environment source with a `__` separator, Go's `Env` scenario with indexed arrays, a json file overridden by the environment with a `Load` provider and flat loading, missing paths |
-| `tests/security.rs` (36) | `security` feature: port of Go's subject test (principals and credentials added distinct, removed, the immutable system subject), `has_all`/`has_any`/`first`/`find`, port of Go's authorizes test (default, require policy (also per call and as root options), granted, denied without role, granted with role, async policy), the `Required` filter (no subject, granted, denied, role requirements, system subject, global filter, `require_policy`; `Requires` metadata on methods and the handler, with the filter's own principals), login flow validation and json, name/password callbacks, a login module prompting through the composer |
+| `tests/security.rs` (38) | `security` feature: port of Go's subject test (principals and credentials added distinct, removed, the immutable system subject), `has_all`/`has_any`/`first`/`find`, port of Go's authorizes test (default, require policy (also per call and as root options), granted, denied without role, granted with role, async policy, constrained policy; a constraint no policy declares still reads stored options), the `Required` filter (no subject, granted, denied, role requirements, system subject, global filter, `require_policy`; `Requires` metadata on methods and the handler, with the filter's own principals), login flow validation and json, name/password callbacks, a login module prompting through the composer |
 | `tests/login.rs` (17) | `security` feature, the login context (S5): rollback in reverse order, logout order, cached subject and modules, unknown module, factory errors, invalid flow; port of Go's login test (S6): succeed, fail, recover, no modules, logout, login required; with `config`: flows and configurations from a file and the environment, a configured flow, a missing flow, an empty path |
 | `tests/password.rs` (9) | `security` + `config` features, port of Go's password login test: json and environment configurations, success and failure (with logout), missing username and password, invalid `credentials` options, `Credentials` verification and redacted `Debug`, provided verifiers, the module on its own |
 | `tests/jwt.rs` (15) | `jwt` feature: principals and claims from a token, expired token, wrong audience, wrong issuer, wrong signature, key choice by `kid`, a `Token` credential with `login_with`, missing and empty tokens, a module over a `DecodingKey`, invalid options; with `jwks`, against a local http server: key by `kid` and caching, refetch for an unknown `kid`, refetch after the ttl, an unreachable url, login with `jwks.uri` |
@@ -1419,8 +1505,10 @@ detail in the source before relying on it for something subtle.
      out of the index.
 3. **`HandlerDescriptor::dispatch_bindings`** (`binding.rs`) tries the given bindings (all of them for
    `dispatch`) **in declaration order**.
-   - `Binding::matches` checks the same policy, `key.accepts(cb.key())`, the `named` constraint and
-     `group`s.
+   - `Binding::matches` checks the same policy and `key.accepts(cb.key())`, then the constraints
+     (`constraint::check`, Go's `constraintFilter`) against a `HandleContext` over the caller's composer, so
+     an implied constraint such as `For<P>` sees the frame of the binding that asked for the dependency.
+     `Registry::dispatch_type` uses the same check.
    - Each match is invoked. A **soft** error (`NotHandled`, `Unresolved`) means "this binding doesn't
      apply" and is swallowed; any other error fails the callback.
    - `Outcome`s are collected with `Callback::receive`. An `Outcome::Stop(inner)` (a handler method
@@ -1449,11 +1537,11 @@ A `Composer` is cheap to clone. It carries:
 |---|---|
 | `handler` | the registry |
 | `scope` | the `Context`: stored values, added handlers, scoped caches, child links |
-| `stack` | resolution frames, for cycle and captive detection |
+| `stack` | resolution frames, for cycle and captive detection and `for_type`/`for_graph`; a frame keeps the requested key and what its binding resolves (`FrameOwner`: the provided type, or the constructed handler and its `implements` keys) |
 | `batch` | the active batch, if any |
 | `stash` | per-call stash frames |
 | `filters` | the registry's global filters, for batch handlers and handlers added to a context |
-| `layers` | per-call layers (`with`, `with_handler`, `broadcast`, `with_options`, `intercept`, ..), most recent first, plus `Setup`'s root layers |
+| `layers` | per-call layers (`with`, `with_handler`, `broadcast`, `with_options`, `with_constraint`, `intercept`, ..), most recent first, plus `Setup`'s root layers |
 | `boundary` | the layers inherited from the call that handed this composer to a handler |
 
 - `push` (a new frame) keeps everything.
@@ -2732,6 +2820,53 @@ reader).
   `cargo doc --no-deps -p miruken` (no warnings) all pass; 7 new tests in `tests/handle_context.rs`, 17 in
   `tests/callbacks.rs`, 5 in `tests/metadata.rs`, 3 in `tests/security.rs`, one UI case and three
   doctests.
+
+### 42. K1–K3: constraints
+
+- **Request:** TASKS.md K1 (the `Constraint` trait, metadata constraints and qualifiers), K2 (contextual
+  providers: `provides.For` and `ForGraph`) and K3 (constraints on authorization).
+- **The trait (K1).** `miruken::constraint` holds `Constraint` (`required`, `implied`,
+  `satisfies(Option<&dyn Constraint>, &HandleContext)`; `Any` is a supertrait, so `dyn Constraint` has
+  `downcast_ref`/`is` through trait upcasting) and the built-ins `Named`, `Metadata` (a `BTreeMap` of
+  strings), `Qualifier<Q>`, `Group`, `For<P>`, `ForGraph<P>`, plus `constraint::first` (Go's
+  `constraint.First`). `constraint::check` is Go's `constraintFilter`, rule for rule. It runs in
+  `Binding::matches`, which now takes the composer, handler name and `greedy` to build a `HandleContext`
+  (only when either side has constraints), instead of in a filter: a filter would run after `invoke` pushed
+  the binding's own frame, and skipping the binding before its filters is what Go's abort amounts to.
+- **`named` and `group` on top.** `Callback` and `Binding` keep a `Vec<Arc<dyn Constraint>>` instead of
+  `named`/`groups` fields; `named(..)` adds a `Named`, `Binding::group(..)` merges into one `Group` (Go's
+  `Merge`). `name_constraint()`, `groups()` and `Callback::group` keep working. Go's `validates.Group` is
+  required and not implied, and a callback's groups are themselves constraints, which would stop
+  group-less validators from running for a group; the port's `Group` is implied and reads the callback's
+  groups (which stay a plain list, like Go's `validates.It.groups`), so the documented behaviour is
+  unchanged. Stored values, stash values and `with(..)` values skip any constrained call (Go's
+  `len(p.Constraints()) == 0`), not only named ones.
+- **Calls.** `Composer::with_constraint(c)` is a new `Layer::Constraint`; `Composer::handle` adds the
+  constraints above the boundary to the callback, so like semantics they never reach nested calls.
+  `DepSpec` and `Lazy` hold constraints (`#[named]` adds a `Named`, the new `#[constraint(expr)]` parameter
+  attribute anything else); `provide_with(key, constraints, many)` is the untyped entry point. Callbacks
+  gained `constrain`, `constrain_shared`, `constraints()` and `CallbackBuilder::constraint`.
+- **Macro.** Binding attributes accept `named`, `meta(k = "v", ..)` (keys are identifiers or strings),
+  `qualifier = T` and `constraint = expr`; `#[provides]` and `#[constructor]` also `for_type = T` and
+  `for_graph = T`. `#[policy(P, ..)]` parses `named`, `meta`, `qualifier` and `constraint` by hand.
+  Constructor constraints are copied onto the `implements` bindings: in Go the constructor binding answers
+  for the interface directly, here the `implements` binding does. `meta(..)` as a binding *option* is the
+  `Metadata` constraint, while `#[meta(expr)]` as an *attribute* stays D3's binding metadata.
+- **Contextual providers (K2).** `For<P>`/`ForGraph<P>` are implied and required and pass any non-`Provides`
+  callback. A `Frame` now records a `FrameOwner` (Go's logical output type): the provided type for a method,
+  or the handler and its `implements` keys (cached on `HandlerDescriptor`) for constructors and
+  `implements` bindings. `Composer::resolving_for(key, graph)` checks the innermost frame, or every frame.
+  Go's `Hierarchy` case also collects `ApiService3`, whose provider returns a type implementing `Worker`;
+  without assignability the port's cluster gets the three `implements(dyn Worker)` services.
+- **Authorization (K3).** `ctx.with_constraint(Named::new("fast")).authorize(&action)` with
+  `#[policy(Authorizes, named = "fast")]` needed no new API. `authorize_options` now resolves a stored
+  `AuthorizeOptions` through `Composer::inherited()` (the composer as handlers get it), so the caller's
+  constraint doesn't hide the stored options.
+- **Problems.** None in the core; one UI `.stderr` updated for the longer option list of `#[handles]`.
+- **Verification:** `cargo fmt --all --check`, `cargo clippy --workspace --all-features --all-targets -D
+  warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features` and
+  `cargo doc --no-deps -p miruken` (no warnings) all pass; 17 new tests in `tests/constraints.rs`, 9 in
+  `tests/provides_for.rs`, 2 in `tests/security.rs` and two doctests.
 
 ### Possible next steps
 

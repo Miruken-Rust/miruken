@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 
+use crate::constraint::{Constraint, Named};
 use crate::{Handles, Instance, Key, PolicyRef, Provides, Variance};
 
 /// What a binding produced.
@@ -77,7 +78,8 @@ pub struct Callback<'a> {
     key: Key,
     input: Option<&'a (dyn Any + Send + Sync + 'static)>,
     many: bool,
-    named: Option<Cow<'static, str>>,
+    /// What a binding must satisfy to answer (Go's `Callback.Constraints`).
+    constraints: Vec<Arc<dyn Constraint>>,
     groups: Vec<Cow<'static, str>>,
     attachment: Option<&'a (dyn Any + Send + Sync + 'static)>,
     /// Handler instances don't answer for their own type (Go's `provides.Explicit`):
@@ -110,7 +112,7 @@ impl<'a> Callback<'a> {
             key,
             input: Some(input),
             many: false,
-            named: None,
+            constraints: Vec::new(),
             groups: Vec::new(),
             attachment: None,
             explicit: false,
@@ -138,7 +140,7 @@ impl<'a> Callback<'a> {
             key,
             input: None,
             many: false,
-            named: None,
+            constraints: Vec::new(),
             groups: Vec::new(),
             attachment: None,
             explicit: false,
@@ -163,10 +165,31 @@ impl<'a> Callback<'a> {
         self.explicit
     }
 
-    /// Only bindings carrying the same `named` constraint will match.
-    pub fn named(mut self, name: impl Into<Cow<'static, str>>) -> Self {
-        self.named = Some(name.into());
+    /// Only bindings carrying the same `named` constraint will match (requires
+    /// [`Named`]).
+    pub fn named(self, name: impl Into<Cow<'static, str>>) -> Self {
+        self.constrain(Named::new(name))
+    }
+
+    /// Requires `constraint`: only bindings declaring a constraint that satisfies it
+    /// will match (Go's `WithConstraints`). See [`mod@crate::constraint`].
+    pub fn constrain(self, constraint: impl Constraint) -> Self {
+        self.constrain_shared(Arc::new(constraint))
+    }
+
+    /// Like [`constrain`](Callback::constrain) for a shared constraint.
+    pub fn constrain_shared(mut self, constraint: Arc<dyn Constraint>) -> Self {
+        self.constraints.push(constraint);
         self
+    }
+
+    pub(crate) fn push_constraint(&mut self, constraint: Arc<dyn Constraint>) {
+        self.constraints.push(constraint);
+    }
+
+    /// The constraints the callback requires.
+    pub fn constraints(&self) -> &[Arc<dyn Constraint>] {
+        &self.constraints
     }
 
     /// Requests bindings in `group` (e.g. validation groups). Bindings declaring
@@ -204,8 +227,9 @@ impl<'a> Callback<'a> {
         self.many
     }
 
+    /// The name a [`Named`] constraint requires, if any.
     pub fn name_constraint(&self) -> Option<&str> {
-        self.named.as_deref()
+        crate::constraint::first::<Named>(&self.constraints).map(Named::name)
     }
 
     pub fn input<T: Any>(&self) -> Option<&'a T> {
@@ -313,6 +337,12 @@ impl<'a> CallbackBuilder<'a> {
         self
     }
 
+    /// See [`Callback::constrain`].
+    pub fn constraint(mut self, constraint: impl Constraint) -> Self {
+        self.callback = self.callback.constrain(constraint);
+        self
+    }
+
     /// See [`Callback::group`].
     pub fn group(mut self, group: impl Into<Cow<'static, str>>) -> Self {
         self.callback = self.callback.group(group);
@@ -341,8 +371,11 @@ impl fmt::Debug for CallbackBuilder<'_> {
 impl fmt::Debug for Callback<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:?}({})", self.policy, self.key)?;
-        if let Some(n) = &self.named {
-            write!(f, "[named {n:?}]")?;
+        for c in &self.constraints {
+            match c.downcast_ref::<Named>() {
+                Some(n) => write!(f, "[named {:?}]", n.name())?,
+                None => write!(f, "[{c:?}]")?,
+            }
         }
         Ok(())
     }

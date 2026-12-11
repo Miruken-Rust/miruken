@@ -156,7 +156,12 @@
 //! - `#[init]` — run after construction; may take `&mut self` and dependencies
 //! - `#[filter(F, required, order = N)]`, `#[skip_filters]`
 //!
-//! On parameters: `#[key("..")]`, `#[named("..")]`, `#[strict]`, `#[resolver(R)]`, `#[meta(expr)]`.
+//! Binding constraints ([`mod@constraint`]) on any of these: `named = ".."`,
+//! `meta(k = "v")`, `qualifier = Q`, `constraint = expr`; on `#[provides]` and
+//! `#[constructor]` also `for_type = P` and `for_graph = P`.
+//!
+//! On parameters: `#[key("..")]`, `#[named("..")]`, `#[constraint(expr)]`, `#[strict]`,
+//! `#[resolver(R)]`, `#[meta(expr)]`.
 //! A `&T` parameter after the input receives the callback's attachment
 //! ([`Callback::attach`]), such as `&Validation`.
 //! Parameter types are any [`Dependency`]: `Arc<T>`, `Option<Arc<T>>`, `Vec<Arc<T>>`,
@@ -185,6 +190,7 @@ mod callback;
 mod composer;
 #[cfg(feature = "config")]
 pub mod config;
+pub mod constraint;
 mod context;
 mod dependency;
 mod effect;
@@ -207,6 +213,7 @@ pub use batch::{Batcher, Deferred, Fulfill, Settled};
 pub use binding::{Binding, BindingKind, Describe, HandlerDescriptor, Invocation, Lifestyle};
 pub use callback::{Callback, CallbackBuilder, Outcome};
 pub use composer::{Composer, Handler, PolicyCall};
+pub use constraint::Constraint;
 pub use context::Context;
 pub use dependency::{DepSpec, Dependency, Lazy, Resolver};
 pub use effect::{Cascade, Effect, EffectList, Effects};

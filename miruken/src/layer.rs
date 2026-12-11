@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::binding::Source;
 use crate::composer::DynHandler;
+use crate::constraint::Constraint;
 use crate::{
     BoxFuture, Callback, Composer, Describe, Error, FilterSpec, HandleResult, Handler,
     HandlerDescriptor, Instance, Key, Options, Outcome, Provides,
@@ -411,6 +412,8 @@ pub(crate) enum Layer {
     Options(Arc<dyn Any + Send + Sync>),
     /// Go's `FilterFunc` (and `Reentrant` when the flag is set).
     Intercept(Arc<dyn DynInterceptor>, bool),
+    /// A constraint the calls require (Go's `WithConstraints`).
+    Constraint(Arc<dyn Constraint>),
 }
 
 /// One layer and the layers added before it.
@@ -445,6 +448,25 @@ pub(crate) fn semantics(
         }
     }
     semantics
+}
+
+/// The constraints of the layers above `boundary`: the calls made through the
+/// composer require them, the nested calls its handlers make don't.
+pub(crate) fn constraints(
+    head: Option<&Arc<LayerNode>>,
+    boundary: Option<&Arc<LayerNode>>,
+) -> Vec<Arc<dyn Constraint>> {
+    let mut constraints = Vec::new();
+    for node in LayerNode::iter(head) {
+        if boundary.is_some_and(|b| Arc::ptr_eq(b, node)) {
+            break;
+        }
+        if let Layer::Constraint(c) = &node.layer {
+            constraints.push(c.clone());
+        }
+    }
+    constraints.reverse();
+    constraints
 }
 
 /// Merges every `T` in the layers into `into`, the most recently added first;
@@ -500,9 +522,7 @@ pub(crate) fn walk<'a>(
         let next = node.parent.as_ref();
         let result = match &node.layer {
             Layer::Value(key, instance) => {
-                if !cb.policy().is::<Provides>()
-                    || key != cb.key()
-                    || cb.name_constraint().is_some()
+                if !cb.policy().is::<Provides>() || key != cb.key() || !cb.constraints().is_empty()
                 {
                     return walk(composer, next, boundary, fresh, cb, greedy).await;
                 }
@@ -530,7 +550,7 @@ pub(crate) fn walk<'a>(
                     None => result,
                 }
             }
-            Layer::Semantics(_) | Layer::Options(_) => {
+            Layer::Semantics(_) | Layer::Options(_) | Layer::Constraint(_) => {
                 return walk(composer, next, boundary, fresh, cb, greedy).await;
             }
             Layer::Intercept(interceptor, reentrant) => {

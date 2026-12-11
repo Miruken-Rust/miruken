@@ -44,6 +44,10 @@ impl Composer {
     /// answer of the first `#[policy(Authorizes)]` method for it. When none answers,
     /// the action is granted unless the composer's [`AuthorizeOptions`] require a
     /// policy.
+    ///
+    /// Go's `Access(h, action, constraints...)` is
+    /// `ctx.with_constraint(c).authorize(&action)`: only policy methods declaring a
+    /// matching constraint (`#[policy(Authorizes, named = "fast")]`) answer.
     pub async fn authorize<A: Any + Send + Sync>(&self, action: &A) -> Result<bool, Error> {
         let options = self.authorize_options().await?;
         self.authorize_any(Key::of::<A>(), action, options).await
@@ -93,7 +97,8 @@ impl Composer {
     /// fallback kept for one release), or the defaults.
     async fn authorize_options(&self) -> Result<AuthorizeOptions, Error> {
         let mut options = self.options::<AuthorizeOptions>().unwrap_or_default();
-        if let Some(stored) = self.resolve::<AuthorizeOptions>().await? {
+        // The caller's constraints are for the action, not for this lookup.
+        if let Some(stored) = self.inherited().resolve::<AuthorizeOptions>().await? {
             crate::Options::merge(&mut options, &stored);
         }
         Ok(options)

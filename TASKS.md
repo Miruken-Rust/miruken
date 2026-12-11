@@ -145,9 +145,9 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] D1 | A `HandleContext` parameter | — |
 | [x] D2 | Public callbacks and results | — |
 | [x] D3 | Binding metadata | — |
-| [ ] K1 | The `Constraint` trait, metadata constraints and qualifiers | B1 |
-| [ ] K2 | Contextual providers: `provides.For` and `ForGraph` | K1 |
-| [ ] K3 | Constraints on authorization | K1 |
+| [x] K1 | The `Constraint` trait, metadata constraints and qualifiers | B1 |
+| [x] K2 | Contextual providers: `provides.For` and `ForGraph` | K1 |
+| [x] K3 | Constraints on authorization | K1 |
 | [ ] A1 | Declared assignability (contravariance, covariance) | — |
 | [ ] A2 | Implied resolution for declared traits | A1 |
 | [ ] Q1 | Greedy requests: `request_all`, `map_all` | — |

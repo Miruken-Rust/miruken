@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::api::stash::{Lookup, StashFrame};
 use crate::batch::BatchState;
+use crate::constraint::Constraint;
 use crate::context::Scope;
 use crate::layer::{self, Layer, LayerNode};
 use std::marker::PhantomData;
@@ -83,9 +84,18 @@ pub(crate) enum Reentry {
     Speculative,
 }
 
+/// What a frame's binding resolves (Go's `LogicalOutputType`), for
+/// [`For`](crate::constraint::For).
+pub(crate) struct FrameOwner {
+    pub(crate) key: Key,
+    /// The traits the handler declares with `implements`.
+    pub(crate) implements: Arc<[Key]>,
+}
+
 struct Frame {
     key: Key,
     lifestyle: Lifestyle,
+    owner: Option<FrameOwner>,
     /// Set when the frame belongs to an open provider (`#[provides(any)]`): the
     /// binding's address. Open providers are offered every key speculatively, so
     /// their frames do not count as cycles for other bindings.
@@ -155,12 +165,12 @@ impl Composer {
             return self.handle_context(cb, greedy).await;
         }
         let semantics = layer::semantics(self.layers.as_ref(), self.boundary.as_ref());
+        for constraint in layer::constraints(self.layers.as_ref(), self.boundary.as_ref()) {
+            cb.push_constraint(constraint);
+        }
         let greedy = semantics.broadcast.unwrap_or(greedy);
         // Handlers get a composer whose layers all count as inherited.
-        let composed = Composer {
-            boundary: self.layers.clone(),
-            ..self.clone()
-        };
+        let composed = self.inherited();
         let result = layer::walk(
             &composed,
             self.layers.as_ref(),
@@ -174,6 +184,16 @@ impl Composer {
             layer::best_effort(result)
         } else {
             result
+        }
+    }
+
+    /// This composer as handlers receive it: its layers count as inherited, so
+    /// semantics, constraints and non-reentrant interceptors don't apply to calls
+    /// made through it (Go's `Composition`).
+    pub(crate) fn inherited(&self) -> Composer {
+        Composer {
+            boundary: self.layers.clone(),
+            ..self.clone()
         }
     }
 
@@ -208,7 +228,7 @@ impl Composer {
         if provides {
             result = match StashFrame::lookup(self.stash.as_deref(), cb.key()) {
                 // A stash value (Composer::stash) wins; a hidden one also hides the context.
-                Lookup::Found(instance) if cb.name_constraint().is_none() => {
+                Lookup::Found(instance) if cb.constraints().is_empty() => {
                     HandleResult::from(cb.receive(crate::Outcome::Value(instance)))
                 }
                 Lookup::Hidden => HandleResult::NOT_HANDLED,
@@ -302,6 +322,15 @@ impl Composer {
     #[must_use]
     pub fn with_handler_list(&self, list: HandlerList) -> Composer {
         self.with_layer(Layer::List(list))
+    }
+
+    /// A composer whose calls require `constraint` (Go's `WithConstraints` on a
+    /// call): only bindings declaring a constraint that satisfies it answer. Like
+    /// semantics, it applies to the calls made through this composer, not to the
+    /// nested calls their handlers make. See [`mod@crate::constraint`].
+    #[must_use]
+    pub fn with_constraint(&self, constraint: impl Constraint) -> Composer {
+        self.with_layer(Layer::Constraint(Arc::new(constraint)))
     }
 
     /// A composer whose calls go to every handler, like
@@ -472,12 +501,24 @@ impl Composer {
         named: Option<Cow<'static, str>>,
         many: bool,
     ) -> Result<Vec<Instance>, Error> {
+        let named: Option<Arc<dyn Constraint>> =
+            named.map(|n| Arc::new(crate::constraint::Named::new(n)) as Arc<dyn Constraint>);
+        self.provide_with(key, named.as_slice(), many).await
+    }
+
+    /// Untyped resolution requiring `constraints`.
+    pub async fn provide_with(
+        &self,
+        key: Key,
+        constraints: &[Arc<dyn Constraint>],
+        many: bool,
+    ) -> Result<Vec<Instance>, Error> {
         let mut cb = Callback::provides(key);
         if many {
             cb = cb.many();
         }
-        if let Some(name) = named {
-            cb = cb.named(name);
+        for c in constraints {
+            cb = cb.constrain_shared(c.clone());
         }
         let result = self.handle(&mut cb, many).await;
         if let Some(e) = result.error() {
@@ -492,7 +533,18 @@ impl Composer {
         named: Option<Cow<'static, str>>,
         many: bool,
     ) -> Result<Vec<Arc<T>>, Error> {
-        self.provide(key.clone(), named, many)
+        let named: Option<Arc<dyn Constraint>> =
+            named.map(|n| Arc::new(crate::constraint::Named::new(n)) as Arc<dyn Constraint>);
+        self.provide_constrained(key, named.as_slice(), many).await
+    }
+
+    pub(crate) async fn provide_constrained<T: ?Sized + Send + Sync + 'static>(
+        &self,
+        key: Key,
+        constraints: &[Arc<dyn Constraint>],
+        many: bool,
+    ) -> Result<Vec<Arc<T>>, Error> {
+        self.provide_with(key.clone(), constraints, many)
             .await?
             .into_iter()
             .map(|i| {
@@ -576,11 +628,42 @@ impl Composer {
         None
     }
 
+    /// Whether the resolution this composer works for is resolving `key`: the
+    /// innermost frame only, or (`graph`) any frame up the chain.
+    pub(crate) fn resolving_for(&self, key: &Key, graph: bool) -> bool {
+        let mut frame = self.stack.as_deref();
+        while let Some(f) = frame {
+            let owned = f
+                .owner
+                .as_ref()
+                .is_some_and(|o| &o.key == key || o.implements.contains(key));
+            if &f.key == key || owned {
+                return true;
+            }
+            if !graph {
+                return false;
+            }
+            frame = f.parent.as_deref();
+        }
+        false
+    }
+
     pub(crate) fn push(&self, key: Key, lifestyle: Lifestyle, open: Option<usize>) -> Composer {
+        self.push_owned(key, lifestyle, open, None)
+    }
+
+    pub(crate) fn push_owned(
+        &self,
+        key: Key,
+        lifestyle: Lifestyle,
+        open: Option<usize>,
+        owner: Option<FrameOwner>,
+    ) -> Composer {
         Composer {
             stack: Some(Arc::new(Frame {
                 key,
                 lifestyle,
+                owner,
                 open,
                 parent: self.stack.clone(),
             })),

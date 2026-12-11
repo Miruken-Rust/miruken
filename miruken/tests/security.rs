@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use miruken::constraint::Named;
 use miruken::security::login::{
     Configuration, Flow, Module, ModuleEntry, NameCallback, NameHandler, PasswordCallback,
     PasswordHandler,
@@ -177,6 +178,13 @@ impl TransferFundsAccessPolicy {
         transfer.amount < 10_000 || subject.has_all(&[&Role::new("manager")])
     }
 
+    /// Go's `AuthorizeTransferFast` (`constraint.Named `name:"fast"``): after
+    /// `authorize_transfer`, so unconstrained calls never reach it.
+    #[policy(Authorizes, named = "fast")]
+    async fn authorize_transfer_fast(transfer: &TransferFunds, subject: Arc<Subject>) -> bool {
+        transfer.amount < 1000 && subject.has_all(&[&Role::new("owner")])
+    }
+
     #[policy(Authorizes)]
     async fn authorize_close(_close: &CloseAccount, subject: Arc<Subject>) -> bool {
         subject.has_all(&[&Role::new("owner")])
@@ -286,6 +294,37 @@ fn authorize_async_policy() {
     assert!(!block_on(ctx.authorize(&CloseAccount)).unwrap());
     subject.add_principal(Role::new("owner"));
     assert!(block_on(ctx.authorize(&CloseAccount)).unwrap());
+}
+
+#[test]
+fn authorize_constrained_policy() {
+    // Go's "ConstrainedPolicy": `authorizes.Access(handler, transfer, "fast")`.
+    let subject = Arc::new(Subject::new());
+    let ctx = setup().child();
+    ctx.store_shared(subject.clone());
+    let transfer = TransferFunds { amount: 500 };
+    let fast = ctx.with_constraint(Named::new("fast"));
+    assert!(!block_on(fast.authorize(&transfer)).unwrap());
+    subject.add_principal(Role::new("owner"));
+    assert!(block_on(fast.authorize(&transfer)).unwrap());
+    // Over the fast limit only the constrained policy is asked: denied.
+    assert!(!block_on(fast.authorize(&TransferFunds { amount: 5000 })).unwrap());
+    // Unconstrained calls use the first policy.
+    assert!(block_on(ctx.authorize(&TransferFunds { amount: 5000 })).unwrap());
+}
+
+#[test]
+fn authorize_constraint_without_policy_reads_options() {
+    let ctx = with_subject(&setup(), Subject::new());
+    let transfer = TransferFunds { amount: 500 };
+    // No policy is named "slow": granted, unless the options require a policy.
+    let slow = ctx.with_constraint(Named::new("slow"));
+    assert!(block_on(slow.authorize(&transfer)).unwrap());
+    // Options stored in the context are still found under the constraint.
+    ctx.store(AuthorizeOptions {
+        require_policy: true,
+    });
+    assert!(!block_on(slow.authorize(&transfer)).unwrap());
 }
 
 #[test]

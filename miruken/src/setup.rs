@@ -247,7 +247,7 @@ impl Registry {
             let Some(binding) = descriptor.bindings().get(index) else {
                 continue;
             };
-            if !binding.matches(cb) {
+            if !binding.matches(cb, composer, descriptor.type_name(), greedy) {
                 continue;
             }
             let r = if binding.binding_kind() == BindingKind::Constructor {

@@ -120,7 +120,7 @@ impl Scope {
     /// Offers values stored in this scope and its ancestors (nearest first).
     pub(crate) fn provide_stored(&self, cb: &mut Callback<'_>, greedy: bool) -> HandleResult {
         let mut result = HandleResult::NOT_HANDLED;
-        if cb.name_constraint().is_some() {
+        if !cb.constraints().is_empty() {
             return result;
         }
         let mut scope = Some(self);

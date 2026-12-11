@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use crate::composer::Reentry;
+use crate::composer::{FrameOwner, Reentry};
+use crate::constraint::{self, Constraint, Group, Named};
 use crate::filter::{HandleContext, Next};
 use crate::rt::InstanceCell;
 use crate::{
@@ -54,8 +55,8 @@ pub struct Binding {
     lifestyle: Lifestyle,
     strict: bool,
     skip_filters: bool,
-    named: Option<Cow<'static, str>>,
-    groups: Vec<Cow<'static, str>>,
+    /// Declared constraints: `named`, `group`, metadata, qualifiers, `for_type`, ..
+    constraints: Vec<Arc<dyn Constraint>>,
     filters: Vec<FilterSpec>,
     /// `#[meta(..)]` values: the method's first, then the handler's.
     metadata: Vec<Arc<dyn Any + Send + Sync>>,
@@ -82,8 +83,7 @@ impl Binding {
             lifestyle: Lifestyle::Transient,
             strict: false,
             skip_filters: false,
-            named: None,
-            groups: Vec::new(),
+            constraints: Vec::new(),
             filters: Vec::new(),
             metadata: Vec::new(),
             invoke: Box::new(invoke),
@@ -128,19 +128,50 @@ impl Binding {
         self
     }
 
-    pub fn named(mut self, name: impl Into<Cow<'static, str>>) -> Self {
-        self.named = Some(name.into());
-        self
+    /// Declares a [`Named`] constraint: callbacks requiring this name match.
+    pub fn named(self, name: impl Into<Cow<'static, str>>) -> Self {
+        self.constraint(Named::new(name))
     }
 
-    /// Only match callbacks requesting `group` (see [`Callback::group`]).
+    /// Only match callbacks requesting `group` (see [`Callback::group`]): adds it to
+    /// the binding's [`Group`] constraint.
     pub fn group(mut self, group: impl Into<Cow<'static, str>>) -> Self {
-        self.groups.push(group.into());
+        let group = group.into();
+        for c in &mut self.constraints {
+            if let Some(existing) =
+                Arc::get_mut(c).and_then(|c| (c as &mut dyn Any).downcast_mut::<Group>())
+            {
+                existing.add(group);
+                return self;
+            }
+        }
+        self.constraint(Group::new(group))
+    }
+
+    /// The groups the binding belongs to.
+    pub fn groups(&self) -> &[Cow<'static, str>] {
+        self.find_constraint::<Group>().map_or(&[], Group::groups)
+    }
+
+    /// Declares `constraint` (Go's binding constraints): see [`mod@crate::constraint`].
+    pub fn constraint(self, constraint: impl Constraint) -> Self {
+        self.constraint_shared(Arc::new(constraint))
+    }
+
+    /// Like [`constraint`](Binding::constraint) for a shared constraint.
+    pub fn constraint_shared(mut self, constraint: Arc<dyn Constraint>) -> Self {
+        self.constraints.push(constraint);
         self
     }
 
-    pub fn groups(&self) -> &[Cow<'static, str>] {
-        &self.groups
+    /// The constraints the binding declares.
+    pub fn constraints(&self) -> &[Arc<dyn Constraint>] {
+        &self.constraints
+    }
+
+    /// The first declared constraint of type `C`.
+    pub fn find_constraint<C: Constraint>(&self) -> Option<&C> {
+        constraint::first::<C>(&self.constraints)
     }
 
     pub fn filter(mut self, spec: FilterSpec) -> Self {
@@ -206,21 +237,23 @@ impl Binding {
             .clone()
     }
 
-    pub(crate) fn matches(&self, cb: &Callback<'_>) -> bool {
-        if self.policy != cb.policy() {
+    /// Whether the binding can answer `cb`: same policy, an accepting key and
+    /// satisfied constraints (checked against a [`HandleContext`] over `composer`).
+    pub(crate) fn matches(
+        &self,
+        cb: &Callback<'_>,
+        composer: &Composer,
+        handler: &'static str,
+        greedy: bool,
+    ) -> bool {
+        if self.policy != cb.policy() || !self.key.accepts(cb.key()) {
             return false;
         }
-        let key_matches = self.key.accepts(cb.key());
-        let groups_match = self.groups.is_empty()
-            || cb
-                .groups()
-                .iter()
-                .any(|g| g == "*" || self.groups.contains(g));
-        key_matches
-            && groups_match
-            && cb
-                .name_constraint()
-                .is_none_or(|name| self.named.as_deref() == Some(name))
+        if self.constraints.is_empty() && cb.constraints().is_empty() {
+            return true;
+        }
+        let ctx = HandleContext::new(cb, self, handler, composer, greedy);
+        constraint::check(&self.constraints, &ctx)
     }
 }
 
@@ -315,6 +348,8 @@ pub struct HandlerDescriptor {
     bindings: Vec<Binding>,
     filters: Vec<FilterSpec>,
     metadata: Vec<Arc<dyn Any + Send + Sync>>,
+    /// The keys of its `implements` bindings, for [`For`](crate::constraint::For).
+    implements: Arc<[Key]>,
 }
 
 impl HandlerDescriptor {
@@ -325,12 +360,18 @@ impl HandlerDescriptor {
             bindings: Vec::new(),
             filters: Vec::new(),
             metadata: Vec::new(),
+            implements: Arc::from([]),
         }
     }
 
     /// Adds `binding`, followed by the handler's metadata.
     pub fn binding(mut self, mut binding: Binding) -> Self {
         binding.metadata.extend(self.metadata.iter().cloned());
+        if binding.kind == BindingKind::Implements {
+            let mut keys = self.implements.to_vec();
+            keys.push(binding.key.clone());
+            self.implements = keys.into();
+        }
         self.bindings.push(binding);
         self
     }
@@ -411,7 +452,7 @@ impl HandlerDescriptor {
             let Some(binding) = self.bindings.get(index) else {
                 continue;
             };
-            if !binding.matches(cb) {
+            if !binding.matches(cb, composer, self.type_name, greedy) {
                 continue;
             }
             match self
@@ -470,7 +511,12 @@ impl HandlerDescriptor {
                     });
                 }
             }
-            composer.push(cb.key().clone(), binding.lifestyle, open.then_some(addr))
+            composer.push_owned(
+                cb.key().clone(),
+                binding.lifestyle,
+                open.then_some(addr),
+                self.frame_owner(binding),
+            )
         } else {
             composer.clone()
         };
@@ -522,6 +568,23 @@ impl HandlerDescriptor {
             }
         }
         Ok(outcome)
+    }
+
+    /// What a frame resolving through `binding` resolves (Go's logical output type):
+    /// the handler (and the traits it implements) for constructors and
+    /// `implements`, the returned type for a provider method.
+    fn frame_owner(&self, binding: &Binding) -> Option<FrameOwner> {
+        match binding.kind {
+            BindingKind::Constructor | BindingKind::Implements => Some(FrameOwner {
+                key: self.own_key(),
+                implements: self.implements.clone(),
+            }),
+            BindingKind::Method if !binding.is_open() => Some(FrameOwner {
+                key: binding.key.clone(),
+                implements: Arc::from([]),
+            }),
+            BindingKind::Method => None,
+        }
     }
 
     /// For a [`Provides`] callback, whether `binding` may answer it here: open
@@ -618,8 +681,7 @@ impl fmt::Debug for Binding {
             .field("name", &self.name)
             .field("kind", &self.kind)
             .field("lifestyle", &self.lifestyle)
-            .field("named", &self.named)
-            .field("groups", &self.groups)
+            .field("constraints", &self.constraints)
             .field("filters", &self.filters)
             .field("metadata", &self.metadata.len())
             .finish_non_exhaustive()

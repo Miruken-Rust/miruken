@@ -64,7 +64,8 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | Slice dependency | `Vec<Arc<T>>` | ✅ | | [`dependency.rs`](miruken/src/dependency.rs) |
 | `args.Strict` | `#[strict]` | ✅ | | [`macros`](miruken-macros/src/lib.rs#L688) |
 | `args.Key` | `#[key("..")]` | ✅ | | [`macros`](miruken-macros/src/lib.rs#L686) |
-| Named constraint | `#[named("..")]`, `#[provides(named = "..")]`, `resolve_named` | ✅ | | [`composer.rs`](miruken/src/composer.rs#L321) |
+| Named constraint | `#[named("..")]`, `#[provides(named = "..")]`, `resolve_named` | ✅ | | [`constraint.rs`](miruken/src/constraint.rs#L152) |
+| Constraints on a dependency (`_ *struct{ Doctor }, doctor Person`) | `#[constraint(expr)]` on a parameter | ✅ | | [`dependency.rs`](miruken/src/dependency.rs#L45) |
 | `DependencyResolver` + struct-tag metadata | `#[resolver(R)]` + `#[meta(expr)]`, `DepSpec::metadata::<M>()` | ✅ | | [`dependency.rs`](miruken/src/dependency.rs#L216)<br>[`dependency.rs`](miruken/src/dependency.rs#L13) |
 | `Binding.Metadata()` (struct tags on a binding) | `#[meta(expr)]` on a method, `#[handler(meta(expr))]`; `Binding::metadata::<M>()`, `metadata_all::<M>()` | ✅ | Handler metadata follows each binding's own. | [`binding.rs`](miruken/src/binding.rs#L154)<br>[`binding.rs`](miruken/src/binding.rs#L340) |
 | `*promise.Promise[T]` dependency | `Lazy<T>` | ✅ | resolved on demand, not a promise | [`dependency.rs`](miruken/src/dependency.rs#L151) |
@@ -79,10 +80,17 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 
 | Go | Rust | Status | Notes | Source |
 |---|---|---|---|---|
-| `Named` | `named` | ✅ | | [`composer.rs`](miruken/src/composer.rs#L321) |
-| Group constraint (validation groups) | `group` | ✅ | | [`validates.rs`](miruken/src/validates.rs#L106) |
-| `Constraint`, `ConstraintProvider`, `ConstraintSource`, `Metadata` constraints, custom constraints, `constraint.First` | none | ⚠️ | Only `named` (required by the callback) and `group` (required by the binding) exist. Add more when a use appears. | — |
-| `authorizes.Access(h, action, "fast")` (constraints on authorization) | none | ❌ | same reason | — |
+| `Constraint` (`Required`, `Implied`, `Satisfies`), custom constraints | `constraint::Constraint` trait (`required`, `implied`, `satisfies(Option<&dyn Constraint>, &HandleContext)`) | ✅ | | [`constraint.rs`](miruken/src/constraint.rs#L77) |
+| `constraintFilter` (the matching rules) | checked when a binding is matched, before its filters | ✅ | Same rules; a binding that fails them is skipped rather than aborted in its pipeline. | [`constraint.rs`](miruken/src/constraint.rs#L114) |
+| `Named` | `constraint::Named`; `named = ".."` on bindings, `#[named("..")]`, `resolve_named`, `Callback::named` | ✅ | | [`constraint.rs`](miruken/src/constraint.rs#L152) |
+| `Metadata` | `constraint::Metadata` (string keys and values); `meta(k = "v")` on bindings | ✅ | Go's keys and values are `any`; struct tags only ever give strings. | [`constraint.rs`](miruken/src/constraint.rs#L182) |
+| `Qualifier[T]` | `constraint::Qualifier<T>`; `qualifier = T` on bindings | ✅ | | [`constraint.rs`](miruken/src/constraint.rs#L233) |
+| Group constraint (validation groups) | `constraint::Group` (`group = ".."`) | ✅ | Implied: a callback's groups don't exclude bindings without groups, as before. | [`constraint.rs`](miruken/src/constraint.rs#L272) |
+| `ConstraintSource`, `CallbackBuilder.WithConstraints`, constraints passed to `Resolve`/`Command` | `Composer::with_constraint(c)` (a layer), `Callback::constrain`, `CallbackBuilder::constraint` | ✅ | A layer's constraints apply to the calls made through the composer, not to the nested calls of their handlers. | [`composer.rs`](miruken/src/composer.rs#L332) |
+| `ConstraintProvider`, binding constraints from struct tags, `Merge` | `Binding::constraint`, `named`/`meta`/`qualifier`/`for_type`/`for_graph`/`constraint = expr` on binding attributes | ✅ | `#[constructor(..)]` constraints also go on the `implements` bindings. | [`binding.rs`](miruken/src/binding.rs#L157)<br>[`macros`](miruken-macros/src/lib.rs#L267) |
+| `constraint.First` | `constraint::first::<C>(..)`, `Binding::find_constraint::<C>()` | ✅ | | [`constraint.rs`](miruken/src/constraint.rs#L108) |
+| `provides.For[T]`, `provides.ForGraph[T]` | `constraint::For<T>`, `ForGraph<T>`; `#[provides(for_type = T)]`, `#[provides(for_graph = T)]` | ✅ | `T` matches a frame's requested key, the type a provider method returns, the handler a constructor builds, or a trait it declares with `implements`. | [`constraint.rs`](miruken/src/constraint.rs#L317)<br>[`composer.rs`](miruken/src/composer.rs#L633) |
+| `authorizes.Access(h, action, "fast")` (constraints on authorization) | `ctx.with_constraint(Named::new("fast")).authorize(&action)`, `#[policy(Authorizes, named = "fast")]` | ✅ | | [`security/authorizes.rs`](miruken/src/security/authorizes.rs#L51) |
 
 ## 5. Filters
 
@@ -250,7 +258,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | `principal.Parse`, `InitWithTag` | none | ❌ | There are no struct tags. | — |
 | `authorizes.It`, `Access`, `Required` filter, `AccessDeniedError` | `#[policy(Authorizes)]`, `ctx.authorize(&action)`, `Required::principals([..])`, `Error::AccessDenied` | ✅ | | [`security/authorizes.rs`](miruken/src/security/authorizes.rs#L17)<br>[`security/authorizes.rs`](miruken/src/security/authorizes.rs#L43) |
 | `authorizes.Required` reading principals from binding metadata | `Requires` metadata (`#[meta(Requires::roles([..]))]`) checked with the filter's own principals | ✅ | Metadata is type-erased, so principals travel in a `Requires` value rather than one value per principal. | [`security/authorizes.rs`](miruken/src/security/authorizes.rs#L200) |
-| Authorization constraints | none | ❌ | See §4. | — |
+| Authorization constraints | `with_constraint(..).authorize(..)`, constrained `#[policy(Authorizes, ..)]` | ✅ | See §4. | [`security/authorizes.rs`](miruken/src/security/authorizes.rs#L51) |
 | `login.Context`, `NewFlow`, `Module`, `ModuleEntry`, `Login`/`Logout` | `login::Context::new(flow)` (returns `Result`), `Module` trait, `async login/logout` | ✅ | | [`security/login.rs`](miruken/src/security/login.rs#L311)<br>[`security/login.rs`](miruken/src/security/login.rs#L76) |
 | `login/callback` `Name`/`Password` handlers | `NameCallback`/`PasswordCallback` commands, `NameHandler`/`PasswordHandler` | ✅ | | [`security/login.rs`](miruken/src/security/login.rs#L462)<br>[`security/login.rs`](miruken/src/security/login.rs#L565) |
 | `security/password` | `password` module, constant-time `Credentials` | ✅ | | [`security/password.rs`](miruken/src/security/password.rs#L54) |
@@ -281,7 +289,6 @@ port**), written as idiomatic Rust. Once a task lands, update its rows here.
 
 | Gap | Tasks |
 |---|---|
-| General constraints (`Metadata`, `Qualifier`, custom), `provides.For`/`ForGraph`, authorization constraints | K1, K2, K3 |
 | Variance and implied resolution (declared once, since Rust can't discover assignability) | A1, A2 |
 | `RequestAll`, `maps.All`, map formats (direction, params, rules), `maps.Into` | Q1, Q2, Q3, Q4 |
 | `creates` by string key, `GoPolymorphism` type names, `Scheduler.New` | Q5 |
