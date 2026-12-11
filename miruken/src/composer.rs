@@ -6,9 +6,11 @@ use std::sync::Arc;
 
 use crate::api::stash::{Lookup, StashFrame};
 use crate::batch::BatchState;
+use crate::callback::Target;
 use crate::constraint::Constraint;
 use crate::context::Scope;
 use crate::layer::{self, Layer, LayerNode};
+use crate::maps::{Direction, Format, IntoFormat};
 use crate::upcast::Upcasts;
 use std::marker::PhantomData;
 
@@ -420,6 +422,20 @@ impl Composer {
         )
     }
 
+    /// Sends a request to every handler and returns every response, in the order
+    /// handlers answered (Go's `handles.RequestAll[R]` / `ExecuteAll`). Fails with
+    /// [`Error::NotHandled`] when no handler accepts it, as Go does; handlers that
+    /// accept it without a value (a command method) contribute nothing.
+    pub async fn request_all<R: Send + Sync + 'static>(
+        &self,
+        req: &(impl Any + Send + Sync),
+    ) -> Result<Vec<R>, Error> {
+        take_all(
+            self.dispatch_callback(Callback::handles(req).many(), true)
+                .await?,
+        )
+    }
+
     /// Sends callbacks under policy `P` (built-in or your own).
     pub fn policy<P: Policy>(&self) -> PolicyCall<'_, P> {
         PolicyCall {
@@ -428,7 +444,8 @@ impl Composer {
         }
     }
 
-    /// Maps `source` to an `R` (Go's `maps.Out[R]`), via `#[maps]` methods.
+    /// Maps `source` to an `R` (Go's `maps.Out[R]`), via `#[maps]` methods without a
+    /// format.
     pub async fn map<R: Send + Sync + 'static>(
         &self,
         source: &(impl Any + Send + Sync),
@@ -436,16 +453,107 @@ impl Composer {
         self.policy::<Maps>().request(source).await
     }
 
-    /// Maps `source` to an `R` in a named format, via `#[maps(key = "format")]`
-    /// methods (Go's `maps.Out[R](handler, source, maps.To("format"))`).
+    /// Maps `source` to an `R` in a format, via `#[maps(to = "format")]` methods (Go's
+    /// `maps.Out[R](handler, source, maps.To("format"))`). The format is a string
+    /// such as `"application/json"` or a [`Format`](crate::maps::Format) with params;
+    /// see [`mod@crate::maps`] for the rules. An invalid format string fails with
+    /// [`Error::InvalidFormat`].
     pub async fn map_to<R: Send + Sync + 'static>(
         &self,
         source: &(impl Any + Send + Sync),
-        format: impl Into<Cow<'static, str>>,
+        format: impl IntoFormat,
     ) -> Result<R, Error> {
-        self.policy::<Maps>()
-            .request_to(source, Key::name(format))
-            .await
+        let format = format.into_format(Direction::To)?;
+        self.map_with(source, Some(format)).await
+    }
+
+    /// Maps `source`, which is in a format, to an `R`, via `#[maps(from = "format")]`
+    /// methods (Go's `maps.Out[R](handler, source, maps.From("format"))`).
+    pub async fn map_from<R: Send + Sync + 'static>(
+        &self,
+        source: &(impl Any + Send + Sync),
+        format: impl IntoFormat,
+    ) -> Result<R, Error> {
+        let format = format.into_format(Direction::From)?;
+        self.map_with(source, Some(format)).await
+    }
+
+    async fn map_with<R: Send + Sync + 'static>(
+        &self,
+        source: &(impl Any + Send + Sync),
+        format: Option<Format>,
+    ) -> Result<R, Error> {
+        let key = Key::pair(Key::of_val(source), Key::of::<R>());
+        let mut cb = Callback::with_input(PolicyRef::of::<Maps>(), key, source);
+        if let Some(format) = format {
+            cb = cb.constrain(format);
+        }
+        take(self.dispatch_callback(cb, false).await?)
+    }
+
+    /// Maps `source` into an existing `target` (Go's `maps.Into`). A `#[maps]` method
+    /// with a `&mut T` parameter fills it in place; otherwise the first method mapping
+    /// the source to a `T` answers and its value replaces `*target`. Only one binding
+    /// can fill the target: the first that takes it. For a format, add one with
+    /// [`with_constraint`](Self::with_constraint) and a
+    /// [`Format`](crate::maps::Format).
+    ///
+    /// ```
+    /// use miruken::{block_on, handler, Setup};
+    ///
+    /// struct Entity { id: u32 }
+    /// #[derive(Default)]
+    /// struct Data { id: u32, visits: u32 }
+    ///
+    /// #[derive(Default)]
+    /// struct Mapper;
+    ///
+    /// #[handler]
+    /// impl Mapper {
+    ///     #[maps]
+    ///     fn fill(entity: &Entity, data: &mut Data) {
+    ///         data.id = entity.id;
+    ///         data.visits += 1;
+    ///     }
+    /// }
+    ///
+    /// let ctx = Setup::new().handler::<Mapper>().build();
+    /// let mut data = Data { id: 0, visits: 4 };
+    /// block_on(ctx.map_into(&Entity { id: 7 }, &mut data))?;
+    /// assert_eq!((data.id, data.visits), (7, 5));
+    /// # Ok::<(), miruken::Error>(())
+    /// ```
+    pub async fn map_into<T: Any + Send + Sync>(
+        &self,
+        source: &(impl Any + Send + Sync),
+        target: &mut T,
+    ) -> Result<(), Error> {
+        let slot = Target::new(target);
+        let key = Key::pair(Key::of_val(source), Key::of::<T>());
+        let cb = Callback::with_input(PolicyRef::of::<Maps>(), key, source).into_target(&slot);
+        let results = self.dispatch_callback(cb, false).await?;
+        let Some(target) = slot.into_inner() else {
+            return Ok(()); // a binding filled it in place
+        };
+        let value = take::<T>(results)?;
+        if let Some(target) = (target as &mut dyn Any).downcast_mut::<T>() {
+            *target = value;
+        }
+        Ok(())
+    }
+
+    /// Maps every element of `sources` to an `R`, in order (Go's `maps.All[R]`). Fails
+    /// with the first element that fails or that nothing maps. For a format, add one
+    /// with [`with_constraint`](Self::with_constraint).
+    pub async fn map_all<R: Send + Sync + 'static, S: Any + Send + Sync>(
+        &self,
+        sources: &[S],
+    ) -> Result<Vec<R>, Error> {
+        let mut out = Vec::with_capacity(sources.len());
+        for source in sources {
+            out.push(self.map_with::<R>(source, None).await?);
+        }
+        Ok(out)
     }
 
     /// Creates a new `T` via `#[creates]` methods (Go's `creates.New[T]`).
@@ -456,6 +564,21 @@ impl Composer {
             .ok_or_else(|| {
                 Error::not_handled(Callback::new(PolicyRef::of::<Creates>(), Key::of::<T>()))
             })
+    }
+
+    /// Creates a `T` via the `#[creates(key = "..")]` method registered under `key`
+    /// (Go's `creates.Key[T](handler, key)`). Fails with [`Error::NotHandled`] when
+    /// nothing creates it, and [`Error::TypeMismatch`] when the method creates
+    /// something else.
+    pub async fn create_key<T: ?Sized + Send + Sync + 'static>(
+        &self,
+        key: impl Into<Cow<'static, str>>,
+    ) -> Result<Arc<T>, Error> {
+        let key = Key::name(key);
+        self.policy::<Creates>()
+            .resolve_key::<T>(key.clone())
+            .await?
+            .ok_or_else(|| Error::not_handled(Callback::new(PolicyRef::of::<Creates>(), key)))
     }
 
     /// Resolves the first `T` (Go's `provides.Type[T]`).
@@ -735,12 +858,25 @@ fn take<R: Send + Sync + 'static>(instances: Vec<Instance>) -> Result<R, Error> 
     })
 }
 
+fn take_all<R: Send + Sync + 'static>(instances: Vec<Instance>) -> Result<Vec<R>, Error> {
+    instances
+        .into_iter()
+        .map(|response| {
+            response.take::<R>().map_err(|other| Error::TypeMismatch {
+                context: "response".into(),
+                expected: type_name::<R>().into(),
+                found: other.type_name().into(),
+            })
+        })
+        .collect()
+}
+
 /// Callbacks under one policy: `composer.policy::<P>()`.
 ///
 /// | Method | Contravariant | Covariant | Bivariant |
 /// |---|---|---|---|
 /// | [`command`](Self::command) / [`command_all`](Self::command_all) | ✓ | | |
-/// | [`request`](Self::request) | ✓ (keyed by input) | | ✓ (input → `R`) |
+/// | [`request`](Self::request) / [`request_all`](Self::request_all) | ✓ (keyed by input) | | ✓ (input → `R`) |
 /// | [`request_to`](Self::request_to) | | | ✓ (input → named target) |
 /// | [`resolve`](Self::resolve) / [`resolve_all`](Self::resolve_all) / [`resolve_key`](Self::resolve_key) | | ✓ | |
 ///
@@ -807,7 +943,28 @@ impl<P: Policy> PolicyCall<'_, P> {
         take(self.composer.dispatch_callback(cb, false).await?)
     }
 
-    /// Sends `input` for a named target (a format such as `"application/json"`).
+    /// Sends `input` to every matching binding and returns every response (Go's
+    /// `ExecuteAll` under any policy). Fails with [`Error::NotHandled`] when nothing
+    /// accepts it.
+    pub async fn request_all<R: Send + Sync + 'static>(
+        &self,
+        input: &(impl Any + Send + Sync),
+    ) -> Result<Vec<R>, Error> {
+        self.require(
+            &[Variance::Contravariant, Variance::Bivariant],
+            "request_all",
+        )?;
+        let key = self.key(
+            Some(Key::of_val(input)),
+            Some(Key::of::<R>()),
+            "request_all",
+        )?;
+        let cb = Callback::with_input(PolicyRef::of::<P>(), key, input).many();
+        take_all(self.composer.dispatch_callback(cb, true).await?)
+    }
+
+    /// Sends `input` for a target key, such as `Key::name("x")` for a
+    /// `#[policy(P, key = "x")]` binding of a bivariant policy.
     pub async fn request_to<R: Send + Sync + 'static>(
         &self,
         input: &(impl Any + Send + Sync),

@@ -150,11 +150,11 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] K3 | Constraints on authorization | K1 |
 | [x] A1 | Declared assignability (contravariance, covariance) | — |
 | [x] A2 | Implied resolution for declared traits | A1 |
-| [ ] Q1 | Greedy requests: `request_all`, `map_all` | — |
-| [ ] Q2 | Map formats: direction, params and rules | — |
-| [ ] Q3 | Map into an existing target | — |
-| [ ] Q4 | Port the remaining `maps` tests | Q1, Q2, Q3 |
-| [ ] Q5 | `creates` by string key and Go's type-name polymorphism | — |
+| [x] Q1 | Greedy requests: `request_all`, `map_all` | — |
+| [x] Q2 | Map formats: direction, params and rules | — |
+| [x] Q3 | Map into an existing target | — |
+| [x] Q4 | Port the remaining `maps` tests | Q1, Q2, Q3 |
+| [x] Q5 | `creates` by string key and Go's type-name polymorphism | — |
 | [ ] X1 | Context state, end reasons, unwind, children and root | — |
 | [ ] X2 | Context observers | X1 |
 | [ ] X3 | Graph traversal | — |

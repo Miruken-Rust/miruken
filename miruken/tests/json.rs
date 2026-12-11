@@ -61,7 +61,7 @@ struct PlayerMapper;
 
 #[handler]
 impl PlayerMapper {
-    #[maps(key = "application/json")]
+    #[maps(to = "application/json")]
     fn to_player_json(data: &PlayerData) -> Vec<u8> {
         format!(
             r#"{{"id":{},"name":"{}"}}"#,
@@ -78,7 +78,7 @@ struct TypeIdMapper;
 
 #[handler]
 impl TypeIdMapper {
-    #[maps(key = "type:info:dotnet")]
+    #[maps(to = "type:info:dotnet")]
     fn player_dotnet(_: &PlayerData) -> TypeFieldInfo {
         TypeFieldInfo {
             type_field: "$type".into(),
@@ -87,7 +87,7 @@ impl TypeIdMapper {
         }
     }
 
-    #[maps(key = "type:info:dotnet")]
+    #[maps(to = "type:info:dotnet")]
     fn team_dotnet(_: &TeamData) -> TypeFieldInfo {
         TypeFieldInfo {
             type_field: "$type".into(),
@@ -960,4 +960,142 @@ fn trait_object_field_with_unregistered_type_fails_to_encode() {
         matches!(&err, Error::Json(JsonError::Unregistered(ty)) if ty.ends_with("Hexagon")),
         "{err}"
     );
+}
+
+// --- type ids from `#[creates]` (Q5: Go's `GoPolymorphism` through `creates.It`) ------
+
+/// Supplies `Person` for ids the registry lacks, as Go's handlers supply prototypes.
+#[derive(Default)]
+struct PersonTypes;
+
+#[handler]
+impl PersonTypes {
+    #[creates(key = "test.Person", key = "test.Human")]
+    fn person() -> json::JsonType {
+        json::JsonType::of::<Person>()
+    }
+
+    /// Something other than a `JsonType` under an id: ignored by the codec.
+    #[creates(key = "test.Robot")]
+    fn robot() -> String {
+        "beep".into()
+    }
+}
+
+fn creates_ctx() -> miruken::Context {
+    Setup::new()
+        .install(json::Feature::new())
+        .handler::<PersonTypes>()
+        .build()
+}
+
+#[test]
+fn from_json_type_id_from_creates() {
+    let ctx = creates_ctx();
+    let late: Instance = block_on(
+        Json::new(&ctx).decode_slice_any(br#"{"@type":"test.Person","Name":"Ann","Age":30}"#),
+    )
+    .unwrap();
+    let person = late.get::<Person>().unwrap();
+    assert_eq!((person.name.as_str(), person.age), ("Ann", 30));
+
+    // Several keys on one method, Go's pointer names, and `$type`.
+    for id in ["test.Human", "*test.Person"] {
+        let body = format!(r#"{{"$type":"{id}","Name":"Bo","Age":4}}"#);
+        let late = block_on(Json::new(&ctx).decode_slice_any(body.as_bytes())).unwrap();
+        assert_eq!(late.get::<Person>().unwrap().name, "Bo", "{id}");
+    }
+
+    // An array id asks for its element.
+    let many: Instance = block_on(Json::new(&ctx).decode_slice_any(
+        br#"{"@type":"[]test.Person","@values":[{"Name":"A","Age":1},{"Name":"B","Age":2}]}"#,
+    ))
+    .unwrap();
+    let people = many.get::<Vec<Person>>().unwrap();
+    assert_eq!(people.len(), 2);
+    assert_eq!(people[1].name, "B");
+}
+
+#[test]
+fn from_json_nested_and_message_type_ids_from_creates() {
+    #[derive(Deserialize)]
+    struct Envelope {
+        body: json::Any,
+    }
+
+    let ctx = creates_ctx();
+    let envelope: Envelope = block_on(
+        Json::new(&ctx).decode_slice(br#"{"body":{"@type":"test.Person","Name":"Cy","Age":7}}"#),
+    )
+    .unwrap();
+    assert_eq!(envelope.body.get::<Person>().unwrap().age, 7);
+
+    let message = block_on(
+        Json::new(&ctx)
+            .decode_message(br#"{"payload":{"@type":"test.Person","Name":"Di","Age":9}}"#),
+    )
+    .unwrap();
+    assert_eq!(message.get::<Person>().unwrap().name, "Di");
+
+    let items = block_on(Json::new(&ctx).decode_slice_many_any(
+        br#"[{"@type":"test.Person","Name":"Ed","Age":1},{"@type":"test.TeamData","Id":1,"Name":"x"}]"#,
+    ));
+    // `test.TeamData` isn't registered here and nothing creates it.
+    assert!(
+        matches!(&items, Err(Error::Json(JsonError::UnknownTypeId(id))) if id == "test.TeamData"),
+        "{items:?}"
+    );
+}
+
+#[test]
+fn from_json_type_ids_nothing_creates_are_unknown() {
+    let ctx = creates_ctx();
+    for id in ["test.Robot", "test.Alien"] {
+        let body = format!(r#"{{"@type":"{id}"}}"#);
+        let err = block_on(Json::new(&ctx).decode_slice_any(body.as_bytes())).unwrap_err();
+        assert!(
+            matches!(&err, Error::Json(JsonError::UnknownTypeId(found)) if found == id),
+            "{err}"
+        );
+    }
+}
+
+/// Go's static type names (`api.GoPolymorphism.Static`) round-trip.
+#[test]
+fn go_primitive_type_ids_round_trip() {
+    let ctx = ctx();
+    let cases: Vec<(Instance, &str)> = vec![
+        (
+            Instance::new(vec![1i64, 2]),
+            r#"{"@type":"[]int","@values":[1,2]}"#,
+        ),
+        (
+            Instance::new(vec!["a".to_string()]),
+            r#"{"@type":"[]string","@values":["a"]}"#,
+        ),
+        (
+            Instance::new(vec![true]),
+            r#"{"@type":"[]bool","@values":[true]}"#,
+        ),
+        (
+            Instance::new(vec![1.5f64]),
+            r#"{"@type":"[]float64","@values":[1.5]}"#,
+        ),
+        (
+            Instance::new(vec![js!({"k": 1})]),
+            r#"{"@type":"[]interface {}","@values":[{"k":1}]}"#,
+        ),
+    ];
+    for (value, expected) in cases {
+        let bytes = block_on(Json::new(&ctx).to_vec_any(&value)).unwrap();
+        assert_eq!(s(bytes.clone()), expected);
+        let back = block_on(Json::new(&ctx).decode_slice_any(&bytes)).unwrap();
+        assert_eq!(back.type_name(), value.type_name(), "{expected}");
+    }
+    let ints = block_on(Json::new(&ctx).decode_slice_any(br#"{"@type":"[]int64","@values":[3]}"#))
+        .unwrap();
+    assert_eq!(*ints.get::<Vec<i64>>().unwrap(), [3]);
+    let u8s = block_on(Json::new(&ctx).decode_slice_any(br#"{"@type":"[]uint8","@values":[3]}"#))
+        .unwrap();
+    assert_eq!(*u8s.get::<Vec<u8>>().unwrap(), [3]);
 }

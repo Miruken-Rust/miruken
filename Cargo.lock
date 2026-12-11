@@ -1168,6 +1168,7 @@ dependencies = [
  "mime",
  "miruken-macros",
  "multer",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",

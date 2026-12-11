@@ -16,7 +16,7 @@
 //! # Status codes
 //!
 //! The status code of a failure is mapped through miruken: the server calls
-//! `ctx.map_to::<u16>(&error, STATUS_CODE)`, answered by `#[maps(key =
+//! `ctx.map_to::<u16>(&error, STATUS_CODE)`, answered by `#[maps(to =
 //! "http:status-code")]` methods taking a `&miruken::Error`. Errors no method maps are
 //! `500`. The [`StatusCodeMapper`] installed by [`Feature`](crate::Feature) answers
 //! the errors it knows (see [`default_status_code`]) and leaves the rest to others, so an
@@ -30,7 +30,7 @@
 //!
 //! #[handler]
 //! impl ConflictCodes {
-//!     #[maps(key = "http:status-code")]
+//!     #[maps(to = "http:status-code")]
 //!     fn status(error: &Error) -> Option<u16> {
 //!         // `None` means not handled: the next mapper (or 500) decides.
 //!         matches!(error, Error::Invalid(m) if m.starts_with("conflict")).then_some(409)
@@ -234,7 +234,7 @@ pub struct StatusCodeMapper;
 #[cfg(not(feature = "security"))]
 #[handler]
 impl StatusCodeMapper {
-    #[maps(key = "http:status-code")]
+    #[maps(to = "http:status-code")]
     fn status(error: &Error) -> Option<u16> {
         default_status_code(error)
     }
@@ -243,7 +243,7 @@ impl StatusCodeMapper {
 #[cfg(feature = "security")]
 #[handler]
 impl StatusCodeMapper {
-    #[maps(key = "http:status-code")]
+    #[maps(to = "http:status-code")]
     fn status(
         error: &Error,
         subject: Option<std::sync::Arc<miruken::security::Subject>>,

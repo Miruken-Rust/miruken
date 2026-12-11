@@ -1,7 +1,7 @@
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::borrow::Cow;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::constraint::{Constraint, Named};
 use crate::{Handles, Instance, Key, PolicyRef, Provides, Variance};
@@ -85,7 +85,43 @@ pub struct Callback<'a> {
     /// Handler instances don't answer for their own type (Go's `provides.Explicit`):
     /// set on the resolution inference sends for a handler type.
     explicit: bool,
+    /// The value to fill in place ([`Composer::map_into`](crate::Composer::map_into)),
+    /// handed once to the first binding that asks for it.
+    target: Option<&'a (dyn TargetSlot + 'a)>,
     results: Vec<Instance>,
+}
+
+/// A one-shot `&mut` target carried by a callback (Go's `maps.Into` target).
+pub(crate) trait TargetSlot: Send + Sync {
+    /// The target, if it is a `ty` and no binding took it yet. The `&mut` is moved
+    /// out of the slot, so it is handed out at most once: no two borrows alias.
+    #[allow(clippy::mut_from_ref)]
+    fn take(&self, ty: TypeId) -> Option<&mut (dyn Any + Send)>;
+}
+
+/// The [`TargetSlot`] for a `&mut T`.
+pub(crate) struct Target<'t>(Mutex<Option<&'t mut (dyn Any + Send)>>);
+
+impl<'t> Target<'t> {
+    pub(crate) fn new(target: &'t mut (dyn Any + Send)) -> Self {
+        Target(Mutex::new(Some(target)))
+    }
+
+    /// The target, unless a binding took it.
+    pub(crate) fn into_inner(self) -> Option<&'t mut (dyn Any + Send)> {
+        self.0.into_inner().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl TargetSlot for Target<'_> {
+    #[allow(clippy::mut_from_ref)]
+    fn take(&self, ty: TypeId) -> Option<&mut (dyn Any + Send)> {
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match slot.as_deref() {
+            Some(target) if (*target).type_id() == ty => slot.take(),
+            _ => None,
+        }
+    }
 }
 
 impl<'a> Callback<'a> {
@@ -116,6 +152,7 @@ impl<'a> Callback<'a> {
             groups: Vec::new(),
             attachment: None,
             explicit: false,
+            target: None,
             results: Vec::new(),
         }
     }
@@ -144,6 +181,7 @@ impl<'a> Callback<'a> {
             groups: Vec::new(),
             attachment: None,
             explicit: false,
+            target: None,
             results: Vec::new(),
         }
     }
@@ -215,6 +253,26 @@ impl<'a> Callback<'a> {
         self.attachment.and_then(|a| (a as &dyn Any).downcast_ref())
     }
 
+    /// Carries `target` for a binding to fill in place (`&mut T` on a `#[maps]` method).
+    pub(crate) fn into_target(mut self, target: &'a (dyn TargetSlot + 'a)) -> Self {
+        self.target = Some(target);
+        self
+    }
+
+    /// The target to fill in place, if the callback carries one that is a `T` and no
+    /// binding took it yet ([`Composer::map_into`](crate::Composer::map_into)). The
+    /// first call that succeeds takes it: only one binding can fill the target.
+    pub fn take_target<T: Any + Send>(&self) -> Option<&'a mut T> {
+        self.target?
+            .take(TypeId::of::<T>())
+            .and_then(|t| (t as &mut dyn Any).downcast_mut())
+    }
+
+    /// Whether the callback carries a target to fill in place.
+    pub fn has_target(&self) -> bool {
+        self.target.is_some()
+    }
+
     pub fn policy(&self) -> PolicyRef {
         self.policy
     }
@@ -279,13 +337,16 @@ impl<'a> Callback<'a> {
     /// - [`Outcome::Many`] adds every value when the callback is
     ///   [`many`](Callback::many), otherwise only the first;
     /// - [`Outcome::Unit`] adds nothing and counts as handled only for a
-    ///   contravariant policy (a command);
+    ///   contravariant policy (a command) or a callback with a
+    ///   [target](Callback::has_target) (a binding filled it);
     /// - [`Outcome::Stop`] records its inner outcome.
     pub fn receive(&mut self, outcome: Outcome) -> bool {
         match outcome {
             Outcome::NotHandled => false,
             Outcome::Stop(inner) => self.receive(*inner),
-            Outcome::Unit => self.policy.variance() == Variance::Contravariant,
+            Outcome::Unit => {
+                self.policy.variance() == Variance::Contravariant || self.target.is_some()
+            }
             Outcome::Value(i) => {
                 self.results.push(i);
                 true

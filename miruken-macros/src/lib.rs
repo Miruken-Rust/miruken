@@ -237,7 +237,11 @@ impl FilterArg {
 
 #[derive(Default)]
 struct BindingOpts {
-    key: Option<LitStr>,
+    /// `key = ".."` (repeatable on `#[provides]`, `#[creates]` and `#[policy]`): one
+    /// binding per key.
+    keys: Vec<LitStr>,
+    /// `#[maps(to = "..")]` / `#[maps(from = "..")]`: the format constraint.
+    format: Option<(&'static str, LitStr)>,
     named: Option<LitStr>,
     lifestyle: Option<LifestyleOpt>,
     strict: bool,
@@ -343,7 +347,21 @@ fn parse_binding_opts(attr: &Attribute, allowed: &[&str]) -> syn::Result<Binding
             )));
         }
         match name.as_str() {
-            "key" => opts.key = Some(meta.value()?.parse()?),
+            "key" => opts.keys.push(meta.value()?.parse()?),
+            "to" | "from" if opts.format.is_some() => {
+                return Err(meta.error("a #[maps] method declares one format: `to` or `from`"))
+            }
+            "to" | "from" => {
+                let lit: LitStr = meta.value()?.parse()?;
+                let value = lit.value();
+                let value = value.trim();
+                let inner = value.trim_start_matches('/').trim_end_matches('/').trim();
+                if inner.is_empty() && value != "*" {
+                    return Err(syn::Error::new(lit.span(), "empty format name"));
+                }
+                let direction = if name == "to" { "to" } else { "from" };
+                opts.format = Some((direction, lit));
+            }
             "named" => opts.named = Some(meta.value()?.parse()?),
             "single" | "scoped" | "rooted" if opts.lifestyle.is_some() => {
                 return Err(meta.error(LIFESTYLE_CONFLICT))
@@ -367,7 +385,7 @@ fn parse_binding_opts(attr: &Attribute, allowed: &[&str]) -> syn::Result<Binding
         }
         Ok(())
     })?;
-    if opts.open && (opts.key.is_some() || opts.strict) {
+    if opts.open && (!opts.keys.is_empty() || opts.strict) {
         return Err(syn::Error::new(
             attr.span(),
             "`any` (open provider) cannot be combined with `key` or `strict`: it answers every key",
@@ -391,7 +409,7 @@ enum Role {
 /// `#[policy(P)]`, `#[policy(P, key = "..", skip_filters)]`
 struct PolicyAttr {
     ty: Type,
-    key: Option<LitStr>,
+    keys: Vec<LitStr>,
     skip_filters: bool,
     groups: Vec<LitStr>,
     named: Option<LitStr>,
@@ -402,7 +420,7 @@ impl Parse for PolicyAttr {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let mut attr = PolicyAttr {
             ty: input.parse()?,
-            key: None,
+            keys: Vec::new(),
             skip_filters: false,
             groups: Vec::new(),
             named: None,
@@ -417,7 +435,7 @@ impl Parse for PolicyAttr {
             match ident.to_string().as_str() {
                 "key" => {
                     input.parse::<Token![=]>()?;
-                    attr.key = Some(input.parse()?);
+                    attr.keys.push(input.parse()?);
                 }
                 "skip_filters" => attr.skip_filters = true,
                 "group" => {
@@ -508,12 +526,14 @@ role_attribute! {
     /// Provides the returned value. On a free function, the function becomes a handler
     /// type of the same name. See `#[handler]`.
     provides,
-    /// Maps its input to its output. On a free function, the function becomes a handler
-    /// type of the same name. See `#[handler]`.
+    /// Maps its input to its output, or into a `&mut` target parameter.
+    /// `#[maps(to = "fmt")]` / `#[maps(from = "fmt")]` declare a format (`miruken::maps`).
+    /// On a free function, the function becomes a handler type of the same name. See
+    /// `#[handler]`.
     maps,
     /// Creates a new instance. `#[creates(key = "name")]` registers it under a string
-    /// key instead of its type, for `PolicyCall::resolve_key`. On a free function, the
-    /// function becomes a handler type of the same name. See `#[handler]`.
+    /// key instead of its type, for `Composer::create_key`; `key` may repeat. On a free
+    /// function, the function becomes a handler type of the same name. See `#[handler]`.
     creates,
     /// Validates its input. On a free function, the function becomes a handler type of the
     /// same name. See `#[handler]`.
@@ -694,7 +714,7 @@ fn collect_method(f: &mut ImplItemFn) -> syn::Result<Option<MethodInfo>> {
                 .and_then(|_| attr.parse_args::<PolicyAttr>())
                 .map(|pa| {
                     policy = Some(pa.ty);
-                    opts.key = pa.key;
+                    opts.keys = pa.keys;
                     opts.skip_filters = pa.skip_filters;
                     opts.groups = pa.groups;
                     opts.named = pa.named;
@@ -702,7 +722,10 @@ fn collect_method(f: &mut ImplItemFn) -> syn::Result<Option<MethodInfo>> {
                 }),
             "maps" => set_role(Role::Policy)
                 .and_then(|_| {
-                    parse_binding_opts(attr, &with_constraints(&["key", "skip_filters"], false))
+                    parse_binding_opts(
+                        attr,
+                        &with_constraints(&["to", "from", "skip_filters"], false),
+                    )
                 })
                 .map(|o| {
                     policy = Some(syn::parse_quote!(::miruken::Maps));
@@ -904,6 +927,17 @@ fn gen_dependencies(params: &[ParamInfo], prefix: &str, args: &mut Args) {
             args.call.push(quote!(&#arg));
             continue;
         }
+        if let (Type::Reference(r), None) = (&p.ty, &p.resolver) {
+            if r.mutability.is_some() {
+                // `&mut T`: the target `Composer::map_into` fills in place.
+                let elem = &r.elem;
+                args.resolve.push(quote_spanned! {ty.span()=>
+                    let #arg: &mut #elem = __inv.target::<#elem>()?;
+                });
+                args.call.push(quote!(#arg));
+                continue;
+            }
+        }
         let name = &p.name;
         let key = p.key.as_ref().map(|k| quote!(.key(#k)));
         let named = p.named.as_ref().map(|n| quote!(.named(#n)));
@@ -998,6 +1032,17 @@ fn constructs_self(ty: &Type, self_ty: &Type) -> bool {
     }
 }
 
+/// `Instance`, optionally in `Option`/`Result`: a policy method's erased answer.
+fn returns_instance(ty: &Type) -> bool {
+    match last_segment(ty) {
+        Some(seg) if seg.ident == "Instance" => true,
+        Some(seg) if seg.ident == "Option" || seg.ident == "Result" => {
+            generic_arg(seg, 0).is_some_and(returns_instance)
+        }
+        _ => false,
+    }
+}
+
 fn is_unit(ty: &Type) -> bool {
     matches!(ty, Type::Tuple(t) if t.elems.is_empty())
 }
@@ -1039,6 +1084,9 @@ struct ConvCtx<'a> {
     /// Statements run on the freshly constructed value (init methods).
     construct: &'a TokenStream2,
     depth: usize,
+    /// A policy method: an `Instance` return value is the answer as it is (its key is
+    /// left open).
+    erased: bool,
 }
 
 fn convert(ty: &Type, value: TokenStream2, cx: &mut ConvCtx<'_>) -> syn::Result<Conversion> {
@@ -1095,6 +1143,12 @@ fn convert(ty: &Type, value: TokenStream2, cx: &mut ConvCtx<'_>) -> syn::Result<
                         }
                     }},
                     key: c.key,
+                });
+            }
+            "Instance" if cx.erased => {
+                return Ok(Conversion {
+                    expr: quote!(::core::result::Result::Ok(::miruken::Outcome::Value(#value))),
+                    key: None,
                 });
             }
             "HandleResult" if cx.role == Role::Handles => {
@@ -1241,6 +1295,10 @@ fn constraint_modifiers(opts: &BindingOpts) -> Vec<TokenStream2> {
     if let Some(n) = &opts.named {
         mods.push(quote!(.named(#n)));
     }
+    if let Some((direction, format)) = &opts.format {
+        let direction = format_ident!("{}", direction);
+        mods.push(quote_spanned!(format.span()=> .constraint(::miruken::maps::Format::#direction(#format))));
+    }
     for c in &opts.constraints {
         mods.push(quote!(.constraint(#c)));
     }
@@ -1270,7 +1328,7 @@ fn binding_modifiers(m: &MethodInfo) -> TokenStream2 {
     quote!(#(#mods)*)
 }
 
-fn gen_method_binding(m: &MethodInfo) -> syn::Result<TokenStream2> {
+fn gen_method_binding(m: &MethodInfo, key_opt: Option<&LitStr>) -> syn::Result<TokenStream2> {
     let mut args = Args::default();
     let (policy, key, input);
 
@@ -1352,9 +1410,10 @@ fn gen_method_binding(m: &MethodInfo) -> syn::Result<TokenStream2> {
         open: m.opts.open,
         construct: &empty,
         depth: 0,
+        erased: false,
     };
     let conv = convert(out_ty, quote!(__out), &mut cx)?;
-    let key = match (m.role, &m.opts.key, conv.key) {
+    let key = match (m.role, key_opt, conv.key) {
         (Role::Provides, Some(k), _) => quote!(::miruken::Key::name(#k)),
         (Role::Provides, None, Some(t)) => {
             quote_spanned!(out_ty.span()=> ::miruken::Key::of::<#t>())
@@ -1376,7 +1435,7 @@ fn gen_method_binding(m: &MethodInfo) -> syn::Result<TokenStream2> {
 /// variance at compile time; the key and conversion follow the variance: covariant
 /// policies key by the provided type (like `#[provides]`), the others by the whole
 /// return type (like `#[handles]` requests).
-fn gen_policy_binding(m: &MethodInfo) -> syn::Result<TokenStream2> {
+fn gen_policy_binding(m: &MethodInfo, key_opt: Option<&LitStr>) -> syn::Result<TokenStream2> {
     let Some(p) = m.policy.as_ref() else {
         return Err(syn::Error::new(
             m.span,
@@ -1432,22 +1491,24 @@ fn gen_policy_binding(m: &MethodInfo) -> syn::Result<TokenStream2> {
                 open: false,
                 construct: &empty,
                 depth: 0,
+                erased: true,
             };
             let req = convert(ty, quote!(__out), &mut cx)?;
-            let has_output = req.key.is_some();
+            let has_output = req.key.is_some() || returns_instance(ty);
             let mut cx = ConvCtx {
                 role: Role::Provides,
                 strict: false,
                 open: false,
                 construct: &empty,
                 depth: 0,
+                erased: true,
             };
             let co = if has_output {
                 Some(convert(ty, quote!(__out), &mut cx)?)
             } else {
                 None
             };
-            let key_of = |k: Option<TokenStream2>| match (&m.opts.key, k) {
+            let key_of = |k: Option<TokenStream2>| match (key_opt, k) {
                 (Some(name), _) => {
                     quote!(::core::option::Option::Some(::miruken::Key::name(#name)))
                 }
@@ -1471,6 +1532,30 @@ fn gen_policy_binding(m: &MethodInfo) -> syn::Result<TokenStream2> {
             };
             (conv, out_co, out_req, has_output)
         }
+    };
+    // A `&mut T` parameter (the target `map_into` fills) gives the output key of a
+    // method that returns no value.
+    let target = m
+        .params
+        .iter()
+        .skip(usize::from(has_input))
+        .find_map(|p| match &p.ty {
+            Type::Reference(r) if r.mutability.is_some() && p.resolver.is_none() => Some(&*r.elem),
+            _ => None,
+        });
+    let (out_co, out_req, has_output) = match target {
+        Some(t) if !has_output => {
+            let k = match key_opt {
+                Some(name) => {
+                    quote!(::core::option::Option::Some(::miruken::Key::name(#name)))
+                }
+                None => {
+                    quote_spanned!(t.span()=> ::core::option::Option::Some(::miruken::Key::of::<#t>()))
+                }
+            };
+            (k.clone(), k, true)
+        }
+        _ => (out_co, out_req, has_output),
     };
     let policy = quote_spanned!(p.span()=> ::miruken::PolicyRef::of::<#p>());
     let key = quote! {{
@@ -1611,6 +1696,7 @@ fn gen_constructor(
         open: false,
         construct: &construct,
         depth: 0,
+        erased: false,
     };
     let conv = convert(&out_ty, quote!(__out), &mut cx)?;
     let resolve = &ctor_args.resolve;
@@ -1693,14 +1779,25 @@ fn expand(
     let mut bindings = Vec::new();
     for m in methods {
         if matches!(m.role, Role::Handles | Role::Provides | Role::Policy) {
-            let binding = if m.role == Role::Policy {
-                gen_policy_binding(m)
+            // One binding per key (`#[creates(key = "a", key = "b")]`), or one unkeyed.
+            let keys: Vec<Option<&LitStr>> = if m.opts.keys.is_empty() {
+                vec![None]
             } else {
-                gen_method_binding(m)
+                m.opts.keys.iter().map(Some).collect()
             };
-            match binding {
-                Ok(b) => bindings.push(b),
-                Err(e) => errors.push(e),
+            for key in keys {
+                let binding = if m.role == Role::Policy {
+                    gen_policy_binding(m, key)
+                } else {
+                    gen_method_binding(m, key)
+                };
+                match binding {
+                    Ok(b) => bindings.push(b),
+                    Err(e) => {
+                        errors.push(e);
+                        break;
+                    }
+                }
             }
         }
     }

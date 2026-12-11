@@ -42,6 +42,9 @@ pub enum Error {
         variance: crate::Variance,
         operation: &'static str,
     },
+    /// A [`maps::Format`](crate::maps::Format) could not be parsed: an empty name, or
+    /// an invalid pattern.
+    InvalidFormat { format: String, reason: String },
     /// A [`Deferred`](crate::Deferred) whose [`Fulfill`](crate::Fulfill) was dropped
     /// without settling it.
     Unsettled,
@@ -145,6 +148,9 @@ impl fmt::Display for Error {
             } => write!(f, "{context}: expected {expected} but got {found}"),
             Error::NoResponse => f.write_str("handler returned no response"),
             Error::NoInput => f.write_str("callback has no input"),
+            Error::InvalidFormat { format, reason } => {
+                write!(f, "invalid format {format:?}: {reason}")
+            }
             Error::WrongVariance {
                 policy,
                 variance,

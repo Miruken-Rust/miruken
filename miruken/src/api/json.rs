@@ -27,8 +27,8 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! **Miruken stays in the loop.** A `#[maps(key = "application/json")]` method for a
-//! type overrides its serialization, and `#[maps(key = "type:info")]` (or the format
+//! **Miruken stays in the loop.** A `#[maps(to = "application/json")]` method for a
+//! type overrides its serialization, and `#[maps(to = "type:info")]` (or the format
 //! set with [`Json::type_info_format`]) methods returning [`TypeFieldInfo`] override
 //! type ids, as in Go.
 //!
@@ -230,12 +230,12 @@ struct Entry {
 
 /// Type ids for polymorphic json (Go uses `creates.It` keyed by type name). Built by
 /// [`Feature`] and provided through the composer.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct TypeRegistry {
     by_type: HashMap<TypeId, Arc<Entry>>,
     by_id: HashMap<String, Arc<Entry>>,
     /// Keyed by (concrete type, trait object type).
-    casts: HashMap<(TypeId, TypeId), Box<CastFn>>,
+    casts: HashMap<(TypeId, TypeId), Arc<CastFn>>,
 }
 
 impl TypeRegistry {
@@ -254,7 +254,7 @@ impl TypeRegistry {
     {
         self.casts.insert(
             (TypeId::of::<C>(), TypeId::of::<D>()),
-            Box::new(move |instance| instance.get::<C>().map(|c| Instance::of(cast(c)))),
+            Arc::new(move |instance| instance.get::<C>().map(|c| Instance::of(cast(c)))),
         );
     }
 
@@ -412,6 +412,90 @@ impl TypeRegistry {
             |v, _| Ok(Instance::new(surrogate_to_outcome(&v)?)),
         );
         r
+    }
+}
+
+/// A type the json codec can use for a type id the [`Feature`] didn't
+/// [`register`](Feature::register): what a `#[creates(key = "id")]` method returns so
+/// handlers can supply `@type` names, as Go's `GoPolymorphism` resolves type names
+/// through `creates.It`.
+///
+/// When a decoded payload names an id the registry lacks, [`Json`] asks
+/// [`Composer::create_key`] for a `JsonType` under that id. An id `"[]x"` (an array)
+/// or `"*x"` (Go's pointer names) asks for `"x"`. An id nothing creates (or a
+/// `#[creates]` method answering with something other than a `JsonType`) still fails
+/// with [`JsonError::UnknownTypeId`]. Encoding keeps using the registered ids, so a type
+/// known only this way is written with its id only when the registry also has it.
+///
+/// ```
+/// use miruken::api::json::{self, Json, JsonType};
+/// use miruken::{block_on, creates, Instance, Setup};
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Serialize, Deserialize)]
+/// struct Player { name: String }
+///
+/// #[creates(key = "game.Player")]
+/// fn player_type() -> JsonType {
+///     JsonType::of::<Player>()
+/// }
+///
+/// let ctx = Setup::new().install(json::Feature::new()).handler::<player_type>().build();
+/// let value: Instance =
+///     block_on(Json::new(&ctx).decode_slice_any(br#"{"@type":"game.Player","name":"Ann"}"#))?;
+/// assert_eq!(value.get::<Player>().unwrap().name, "Ann");
+/// # Ok::<(), miruken::Error>(())
+/// ```
+#[derive(Clone, Copy)]
+pub struct JsonType {
+    name: &'static str,
+    add: fn(&mut TypeRegistry, &str),
+    add_list: fn(&mut TypeRegistry, &str),
+}
+
+impl JsonType {
+    /// `T` through serde; an array id gives a `Vec<T>`.
+    pub fn of<T: Serialize + DeserializeOwned + StdAny + Send + Sync>() -> Self {
+        JsonType {
+            name: type_name::<T>(),
+            add: TypeRegistry::add_serde::<T>,
+            add_list: TypeRegistry::add_serde::<Vec<T>>,
+        }
+    }
+
+    /// The Rust type's name.
+    pub fn type_name(&self) -> &'static str {
+        self.name
+    }
+}
+
+impl fmt::Debug for JsonType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "JsonType({})", self.name)
+    }
+}
+
+/// Adds every discriminator in `json` that `registry` lacks to `out`, once.
+fn unknown_type_ids(json: &Value, registry: &TypeRegistry, out: &mut Vec<String>) {
+    match json {
+        Value::Object(fields) => {
+            for field in KNOWN_TYPE_FIELDS {
+                if let Some(Value::String(id)) = fields.get(field) {
+                    if !id.is_empty() && !registry.is_registered(id) && !out.contains(id) {
+                        out.push(id.clone());
+                    }
+                }
+            }
+            for value in fields.values() {
+                unknown_type_ids(value, registry, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                unknown_type_ids(item, registry, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1081,7 +1165,49 @@ impl<'c> Json<'c> {
             .ok_or(Error::Json(JsonError::NotInstalled))
     }
 
-    /// Encodes `value`. A `#[maps(key = "application/json")]` method for `T` wins.
+    /// `registry`, extended with the types `#[creates]` methods supply (as
+    /// [`JsonType`]s) for the discriminators in `json` it lacks.
+    async fn extend_registry(
+        &self,
+        json: &Value,
+        registry: Arc<TypeRegistry>,
+    ) -> Result<Arc<TypeRegistry>, Error> {
+        let mut unknown = Vec::new();
+        unknown_type_ids(json, &registry, &mut unknown);
+        let mut extended: Option<TypeRegistry> = None;
+        for id in unknown {
+            let (list, element) = match id.strip_prefix("[]") {
+                Some(element) => (true, element),
+                None => (false, id.as_str()),
+            };
+            let element = element.strip_prefix('*').unwrap_or(element);
+            match self
+                .composer
+                .create_key::<JsonType>(element.to_string())
+                .await
+            {
+                Ok(json_type) => {
+                    let r = extended.get_or_insert_with(|| (*registry).clone());
+                    if list {
+                        (json_type.add_list)(r, &id);
+                    } else {
+                        (json_type.add)(r, &id);
+                    }
+                }
+                Err(e) if e.is_soft() || matches!(e, Error::TypeMismatch { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(extended.map_or(registry, Arc::new))
+    }
+
+    /// The registry for decoding `json` (see [`extend_registry`](Self::extend_registry)).
+    async fn decoding_registry(&self, json: &Value) -> Result<Arc<TypeRegistry>, Error> {
+        let registry = self.require_registry().await?;
+        self.extend_registry(json, registry).await
+    }
+
+    /// Encodes `value`. A `#[maps(to = "application/json")]` method for `T` wins.
     pub async fn to_vec<T: Serialize + StdAny + Send + Sync>(
         &self,
         value: &T,
@@ -1136,7 +1262,10 @@ impl<'c> Json<'c> {
         bytes: &[u8],
     ) -> Result<T, Error> {
         let mut json: Value = serde_json::from_slice(bytes).map_err(serde_err)?;
-        let registry = self.registry().await?;
+        let registry = match self.registry().await? {
+            Some(registry) => Some(self.extend_registry(&json, registry).await?),
+            None => None,
+        };
         if self.options.polymorphic {
             let registry = registry
                 .as_ref()
@@ -1157,7 +1286,7 @@ impl<'c> Json<'c> {
     /// without one, the result holds a `serde_json::Value`.
     pub async fn decode_slice_any(&self, bytes: &[u8]) -> Result<Instance, Error> {
         let json: Value = serde_json::from_slice(bytes).map_err(serde_err)?;
-        let registry = self.require_registry().await?;
+        let registry = self.decoding_registry(&json).await?;
         Codec {
             registry: &registry,
         }
@@ -1175,7 +1304,7 @@ impl<'c> Json<'c> {
     /// Anything other than an array fails with [`JsonError::Malformed`].
     pub async fn decode_slice_many_any(&self, bytes: &[u8]) -> Result<Vec<Instance>, Error> {
         let json: Value = serde_json::from_slice(bytes).map_err(serde_err)?;
-        let registry = self.require_registry().await?;
+        let registry = self.decoding_registry(&json).await?;
         Codec {
             registry: &registry,
         }
@@ -1215,7 +1344,7 @@ impl<'c> Json<'c> {
             .get("payload")
             .cloned()
             .ok_or_else(|| malformed("message has no payload"))?;
-        let registry = self.require_registry().await?;
+        let registry = self.decoding_registry(&payload).await?;
         Codec {
             registry: &registry,
         }
@@ -1242,7 +1371,7 @@ impl<'c> Json<'c> {
             .get("payload")
             .cloned()
             .ok_or_else(|| malformed("error has no payload"))?;
-        let registry = self.require_registry().await?;
+        let registry = self.decoding_registry(&payload).await?;
         Codec {
             registry: &registry,
         }

@@ -41,18 +41,18 @@ impl EntityMapper {
     }
 
     /// Go: `_ *struct{ maps.It; maps.Format `to:"application/json"` }`
-    #[maps(key = "application/json")]
+    #[maps(to = "application/json")]
     fn to_json(entity: &Entity) -> String {
         format!(r#"{{"id":{},"name":"{}"}}"#, entity.id, entity.name)
     }
 
-    #[maps(key = "text/csv")]
+    #[maps(to = "text/csv")]
     fn to_csv(entity: &Entity) -> Option<String> {
         (!entity.name.contains(',')).then(|| format!("{},{}", entity.id, entity.name))
     }
 
     /// Any source to a debug string.
-    #[maps(key = "debug")]
+    #[maps(to = "debug")]
     fn debug(value: &dyn Any) -> String {
         match value.downcast_ref::<Foo>() {
             Some(foo) => format!("Foo({})", foo.count()),

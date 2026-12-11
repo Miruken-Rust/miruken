@@ -363,6 +363,15 @@ impl<'a> Invocation<'a> {
             .ok_or_else(|| Error::unresolved(type_name::<T>(), "callback has no such attachment"))
     }
 
+    /// A `&mut T` parameter of a `#[maps]` method: the target
+    /// [`Composer::map_into`](crate::Composer::map_into) fills in place. Missing (no
+    /// target, another type, or already taken) means the binding does not apply.
+    pub fn target<T: Any + Send>(&self) -> Result<&'a mut T, Error> {
+        self.callback
+            .take_target::<T>()
+            .ok_or_else(|| Error::unresolved(type_name::<T>(), "callback has no such target"))
+    }
+
     pub fn input_any(&self) -> Result<&'a (dyn Any + Send + Sync + 'static), Error> {
         self.callback.input_any().ok_or(Error::NoInput)
     }

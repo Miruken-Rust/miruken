@@ -161,12 +161,12 @@ impl Grouped {
         "backup".into()
     }
 
-    #[maps(key = "debug")]
+    #[maps(to = "debug")]
     fn debug(_any: &dyn Any) -> String {
         "anything".into()
     }
 
-    #[maps(key = "debug")]
+    #[maps(to = "debug")]
     fn debug_foo(foo: &Foo) -> String {
         format!("foo {}", foo.count())
     }

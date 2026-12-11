@@ -45,7 +45,7 @@
 //!
 //! # Free functions
 //!
-//! The role attributes ([`handles`], [`provides`], [`maps`], [`creates`], [`macro@validates`]
+//! The role attributes ([`handles`], [`provides`], [`macro@maps`], [`creates`], [`macro@validates`]
 //! and [`policy`]) also work on a plain function. The function becomes a handler type of
 //! the same name, so injection, filters, lifestyles and discovery behave as in an `impl`
 //! block:
@@ -145,9 +145,13 @@
 //!   [`Instance`] or `Vec<Instance>` (optionally in `Option` / `Result`) and is offered
 //!   every key. `single` / `scoped` / `rooted` cache per requested key. Returning an instance of
 //!   another type than requested fails with [`Error::TypeMismatch`].
-//! - `#[maps]`, `#[maps(key = "format")]` — first parameter `&Src` is the source, the
-//!   return value the target ([`Composer::map`], [`Composer::map_to`])
-//! - `#[creates]` — returns a new instance ([`Composer::create`])
+//! - `#[maps]`, `#[maps(to = "format")]`, `#[maps(from = "format")]` — first parameter `&Src` is
+//!   the source, the return value the target, or a `&mut Target` parameter is filled in place
+//!   ([`Composer::map`], [`Composer::map_to`], [`Composer::map_from`], [`Composer::map_into`];
+//!   formats: [`mod@maps`])
+//! - `#[creates]`, `#[creates(key = "..", key = "..")]` — returns a new instance
+//!   ([`Composer::create`], [`Composer::create_key`]); `key` may repeat on `#[provides]`,
+//!   `#[creates]` and `#[policy]` (one binding per key)
 //! - `#[validates(group = "..")]` — first parameter `&Src` is validated; take
 //!   `it: &Validation` to record errors ([`mod@validates`], [`Composer::validate`])
 //! - `#[policy(P, key = "..", group = "..")]` — a method for your own [`Policy`]; its shape must fit
@@ -202,6 +206,7 @@ mod key;
 mod layer;
 #[cfg(feature = "logs")]
 pub mod logs;
+pub mod maps;
 mod options;
 mod policy;
 mod rt;

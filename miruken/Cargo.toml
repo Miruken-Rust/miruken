@@ -28,6 +28,8 @@ content = ["json", "dep:mime", "dep:multer", "dep:bytes"]
 security = ["dep:serde", "dep:serde_json"]
 # A JWT (bearer token) login module (Go's `security/jwt`), on `jsonwebtoken`.
 jwt = ["security", "dep:jsonwebtoken"]
+# Pattern map formats (`#[maps(to = "/regex/")]`, Go's `maps.FormatRulePattern`), on `regex`.
+regex = ["dep:regex"]
 # Fetches and caches JWKS key sets over http(s) for the JWT module (Go's `security/jwt/jwks`).
 jwks = ["jwt", "dep:reqwest"]
 
@@ -45,6 +47,7 @@ multer = { version = "3", optional = true }
 bytes = { version = "1", optional = true }
 jsonwebtoken = { version = "12", optional = true, default-features = false, features = ["rust_crypto"] }
 reqwest = { version = "0.13", optional = true, features = ["json"] }
+regex = { version = "1", optional = true }
 config_rs = { package = "config", version = "0.15", optional = true, default-features = false, features = ["json", "toml"] }
 
 [dev-dependencies]

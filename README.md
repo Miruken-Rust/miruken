@@ -57,7 +57,7 @@ assert_eq!(reply, "Hello World");
 | Lifestyles: transient, `single`, `scoped`, `rooted`; child contexts, handlers added to a context | Done |
 | Per-call builders (Go's `BuildUp`): `with`, `with_handler(s)`, mutable handler lists, call semantics (`broadcast`, `best_effort`, `notify`), options (`#[derive(Options)]`, `with_options`, `FromOptions`), per-call filters and interceptors | Done |
 | Open providers (`#[provides(any)]`) | Done |
-| Custom policies; built-in `Maps` and `Creates` | Done |
+| Custom policies; built-in `Maps` (formats with direction, params and rules; `map_into`, `map_all`) and `Creates` (by type or string keys); greedy `request_all` | Done (pattern formats: `regex` feature) |
 | Effects and cascades | Done |
 | Batching | Done |
 | Validation (`validates`); adapters for the `validator` and `garde` crates | Done (`validator`, `garde` features) |
@@ -73,7 +73,7 @@ assert_eq!(reply, "Hello World");
 | `security/jwt` and `security/jwt/jwks`: JWT login module, JWKS documents over http(s) | Done (`jwt`, `jwks` features) |
 | `api/http` (`miruken-http` crate): server `/process` and `/publish` with mapped error status codes; client router for `http(s)` routes with policies; request-scoped contexts; Basic/Bearer authentication and 401/403 for access denied; OpenAPI 3.1 document and Swagger UI | Done (`security`, `openapi` features) |
 
-There are 561 integration tests: 475 in `miruken` (339 with the default features; one of them runs the compile-fail cases) and 86 in `miruken-http` (53 without its `security` and `openapi` features). There are 46 doctests: 39 in `miruken` (22 with the default features; 3 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 598 integration tests: 512 in `miruken` (375 with the default features; one of them runs the compile-fail cases) and 86 in `miruken-http` (53 without its `security` and `openapi` features). There are 49 doctests: 42 in `miruken` (25 with the default features; 3 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -188,8 +188,8 @@ annotated methods become bindings.
 |---|---|---|
 | `#[handles]` | `_ *handles.It, cmd Cmd` | first parameter `&Msg` (or `&dyn Any` to handle everything, or `&dyn Trait` for the [declared](#variance-declared-assignability) implementors); `&self` optional; also on a free function |
 | `#[provides]` | `_ *provides.It` | returns the provided value; key = return type; `&self` optional |
-| `#[maps]`, `#[maps(key = "fmt")]` | `_ *maps.It` / `maps.Format` | `&Src` → target value |
-| `#[creates]`, `#[creates(key = "..")]` | `_ *creates.It` / `creates.It `key:".."`` | returns a new instance; with `key`, registered under `Key::name(..)` |
+| `#[maps]`, `#[maps(to = "fmt")]`, `#[maps(from = "fmt")]` | `_ *maps.It` / `maps.Format `to:".."`` | `&Src` → target value, or a `&mut Target` parameter filled in place (`map_into`) |
+| `#[creates]`, `#[creates(key = "..", key = "..")]` | `_ *creates.It` / `creates.It `key:".."`` | returns a new instance; with `key`, one binding per key, each under `Key::name(..)` |
 | `#[validates(group = "..")]` | `it *validates.It, src *Src` | `&Src`, optional `it: &Validation` |
 | `#[policy(P, key = "..", group = "..")]` | a custom `miruken.Policy` | depends on `P`'s variance |
 | `#[constructor(single \| scoped \| rooted)]` | `Constructor(...)` | associated fn returning `Self` (or `Result`/`Option`) |
@@ -657,19 +657,53 @@ ctx.policy::<Validates>().command_all(&order).await?;
 
 | Variance | Matched by | Method shape | `PolicyCall` methods |
 |---|---|---|---|
-| Contravariant | input type | `&Msg` first | `command`, `command_all`, `request` |
+| Contravariant | input type | `&Msg` first | `command`, `command_all`, `request`, `request_all` |
 | Covariant | output type | no input, returns a value | `resolve`, `resolve_all`, `resolve_key` |
-| Bivariant | (input, output) pair | input and return value | `request`, `request_to` |
+| Bivariant | (input, output) pair | input and return value (or a `&mut` target) | `request`, `request_all`, `request_to` |
 
 - A method whose shape doesn't fit its policy's variance is a **compile-time** error. The error comes from
   a const assertion and points at `#[handler]`.
 - A call that doesn't fit the policy, such as `command` on `Maps`, fails at runtime with
   `Error::WrongVariance`.
 - Built-in policies:
-  - `Maps`: `ctx.map::<Dto>(&entity)`, `ctx.map_to::<String>(&entity, "application/json")`.
-  - `Creates`: `ctx.create::<Foo>()`, which always builds a fresh instance and isn't used for injection.
-    `#[creates(key = "name")]` registers a factory by name instead, created with
-    `ctx.policy::<Creates>().resolve_key::<Foo>(Key::name("name"))` (Go's `creates.Key[Foo](h, "name")`).
+  - `Maps` (Go's `maps`):
+    - `ctx.map::<Dto>(&entity)` (Go's `maps.Out`) reaches `#[maps]` methods without a format;
+    - `ctx.map_all::<Dto, _>(&entities)` maps each element in order (Go's `maps.All`);
+    - `ctx.map_into(&entity, &mut dto)` fills an existing value (Go's `maps.Into`): a `#[maps]` method
+      with a `&mut Dto` parameter fills it in place, otherwise a method returning a `Dto` replaces it.
+      The target goes to the first binding that takes it, so only one binding fills it;
+    - **formats** (`miruken::maps::Format`, Go's `maps.Format`): `#[maps(to = "application/json")]` and
+      `#[maps(from = "application/json")]` declare one, `ctx.map_to::<String>(&v, "application/json")`
+      and `ctx.map_from::<Data>(&json, "application/json")` require one. The key is still the (source,
+      target) pair, so the target type must match too. A format is a required constraint: a formatted
+      method never answers a call without a format, and the reverse. Rules: `/hello` starts with,
+      `world/` ends with, `/regex/` a pattern (`regex` feature), `*` every format in that direction
+      (`//x//` is the plain name `/x/`). A call may use a rule as well. Params travel with the call
+      (`Format::to("text/csv").param("sep", ";")`) and a method reads them, and the exact format, with
+      `Format::requested(ctx)` from a `&HandleContext` parameter. An invalid format string fails with
+      `Error::InvalidFormat`; `Format::to`/`Format::from` panic on one;
+
+    ```rust
+    #[maps(to = "/text")]                       // text/plain, text/csv, ..
+    fn to_text(p: &Player, ctx: &HandleContext<'_>) -> String { .. }
+
+    #[maps]
+    fn fill(e: &Entity, data: &mut Data) { data.id = e.id; }
+
+    let csv: String = ctx.map_to(&player, Format::to("text/csv").param("sep", ";")).await?;
+    ctx.map_into(&entity, &mut data).await?;
+    ```
+  - `Creates` (Go's `creates`): `ctx.create::<Foo>()`, which always builds a fresh instance and isn't used
+    for injection. `#[creates(key = "name")]` registers a factory by name instead, created with
+    `ctx.create_key::<Foo>("name")` (Go's `creates.Key[Foo](h, "name")`). `key` may repeat: one method
+    then answers several names (one binding each), reading the requested one from a `&HandleContext`
+    parameter (`ctx.key()`). A policy method returning `Instance` (optionally in `Option`/`Result`)
+    answers with a value of any type, like Go's `any` result; without a `key` it answers every key of its
+    policy, as an open provider does.
+- `ctx.request_all::<R>(&req)` (Go's `handles.RequestAll`) sends a request to every handler and collects
+  every response in order; `ctx.policy::<P>().request_all` does the same under any contravariant or
+  bivariant policy. Like Go, nothing handling it is `Error::NotHandled`; handlers that accept it without a
+  value add nothing.
 - Policies are isolated from each other: the same type can have `#[handles]` and `#[validates]` methods
   without interference.
 
@@ -1007,8 +1041,8 @@ let items: Vec<Instance> = Json::new(&ctx).decode_slice_many_any(bytes).await?; 
 - This is a port of Go's `api/json` and `api/json/stdjson` on serde. Types derive `Serialize`/`Deserialize`;
   use serde attributes such as `rename_all = "PascalCase"` for Go-style field names.
 - **Miruken stays in the loop:**
-  - a `#[maps(key = "application/json")]` method for a type overrides its serialization;
-  - `#[maps(key = "type:info")]` methods, or ones for a custom format chosen with `type_info_format`,
+  - a `#[maps(to = "application/json")]` method for a type overrides its serialization;
+  - `#[maps(to = "type:info")]` methods, or ones for a custom format chosen with `type_info_format`,
     return `TypeFieldInfo` to override type ids (for example .NET-style `$type`).
 - **Polymorphism:**
   - objects get `"@type"` first;
@@ -1021,6 +1055,13 @@ let items: Vec<Instance> = Json::new(&ctx).decode_slice_many_any(bytes).await?; 
 - **The type registry** comes from `json::Feature`. `register::<T>(id)` also registers `Vec<T>` as
   `"[]id"`. Go's primitive ids (`int`, `int8`, `float64`, `string`, `[]string`, `interface {}`, ..) are
   built in.
+- **Type ids from handlers** (Go's `GoPolymorphism` resolving names through `creates.It`): when a payload
+  names an id the registry lacks, decoding asks `ctx.create_key::<json::JsonType>(id)` first, so a
+  `#[creates(key = "game.Player")] fn player() -> JsonType { JsonType::of::<Player>() }` supplies it.
+  `"[]id"` and Go's pointer names `"*id"` ask for `"id"`; ids nothing creates (or a `#[creates]` under the
+  id that answers something else) still fail with `JsonError::UnknownTypeId`. This covers every decoding
+  entry point (`decode_slice`, `decode_slice_any`, `decode_slice_many_any`, messages, errors, nested
+  `json::Any` fields); encoding writes registered ids only.
 - **Go wire format for the api types**, so Rust and Go services can exchange messages:
   - `Message` ↔ `{"payload": ..}`;
   - `ConcurrentBatch` ↔ `json.Concurrent`, `SequentialBatch` ↔ `json.Sequential`,
@@ -1136,7 +1177,7 @@ client.publish(&routed).await?;                            // POST http://quotes
 - **Errors.** Failures answer `{"payload": <error>}` with Go's surrogates: `json.Outcome` for
   `Error::Validation`, `json.Error {"Message"}` for the rest (`Json::encode_error_message`). The status
   code is mapped through miruken: `ctx.map_to::<u16>(&error, "http:status-code")`, answered by
-  `#[maps(key = "http:status-code")] fn status(e: &Error) -> Option<u16>` methods. The built-in
+  `#[maps(to = "http:status-code")] fn status(e: &Error) -> Option<u16>` methods. The built-in
   `StatusCodeMapper` gives 404 for `NotHandled`, 400 for an unknown type id, a body that isn't the envelope
   and malformed json, and 422 for validation; anything no mapper answers is 500 (handler panics too).
   Return `None` for errors a mapper doesn't know so the next one is asked. Mappers are asked in
@@ -1270,7 +1311,11 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | decoding `[]any` into typed elements | `Json::decode_slice_many_any` returns `Vec<Instance>` | `decode_slice_any` still returns a `serde_json::Value` for an untyped array |
 | `any` fields of a struct, written with their type through the mapper | `json::Any` and `Poly<T>` fields, registry-driven | serde impls get no context: nested values use the registry's serde encoding, without `#[maps]` overrides |
 | interface-typed fields decoded through reflection | `Poly<dyn Trait>`, with `Feature::implements(cast)` at registration and `AsAny` as a supertrait | Rust can't turn an `Arc<Circle>` into an `Arc<dyn Shape>` at runtime without being told how |
-| `Scheduler.New` | not ported | belongs with `http` |
+| `Scheduler.New` | `Scheduler`'s `#[creates(key = "api.ConcurrentBatch", ..)]`, used with `create_key` | |
+| `GoPolymorphism.Dynamic` creating prototypes for unknown type names (`creates.Key[any](h, name)`) | a `#[creates(key = "id")]` method returning a `json::JsonType`, asked for ids the registry lacks | a Rust value can't be decoded into through `any`; a `JsonType` says how to decode |
+| `maps.Format` with struct tags (`to:".."`, `from:".."`) on the policy spec | `#[maps(to = "..")]`, `#[maps(from = "..")]`; `map_to`/`map_from` take a string or a `Format` | `#[maps(key = "..")]` (a target *key*) is gone: formats are constraints, as in Go |
+| `maps.It.Target()` inside a handler, `maps.Into(h, src, &target)` | a `&mut T` parameter on a `#[maps]` method, `ctx.map_into(&src, &mut target)` | a target is handed to one binding (`&mut` can't be shared) |
+| `maps.It.Matched()`: the binding's format recorded on the callback when the call used a rule | `Format::requested(ctx)` gives the call's format; the binding knows its own | handlers see the callback read-only |
 | `setup.Specs(..)` types dispatched through one `inferenceHandler` (`infer.go`) that sends a `Resolves` callback for the handler type | `Setup::handler::<T>()` entries of the registry, which resolve `T` (an explicit `Provides` callback) and dispatch to each instance (`Registry::infer`) | no composite handlers or `Resolves` callback in the port; the behaviour is the same |
 | `setup.WithoutInference()` | `Setup::without_inference()` | |
 | `CanInfer()` lets semantic and option callbacks skip inference | not needed | semantics and options are composer state read directly, never callbacks, so inference, batching and filters never see them |
@@ -1314,7 +1359,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `KeySet.At(uri)` / `From(json)` returning a `jwt.Keyfunc` (keyfunc library) | `async fn key(kid) -> DecodingKey` on `jwt::KeySet`; `jwks::JwksCache` caches by url with a ttl | `jsonwebtoken` takes a key, not a callback |
 | `httpsrv.PolyHandler` (an `http.Handler`) | `miruken_http::router(ctx)`, an axum `Router` with `/process` and `/publish` routes | axum is the Rust idiom |
 | `/publish` sets `publish = false`, so it is handled like `/process` | `/publish` publishes | looks like a Go bug |
-| `StatusCodeMapper` methods per Go error type (`*NotHandledError`, `*validates.Outcome`, `*json.SyntaxError`, ..) | one `#[maps(key = "http:status-code")]` method on `&Error` returning `Option<u16>`; unmapped is 500 | errors are values of one enum, not distinct types |
+| `StatusCodeMapper` methods per Go error type (`*NotHandledError`, `*validates.Outcome`, `*json.SyntaxError`, ..) | one `#[maps(to = "http:status-code")]` method on `&Error` returning `Option<u16>`; unmapped is 500 | errors are values of one enum, not distinct types |
 | response format negotiated from `Accept`; `api.Content` payloads and multipart bodies | json only; `Content-Type` must be `application/json` | only json has a mapper so far |
 | a nil payload is `400 missing payload` | a body without `payload` is 400 (`JsonError::Malformed`); `"payload": null` decodes as `()` | |
 | `HandleContext` struct with public fields; `Callback` interface with `Result(many)` returning a promise | `&HandleContext<'_>` with accessor methods; `Callback` with `result::<T>()` / `results_of::<T>()` | results are finished values: async handlers are awaited during dispatch |
@@ -1335,7 +1380,13 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
   to it.
 - Transient open providers registered by type may be constructed just to answer "not mine". Register them
   as instances or as `single`.
-- Open providers and custom-policy values are type-checked at runtime, not at compile time.
+- Open providers and custom-policy values are type-checked at runtime, not at compile time; so are
+  `Instance` results of policy methods (a `#[creates(key = "x")]` returning `Instance` is checked when
+  `create_key::<T>("x")` takes it).
+- `map_into` hands its `&mut` target to the first binding that asks for it; if that binding then fails
+  with a soft error (not handled), the target is gone and the next binding can only answer with a value.
+- In json decoding, an id is asked of `#[creates]` handlers once per call, and only `JsonType` answers count:
+  a different `#[creates]` method registered first under the same name hides a later `JsonType` one.
 - Variance needs a declared `Upcast` per concrete type and trait (no transitivity, no blanket "every
   `T: Event`"), and `maps` pairs don't use it. A handler type that is both `#[handler(implements(dyn T))]`
   and `#[derive(Implements)]` for the same `dyn T` answers twice when stored: once as a stored value,
@@ -1362,7 +1413,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
   the first instance (as Go does): a type with several providers builds them all. Its explicit resolution
   skips registered instances, but a stashed value or stored context value of the handler type is still
   returned and handled.
-- Nested `json::Any`/`Poly` fields ignore `#[maps(key = "application/json")]` and `type:info` overrides
+- Nested `json::Any`/`Poly` fields ignore `#[maps(to = "application/json")]` and `type:info` overrides
   (async handler calls can't run inside serde) and always write `@type`/`@values`. They work only through
   `Json` and the api codec, not plain `serde_json`. A top-level `Vec<json::Any>` decoded with
   `polymorphic()` has its element discriminators stripped first; decode it without `polymorphic`.
@@ -1395,13 +1446,16 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `tests/scoped.rs` (15) | per-context instances, stored values, per-request data, captive dependencies, `end()`/drop, `Context` injection, the `rooted` lifestyle (by hand and with the macro, release with the root, captive), handlers added to a context (visibility, providers, nearest first, captive, release) |
 | `tests/open.rs` (8) | open providers: keys, combining, per-key `single`/`scoped`, many trait objects, type check, recursion, real cycles |
 | `tests/policies.rs` (7) | `Maps` (types and formats), `Creates`, custom contravariant/covariant policies, isolation, variance misuse |
+| `tests/maps.rs` (19) | port of Go's maps test: `It` (Out, Into in place, IntoPtr as a returned value replacing the target, Open with an `Instance` result, ToMap, FromMap, Format with `to`/`from` and `map_into` under a `Format` constraint, All, Invalid as invalid formats), `Format` (StartsWith, EndsWith, Pattern with the `regex` feature); direction, formats vs plain maps, params, `*` on bindings and calls, parsing, `map_into` with nothing to map, `Format::to` panicking |
+| `tests/request_all.rs` (6) | `request_all`: every response in order (several per handler, commands adding nothing), nothing handling, only commands (empty), a wrong response type, a failure (Go's `ExecuteAll` error case); `PolicyCall::request_all` for a custom policy and `Maps`, wrong variance |
+| `tests/creates.rs` (8) | port of Go's creates test (Invariant, Key, InferKey, MultipleKeys, MultipleKeyCallbacks); a keyed binding answering only its key, repeated keys on `#[provides]`, `Scheduler`'s api types (Go's `Scheduler.New`) |
 | `tests/effects.rs` (9) | port of Go's cascade test (reservations), publish, custom effects, skipping, failures, provider cascades, `Cascade::with_handler` |
 | `tests/batch.rs` (13) | port of Go's batch test, deferred results, failures, no batch after completion, await-inside guard, `no_batch`, batch tags, batchers that are also handlers |
 | `tests/validates.rs` (14) | port of Go's validates test: `Outcome` paths and formatting, groups, the filter, output validation |
 | `tests/validates_validator.rs` (6) | `validator` adapter (feature): field, nested and list paths, message/code, alongside `#[validates]`, a failure stops later validators, other types ignored, the filter |
 | `tests/validates_garde.rs` (6) | `garde` adapter (feature): the same cases as `validates_validator.rs` |
 | `tests/api.rs` (25) | port of Go's api tests: post/send/publish (panics, publish to all), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes) |
-| `tests/json.rs` (32) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding, untyped arrays into `Vec<Instance>`), the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes), nested `json::Any`/`Poly<T>` fields (exact round trips, `$type`/`$values`, unknown ids, unregistered types, wrong ids, inside a message payload, outside the codec) and `Poly<dyn Trait>` fields (round trip with trait calls, a type without the cast, an unregistered concrete type) |
+| `tests/json.rs` (36) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding, untyped arrays into `Vec<Instance>`), the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes), nested `json::Any`/`Poly<T>` fields (exact round trips, `$type`/`$values`, unknown ids, unregistered types, wrong ids, inside a message payload, outside the codec) and `Poly<dyn Trait>` fields (round trip with trait calls, a type without the cast, an unregistered concrete type); type ids from `#[creates]` `JsonType`s (several keys, `*id`, `[]id`, `$type`, nested, in messages, ids nothing creates); Go's primitive ids round-tripping |
 | `tests/tokio.rs` (5) | tokio multi-threaded runtime: handlers awaiting tokio timers, a `single` built once across 32 spawned tasks, batch `Deferred`s awaited after the batch, the await-inside-batch guard after the task may have moved threads, overlapping `concurrent` requests |
 | `tests/functions.rs` (8) | role attributes on free functions: handles with injection, provides with `single`, async, `#[maps]`, `#[validates]`, `#[filter]` stacking, calling the function through its type, discovery |
 | `tests/stateless.rs` (6) | methods without `&self`: handles, provides, `#[maps]` and `#[creates]`, async, and the same construction and `single` lifestyle behaviour as with `&self` |
@@ -1423,7 +1477,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `miruken-http/tests/auth.rs` (14, `security` feature) | port of Go's `middleware_test` (authorize, anonymous, deny), no credentials with and without `required`, unreadable Basic credentials, no request scope (500), Bearer login and logout with a test module, a failed login's challenge, flows tried in order; access denied as 401 (anonymous, no subject) and 403 (authenticated), granted, and a `BasicAuth` client end to end |
 | `miruken-http/tests/openapi.rs` (19, `openapi` feature) | the schema registry (message and response schemas with their fields, `()` responses, replacing an id, examples, an unregistered example panics, provided by the context); the document (`/process` and `/publish` with their status codes, the request `oneOf`, the response `oneOf` with arrays as `@values`, unregistered response ids, commands only, the error surrogates, examples with their `@type`, no `ApiSchema`); `/openapi.json` and `/docs` (content types, the Swagger UI page, 404 without a schema, merged with `router`, nested under a prefix) |
 | `miruken-http/tests/poly.rs` (9) | end to end (port of Go's `poly_test` `Route` cases): a client context routing to a server on `127.0.0.1:0` with validated `CreateTeam` handlers; send (and the published `TeamCreated` seen by `GetTeamNotifications`), publish, a routed `ConcurrentBatch` with one request, one failing request and a mix, the same through `ctx.batch`, validation errors (422 → `Error::Validation`), an unknown content type (415) |
-| `tests/ui.rs` (1) | `trybuild` compile-fail cases in `tests/ui/`: `#[init]` without a receiver, `&mut self` and `self` by value on `#[handles]`, conflicting lifestyles, `#[derive(Options)]` on an enum or with an unknown option |
+| `tests/ui.rs` (1) | `trybuild` compile-fail cases in `tests/ui/`: `#[init]` without a receiver, `&mut self` and `self` by value on `#[handles]`, conflicting lifestyles, `#[derive(Options)]` on an enum or with an unknown option, `#[maps]` with `key`, an empty format or both `to` and `from` |
 
 ---
 
@@ -1510,6 +1564,7 @@ detail in the source before relying on it for something subtle.
 | change how a role attribute works on a free function | `free_function` and `role_attribute!` in `miruken-macros/src/lib.rs` |
 | change variance (assignability) | `upcast.rs` (`Upcast`, `Upcasts`), `Binding::is_variant` and `dispatch_bindings` (`binding.rs`), `Registry::candidates` (`setup.rs`), `Scope::provide_stored` (`context.rs`), `layer::walk` |
 | add a per-call builder | `layer.rs` (`Layer`, `walk`), `composer.rs` (`handle`, the builder methods); `options.rs` for an options type |
+| change map formats or `map_into` | `maps.rs` (`Format`, its `Constraint` impl), `callback.rs` (`TargetSlot`, `Target`), `Invocation::target` (`binding.rs`), `composer.rs` (`map_to`, `map_from`, `map_into`) |
 | add messaging / transport pieces | `api.rs` (`Message`, `post`/`send`/`publish`, `Feature`), `api/route.rs`, `api/schedule.rs` |
 
 ### How a callback is handled
@@ -1617,13 +1672,14 @@ The batch and stash travel into nested calls automatically, because handlers rec
     handler returns by value.
 - **`Key`** is one of:
   - `Type` (`TypeId` and name);
-  - `Name` (string keys, formats);
+  - `Name` (string keys, such as `#[creates(key = "..")]`; map formats are constraints, `maps::Format`);
   - `Pair` (bivariant `Maps`: source → target);
   - `Any` (a wildcard on a binding, which also makes an open provider).
 
   `accepts` matches part by part.
 - **`Outcome`** is what one binding produced: `NotHandled | Unit | Value | Many | Stop(Box<Outcome>)`.
-  `Unit` counts as handled only for contravariant policies. `Stop` marks an outcome after which dispatch
+  `Unit` counts as handled only for contravariant policies, or for a callback carrying a `map_into`
+  target (a binding filled it). `Stop` marks an outcome after which dispatch
   stops; `into_parts` splits it off.
 - **`HandleResult`** is what a whole dispatch produced, as in Go: handled, stop and an optional error
   (`with_error` also sets stop). `or`/`and` combine them, and two errors become `Error::Multiple`.
@@ -1646,7 +1702,7 @@ The macro is in `miruken-macros/src/lib.rs`:
    `__register!` call (link-time discovery).
    - Bindings come from `gen_method_binding` (handles/provides), `gen_policy_binding` (`#[policy]`,
      `#[maps]`, `#[creates]`, `#[validates]`) and `gen_constructor`, with `#[init]` calls from
-     `gen_inits`.
+     `gen_inits`. A method with several `key = ".."` options gets one binding per key.
    - `binding_modifiers` emits builder calls such as `.single()`, `.named(..)`, `.group(..)`,
      `.filter(..)` and `.meta(..)`; `#[handler(meta(..))]` becomes `HandlerDescriptor::meta`, which adds
      the value to every binding.
@@ -1658,10 +1714,13 @@ The macro is in `miruken-macros/src/lib.rs`:
      `Arc<DepSpec>`, plus the `#[resolver]` instance.
    - `gen_dependencies` turns parameters into `<T as Dependency>::resolve(..).await?`. A
      `&HandleContext` parameter (`is_handle_context`) is `__inv.context()`; any other `&T` parameter
-     after the input is read from the callback's **attachment** instead (`Callback::attach`).
+     after the input is read from the callback's **attachment** instead (`Callback::attach`), and a
+     `&mut T` parameter is the callback's one-shot **target** (`Invocation::target`, for `map_into`),
+     which also gives a `#[maps]` method without a return value its output key.
 4. **Return values.** `convert` peels the return type **syntactically**: `Result`, `Option` (`None` means
-   not handled), `Effects`, `HandleResult`, then `Arc`/`Vec` for providers. A type alias hides this
-   shape; see Known limitations.
+   not handled), `Effects`, `HandleResult`, then `Arc`/`Vec` for providers. In a policy method
+   (`ConvCtx::erased`) an `Instance` is the outcome as it is, and its key part stays `Key::Any`. A type
+   alias hides this shape; see Known limitations.
 5. **Policy shape check.** For `#[policy(P)]`, a `const _: () = __private::check_shape::<P>(..)` makes a
    wrong method shape a compile error. The binding key comes from `__private::policy_key::<P>`.
 6. **Generated paths.** Generated code refers to `::miruken::…`.
@@ -1748,8 +1807,11 @@ The macro is in `miruken-macros/src/lib.rs`:
 | struct-tag metadata read by a resolver | `#[meta(expr)]` + `DepSpec::metadata::<M>()` |
 | `*promise.Promise[T]` | `async fn` / `Future`; `Deferred<T>` for batching; `Lazy<T>` parameter |
 | `miruken.Handler` (interface) | `Handler` trait (raw) or `Composer` (to send) |
-| `creates.Key[T](h, "id")` | `#[policy(Creates, key = "id")]` (lookup by name: TASKS.md S5) |
-| `maps.Out[T](h, v, maps.To("fmt"))` | `ctx.map_to::<T>(&v, "fmt")` |
+| `creates.Key[T](h, "id")`, `_ creates.It `key:"id"`` | `ctx.create_key::<T>("id")`, `#[creates(key = "id")]` (repeatable) |
+| `maps.Out[T](h, v, maps.To("fmt", params))` / `maps.From("fmt")` | `ctx.map_to::<T>(&v, "fmt")` (or `Format::to("fmt").param(k, v)`) / `ctx.map_from::<T>(&v, "fmt")` |
+| `maps.Format `to:"fmt"`` on a spec | `#[maps(to = "fmt")]` (`from = ..`; `/x`, `x/`, `/re/`, `*`) |
+| `maps.Into(h, v, &t)` / `maps.All[T](h, vs)` | `ctx.map_into(&v, &mut t)` / `ctx.map_all::<T, _>(&vs)` |
+| `handles.RequestAll[T](h, r)` | `ctx.request_all::<T>(&r)` |
 | `FilterProvider` + `Filter` | `Filter` + `FilterSpec` |
 | `setup.Feature` / `Installer` | `Feature` trait + `Setup::install` |
 | `context.AddHandlers` / `Store` | `Context::add_handler` / `Context::store` |
@@ -2964,6 +3026,65 @@ reader).
   warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features` and
   `cargo doc --no-deps -p miruken` (no warnings) all pass; 22 new tests in `tests/variance.rs` and three
   doctests.
+
+### 44. Q1–Q5: greedy requests, map formats, `map_into`, the `maps` tests and `creates` by key
+
+- **Request:** TASKS.md Q1 (greedy requests: `request_all`, `map_all`), Q2 (map formats: direction, params
+  and rules), Q3 (map into an existing target), Q4 (port the remaining `maps` tests) and Q5 (`creates` by
+  string key, and Go's type-name polymorphism).
+- **Greedy requests (Q1).** `Composer::request_all` and `PolicyCall::request_all` send a greedy `many`
+  callback and take every result. The task said nothing handling it gives an empty `Vec` "as in Go", but
+  Go's `ExecuteAll` returns `NotHandledError` then; the port follows Go's code, and a call that handlers
+  accept without values (commands) gives the empty `Vec`. `map_all` is Go's `maps.All`: it maps each
+  element of a slice in order (not a greedy map), so it takes `&[S]`.
+- **Formats (Q2): a constraint, not a key part.** `maps::Format` (name, `Direction`, `FormatRule`, params)
+  implements `Constraint` (required, not implied) with Go's `Satisfies` table rule for rule. The task left
+  the choice open: a key part can only match by equality (the index hashes keys), while StartsWith,
+  EndsWith, patterns and `*` on either side need a predicate, and params must reach the method; the K1
+  constraint machinery already gives both, and it is what Go does. So the key stays the (source, target)
+  pair and `map_to::<String>(&v, "fmt")` requires both the target type and the format, as Go's
+  `maps.Out[string](h, v, maps.To(..))` does. `#[maps(to = "..")]`/`#[maps(from = "..")]` add the
+  constraint (the macro rejects an empty name and both options at once); `map_to`/`map_from` take a string
+  (parsed in the method's direction, `Error::InvalidFormat` when invalid) or a `Format` (`IntoFormat`).
+  `Format::requested(ctx)` reads the call's format and params. Patterns use `regex` behind a new `regex`
+  feature; without it a `/re/` format is invalid. Go records the binding's format on the callback
+  (`Matched`) when the call used a rule; handlers here see the callback read-only, so that part is left out.
+- **Breaking change.** `#[maps(key = "fmt")]` (a target *key*) is gone; every in-repo use (json overrides,
+  `type:info`, the http status mapper, tests) became `#[maps(to = "fmt")]`, which `map_to` reaches. The
+  macro now rejects `key` on `#[maps]` with the list of options. `policy::<Maps>().request_to(v, key)`
+  still sends a raw target key for `#[policy(Maps, key = "..")]` methods.
+- **`map_into` (Q3).** The callback carries the target as `&'a (dyn TargetSlot + 'a)` (a trait object
+  keeps `Callback` covariant, which `Invocation::callback`'s `&'a Callback<'a>` needs); `Target` holds the
+  `&mut dyn Any` in a `Mutex<Option<..>>` and hands it out once, type-checked first
+  (`Callback::take_target`, `Invocation::target`). A `&mut T` parameter on a `#[maps]` method reads it
+  and gives a method without a return value its output key; `Outcome::Unit` counts as handled for a
+  callback with a target. When no binding took the target, the first returned `T` replaces it, which is
+  how Go's `IntoPtr` case (an `Out`-style method) ports. `clippy::mut_from_ref` is allowed on
+  `TargetSlot::take` with the reason: the `&mut` is moved out, never aliased.
+- **The `maps` tests (Q4).** Every case of `maps_test.go` is in `tests/maps.rs`. `OpenMapper` needed a
+  method answering any target: a policy method may now return `Instance` (also in `Option`/`Result`),
+  which is the outcome as it is with an open (`Key::Any`) part, like Go's `any` result. Go's `Invalid`
+  checks handler shapes, which are compile errors here; it ports as invalid formats plus a UI case.
+  `feature_test.go` is only Go's generated spec list.
+- **`creates` by key (Q5).** `key` may repeat on `#[creates]`, `#[provides]` and `#[policy]`: the macro
+  emits one binding per key (`BindingOpts::keys`); the method reads the requested key from a
+  `&HandleContext`. `Composer::create_key::<T>(id)` is Go's `creates.Key`. For json, Rust can't decode into
+  an `any` prototype, so a `#[creates(key = "id")]` method returns a `json::JsonType` (two `fn` pointers
+  that add `T`, or `Vec<T>`, to a registry under an id). Before decoding, `Json` collects the
+  discriminators the registry lacks, asks `create_key::<JsonType>` for each (`[]id` and `*id` ask for `id`,
+  as Go's `Dynamic` does), and decodes with a clone of the registry extended with the answers
+  (`TypeRegistry` is now `Clone`; its casts are `Arc`s). Doing it up front keeps the codec synchronous,
+  so nested `json::Any` fields get the same types. Go's static names were already built into the
+  registry; a test now round-trips them. `Scheduler` gained `#[creates(key = "api.ConcurrentBatch", ..)]`
+  (Go's `Scheduler.New`), returning fresh values as `Instance`s.
+- **Problems.** A role attribute written as a path (`#[miruken::creates]`) inside a `#[handler]` impl
+  isn't recognized (the macro matches bare names) and expands as a free function; the tests use the bare
+  name. The `sed` that renamed `#[maps(key` also touched historical text in TASKS.md and this log, which was
+  restored. `maps` is now both a module and an attribute macro, so the crate docs link `macro@maps`.
+- **Verification:** `cargo fmt --all --check`, `cargo clippy --workspace --all-features --all-targets -D
+  warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features` and
+  `cargo doc --no-deps -p miruken` (no warnings) all pass; 19 new tests in `tests/maps.rs`, 6 in
+  `tests/request_all.rs`, 8 in `tests/creates.rs`, 4 in `tests/json.rs`, a UI case and three doctests.
 
 ### Possible next steps
 

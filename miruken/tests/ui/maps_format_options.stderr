@@ -1,0 +1,17 @@
+error: unsupported option; expected one of: to, from, skip_filters, named, meta, qualifier, constraint
+  --> tests/ui/maps_format_options.rs:11:12
+   |
+11 |     #[maps(key = "application/json")]
+   |            ^^^
+
+error: empty format name
+  --> tests/ui/maps_format_options.rs:16:17
+   |
+16 |     #[maps(to = "/ /")]
+   |                 ^^^^^
+
+error: a #[maps] method declares one format: `to` or `from`
+  --> tests/ui/maps_format_options.rs:21:22
+   |
+21 |     #[maps(to = "a", from = "b")]
+   |                      ^^^^

@@ -255,7 +255,7 @@ struct CustomCodes;
 
 #[handler]
 impl CustomCodes {
-    #[maps(key = "http:status-code")]
+    #[maps(to = "http:status-code")]
     fn status(error: &Error) -> Option<u16> {
         match error {
             Error::Invalid(_) => Some(503),
