@@ -131,9 +131,9 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] O3 | OpenAPI: serve the document and Swagger UI | O2 |
 | [x] J1 | Nested polymorphic json: `json::Any` and `Poly<T>` fields | — |
 | [x] J2 | Nested polymorphic json: trait-object fields (`Poly<dyn Trait>`) | J1 |
-| [ ] I1 | Inference: index the registry's bindings by policy and key | — |
-| [ ] I2 | Inference: dispatch through resolved handler instances | I1 |
-| [ ] I3 | Inference: port Go's inference tests and `Setup::without_inference` | I2 |
+| [x] I1 | Inference: index the registry's bindings by policy and key | — |
+| [x] I2 | Inference: dispatch through resolved handler instances | I1 |
+| [x] I3 | Inference: port Go's inference tests and `Setup::without_inference` | I2 |
 
 ---
 

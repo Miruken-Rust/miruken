@@ -29,6 +29,9 @@ pub struct Callback<'a> {
     named: Option<Cow<'static, str>>,
     groups: Vec<Cow<'static, str>>,
     attachment: Option<&'a (dyn Any + Send + Sync + 'static)>,
+    /// Handler instances don't answer for their own type (Go's `provides.Explicit`):
+    /// set on the resolution inference sends for a handler type.
+    explicit: bool,
     results: Vec<Instance>,
 }
 
@@ -59,6 +62,7 @@ impl<'a> Callback<'a> {
             named: None,
             groups: Vec::new(),
             attachment: None,
+            explicit: false,
             results: Vec::new(),
         }
     }
@@ -78,6 +82,7 @@ impl<'a> Callback<'a> {
             named: None,
             groups: Vec::new(),
             attachment: None,
+            explicit: false,
             results: Vec::new(),
         }
     }
@@ -86,6 +91,17 @@ impl<'a> Callback<'a> {
     pub fn many(mut self) -> Self {
         self.many = true;
         self
+    }
+
+    /// Registered handler instances don't answer for their own type, only bindings
+    /// that construct or provide it do (Go's `provides.Explicit`).
+    pub(crate) fn explicit(mut self) -> Self {
+        self.explicit = true;
+        self
+    }
+
+    pub(crate) fn is_explicit(&self) -> bool {
+        self.explicit
     }
 
     /// Only bindings carrying the same `named` constraint will match.

@@ -9,8 +9,8 @@ use std::sync::{Arc, Weak};
 
 use common::*;
 use miruken::{
-    block_on, handler, Binding, Context, Describe, Error, HandlerDescriptor, Instance, Key,
-    Outcome, PolicyRef, Provides, Setup,
+    block_on, handler, Binding, BindingKind, Context, Describe, Error, HandlerDescriptor, Instance,
+    Key, Outcome, PolicyRef, Provides, Setup,
 };
 
 // --- scoped handler types ------------------------------------------------------------
@@ -340,15 +340,26 @@ struct ThingProvider;
 
 impl Describe for ThingProvider {
     fn describe() -> HandlerDescriptor {
-        HandlerDescriptor::new::<Self>().binding(
-            Binding::new(
-                PolicyRef::of::<Provides>(),
-                Key::of::<Thing>(),
-                "thing",
-                |_inv| Box::pin(async { Ok(Outcome::Value(Instance::new(Thing))) }),
+        HandlerDescriptor::new::<Self>()
+            .binding(
+                Binding::new(
+                    PolicyRef::of::<Provides>(),
+                    Key::of::<Thing>(),
+                    "thing",
+                    |_inv| Box::pin(async { Ok(Outcome::Value(Instance::new(Thing))) }),
+                )
+                .rooted(),
             )
-            .rooted(),
-        )
+            // Registered by type, the provider is resolved before `thing` runs.
+            .binding(
+                Binding::new(
+                    PolicyRef::of::<Provides>(),
+                    Key::of::<Self>(),
+                    "constructor",
+                    |_inv| Box::pin(async { Ok(Outcome::Value(Instance::new(ThingProvider))) }),
+                )
+                .kind(BindingKind::Constructor),
+            )
     }
 }
 

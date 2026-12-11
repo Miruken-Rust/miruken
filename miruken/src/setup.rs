@@ -1,13 +1,13 @@
 use std::any::TypeId;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
-use crate::binding::Source;
+use crate::binding::{BindingKind, Source};
 use crate::composer::DynHandler;
 use crate::{
-    Callback, Composer, Context, Describe, Filter, FilterSpec, HandleResult, Handler,
-    HandlerDescriptor, Instance,
+    Binding, Callback, Composer, Context, Describe, Filter, FilterSpec, HandleResult, Handler,
+    HandlerDescriptor, Instance, Key, PolicyRef, Provides,
 };
 
 enum Entry {
@@ -28,6 +28,7 @@ pub struct Setup {
     entries: Vec<Entry>,
     types: HashSet<TypeId>,
     filters: Vec<FilterSpec>,
+    without_inference: bool,
 }
 
 impl Setup {
@@ -93,20 +94,237 @@ impl Setup {
         self
     }
 
+    /// Handler types registered with [`handler`](Self::handler) or
+    /// [`discover`](Self::discover) are then only constructed: they can still be
+    /// resolved and injected, but their methods only see callbacks through an
+    /// instance ([`instance`](Self::instance), [`Context::add_handler`]) (Go's
+    /// `setup.WithoutInference()`).
+    pub fn without_inference(mut self) -> Self {
+        self.without_inference = true;
+        self
+    }
+
     /// The root [`Context`].
     pub fn build(self) -> Context {
         let filters: Arc<[FilterSpec]> = self.filters.into();
-        let registry = Registry {
-            entries: self.entries,
-            filters: filters.clone(),
-        };
+        let registry = Registry::new(self.entries, filters.clone(), !self.without_inference);
         Context::from_composer(Composer::new(registry).with_filters(filters))
     }
 }
 
+/// A binding's position: its entry and its index among the entry's bindings
+/// (0 for a raw handler). Ordered by registration.
+type Slot = (usize, usize);
+
+/// The bindings of one policy.
+#[derive(Default)]
+struct PolicyIndex {
+    /// By key, for keys matched by equality.
+    exact: HashMap<Key, Vec<Slot>>,
+    /// Bindings whose key holds [`Key::Any`]: they are checked for every key.
+    wild: Vec<Slot>,
+}
+
+/// Dispatches callbacks to the registered handlers in registration order.
+///
+/// Bindings are indexed by policy and key, so a callback visits only those that can
+/// match it, plus the raw handlers. Handler types are dispatched through inference
+/// (Go's `inferenceHandler`, `infer.go`): see [`Registry::infer`].
 struct Registry {
     entries: Vec<Entry>,
     filters: Arc<[FilterSpec]>,
+    index: HashMap<PolicyRef, PolicyIndex>,
+    /// Raw handlers see every callback.
+    raw: Vec<Slot>,
+}
+
+/// Whether a binding key can't be found by equality.
+fn is_wild(key: &Key) -> bool {
+    match key {
+        Key::Any => true,
+        Key::Pair(source, target) => is_wild(source) || is_wild(target),
+        _ => false,
+    }
+}
+
+impl Registry {
+    fn new(entries: Vec<Entry>, filters: Arc<[FilterSpec]>, infer: bool) -> Self {
+        let mut index: HashMap<PolicyRef, PolicyIndex> = HashMap::new();
+        let mut raw = Vec::new();
+        for (e, entry) in entries.iter().enumerate() {
+            let (descriptor, by_type) = match entry {
+                Entry::Instance { descriptor, .. } => (descriptor, false),
+                Entry::Type { descriptor } => (descriptor, true),
+                Entry::Raw(_) => {
+                    raw.push((e, 0));
+                    continue;
+                }
+            };
+            for (b, binding) in descriptor.bindings().iter().enumerate() {
+                if by_type && !infer && binding.binding_kind() != BindingKind::Constructor {
+                    continue;
+                }
+                let policy = index.entry(binding.policy()).or_default();
+                if is_wild(binding.key()) {
+                    policy.wild.push((e, b));
+                } else {
+                    policy
+                        .exact
+                        .entry(binding.key().clone())
+                        .or_default()
+                        .push((e, b));
+                }
+            }
+        }
+        Registry {
+            entries,
+            filters,
+            index,
+            raw,
+        }
+    }
+
+    /// The slots that may match `cb`, in registration order.
+    fn candidates(&self, cb: &Callback<'_>) -> Vec<Slot> {
+        let mut slots = self.raw.clone();
+        if let Some(policy) = self.index.get(&cb.policy()) {
+            if let Some(exact) = policy.exact.get(cb.key()) {
+                slots.extend_from_slice(exact);
+            }
+            slots.extend_from_slice(&policy.wild);
+        }
+        slots.sort_unstable();
+        slots
+    }
+
+    /// Dispatches `cb` to a handler type's bindings at `indices`. Constructor
+    /// bindings run directly: they create the handler. Any other matching binding
+    /// makes the registry infer the handler, once per dispatch however many of its
+    /// bindings match (Go's `inferenceGuard`).
+    async fn dispatch_type(
+        &self,
+        descriptor: &HandlerDescriptor,
+        indices: &[usize],
+        cb: &mut Callback<'_>,
+        greedy: bool,
+        composer: &Composer,
+    ) -> HandleResult {
+        let provides = cb.policy().is::<Provides>();
+        let mut result = HandleResult::NotHandled;
+        let mut inferred = false;
+        for &index in indices {
+            if result.is_failed() || (result.is_handled() && !greedy) {
+                break;
+            }
+            let Some(binding) = descriptor.bindings().get(index) else {
+                continue;
+            };
+            if !binding.matches(cb) {
+                continue;
+            }
+            let r = if binding.binding_kind() == BindingKind::Constructor {
+                descriptor
+                    .dispatch_bindings(
+                        [index],
+                        &Source::Construct,
+                        cb,
+                        greedy,
+                        composer,
+                        &self.filters,
+                    )
+                    .await
+            } else {
+                if inferred {
+                    continue;
+                }
+                if provides {
+                    // Only constructors answer for the handler's own type: inferring
+                    // it would resolve the type to provide itself.
+                    if cb.key() == &descriptor.own_key() {
+                        continue;
+                    }
+                    match descriptor.provides_guard(binding, cb, composer) {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(e) => {
+                            result = result.or(HandleResult::Failed(e));
+                            continue;
+                        }
+                    }
+                }
+                inferred = true;
+                let methods: Vec<usize> = indices
+                    .iter()
+                    .copied()
+                    .filter(|&i| {
+                        descriptor
+                            .bindings()
+                            .get(i)
+                            .is_some_and(|b| b.binding_kind() != BindingKind::Constructor)
+                    })
+                    .collect();
+                self.infer(descriptor, binding, &methods, cb, greedy, composer)
+                    .await
+            };
+            result = result.or(r);
+        }
+        result
+    }
+
+    /// Go's inference (`methodIntercept.Invoke` and `Resolves`): resolves every
+    /// instance of the handler type through the composer (its constructor, a
+    /// `#[provides]` method returning it, its lifestyle, ..), but not the registered
+    /// instances answering for their own type (Go's `provides.Explicit`), then offers
+    /// `cb` to the bindings at `methods` of each instance, stopping after the first
+    /// that handles it unless greedy. Every instance is resolved, as Go does, even
+    /// when only the first is used.
+    ///
+    /// For a [`Provides`] callback the handler is resolved as part of resolving the
+    /// requested key (under its frame, as `binding` would push it), so cycles through
+    /// the handler's construction are still detected.
+    async fn infer(
+        &self,
+        descriptor: &HandlerDescriptor,
+        binding: &Binding,
+        methods: &[usize],
+        cb: &mut Callback<'_>,
+        greedy: bool,
+        composer: &Composer,
+    ) -> HandleResult {
+        let mut resolves = Callback::provides(descriptor.own_key()).many().explicit();
+        let resolved = if cb.policy().is::<Provides>() {
+            let open = binding
+                .is_open()
+                .then_some(binding as *const Binding as usize);
+            composer
+                .push(cb.key().clone(), binding.binding_lifestyle(), open)
+                .handle(&mut resolves, true)
+                .await
+        } else {
+            composer.handle(&mut resolves, true).await
+        };
+        if let HandleResult::Failed(e) = resolved {
+            return HandleResult::Failed(e);
+        }
+        let mut result = HandleResult::NotHandled;
+        for instance in resolves.into_results() {
+            if result.is_failed() || (result.is_handled() && !greedy) {
+                break;
+            }
+            let r = descriptor
+                .dispatch_bindings(
+                    methods.iter().copied(),
+                    &Source::Instance(instance),
+                    cb,
+                    greedy,
+                    composer,
+                    &self.filters,
+                )
+                .await;
+            result = result.or(r);
+        }
+        result
+    }
 }
 
 impl Handler for Registry {
@@ -116,33 +334,39 @@ impl Handler for Registry {
         greedy: bool,
         composer: &Composer,
     ) -> HandleResult {
-        {
-            let mut result = HandleResult::NotHandled;
-            for entry in &self.entries {
-                if result.is_failed() || (result.is_handled() && !greedy) {
-                    break;
-                }
-                let r = match entry {
-                    Entry::Instance {
-                        descriptor,
-                        instance,
-                    } => {
-                        let source = Source::Instance(instance.clone());
-                        descriptor
-                            .dispatch(&source, cb, greedy, composer, &self.filters)
-                            .await
-                    }
-                    Entry::Type { descriptor } => {
-                        descriptor
-                            .dispatch(&Source::Resolve, cb, greedy, composer, &self.filters)
-                            .await
-                    }
-                    Entry::Raw(handler) => handler.dyn_handle(cb, greedy, composer).await,
-                };
-                result = result.or(r);
+        let slots = self.candidates(cb);
+        let mut result = HandleResult::NotHandled;
+        let mut rest = slots.as_slice();
+        while let Some(&(e, _)) = rest.first() {
+            if result.is_failed() || (result.is_handled() && !greedy) {
+                break;
             }
-            result
+            let len = rest.iter().take_while(|(entry, _)| *entry == e).count();
+            let (group, tail) = rest.split_at(len);
+            rest = tail;
+            let indices: Vec<usize> = group.iter().map(|&(_, b)| b).collect();
+            let Some(entry) = self.entries.get(e) else {
+                continue;
+            };
+            let r = match entry {
+                Entry::Instance {
+                    descriptor,
+                    instance,
+                } => {
+                    let source = Source::Instance(instance.clone());
+                    descriptor
+                        .dispatch_bindings(indices, &source, cb, greedy, composer, &self.filters)
+                        .await
+                }
+                Entry::Type { descriptor } => {
+                    self.dispatch_type(descriptor, &indices, cb, greedy, composer)
+                        .await
+                }
+                Entry::Raw(handler) => handler.dyn_handle(cb, greedy, composer).await,
+            };
+            result = result.or(r);
         }
+        result
     }
 }
 
@@ -156,6 +380,7 @@ impl fmt::Debug for Setup {
         f.debug_struct("Setup")
             .field("entries", &self.entries.len())
             .field("filters", &self.filters)
+            .field("without_inference", &self.without_inference)
             .finish_non_exhaustive()
     }
 }

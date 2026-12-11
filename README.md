@@ -58,6 +58,7 @@ assert_eq!(reply, "Hello World");
 | Batching | Done |
 | Validation (`validates`); adapters for the `validator` and `garde` crates | Done (`validator`, `garde` features) |
 | Role attributes on free functions (`#[handles]`, `#[provides]`, `#[maps]`, `#[validates]`, ..) | Done |
+| Inference for handler types (Go's `infer.go`): bindings indexed by policy and key, every resolved instance dispatched; `without_inference` | Done |
 | Link-time discovery (Go's `go:generate miruken`) | Done (`discover` feature) |
 | `api`: messaging, stash, scheduling, routing | Done |
 | `api/json` + `api/json/stdjson`: serde_json mapping, polymorphism (nested `json::Any`/`Poly<T>` fields included), Go-compatible surrogates | Done (`json` feature) |
@@ -68,7 +69,7 @@ assert_eq!(reply, "Hello World");
 | `security/jwt` and `security/jwt/jwks`: JWT login module, JWKS documents over http(s) | Done (`jwt`, `jwks` features) |
 | `api/http` (`miruken-http` crate): server `/process` and `/publish` with mapped error status codes; client router for `http(s)` routes with policies; request-scoped contexts; Basic/Bearer authentication and 401/403 for access denied; OpenAPI 3.1 document and Swagger UI | Done (`security`, `openapi` features) |
 
-There are 380 integration tests: 296 in `miruken` (168 with the default features; one of them runs the compile-fail cases) and 84 in `miruken-http` (51 without its `security` and `openapi` features). There are 33 doctests: 26 in `miruken` (10 with the default features; 2 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 403 integration tests: 319 in `miruken` (191 with the default features; one of them runs the compile-fail cases) and 84 in `miruken-http` (51 without its `security` and `openapi` features). There are 33 doctests: 26 in `miruken` (10 with the default features; 2 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -245,6 +246,19 @@ receiver, because it runs on a built instance.
   can only be registered as an instance.
 - `implements(dyn Logging)` makes the handler resolvable as `Arc<dyn Logging>`. This stands in for Go's
   implicit interface matching.
+
+**Registering a type or an instance.** `Setup::instance(h)` (and `shared`, `Context::add_handler`) offers
+callbacks to that one instance. `Setup::handler::<T>()` (and `discover`) registers the *type*, dispatched
+the way Go's inference handler does it (`infer.go`): when one of `T`'s methods matches a callback, `T` is
+resolved through the composer, which yields **every** instance it can find (its constructor, honoring the
+lifestyle, a `#[provides]` method returning `T`, ..), and the callback goes to each. A greedy call
+(`command_all`, `publish`, `resolve_all`) reaches all of them; otherwise dispatch stops at the first that
+handles it. `T` is resolved once per dispatch, however many of its methods match, so a transient is built
+once. Registered instances of `T` don't count here (Go's `provides.Explicit`): they already get the
+callback themselves, so registering both `instance(t)` and `handler::<T>()` reaches each once. Only `T`'s
+constructor answers a request for `T` itself. `Setup::without_inference()` (Go's
+`setup.WithoutInference()`) turns this off: types are then only constructed, for injection and `resolve`,
+and their methods see callbacks only through instances.
 
 **Return types** are recognized from how they are written, so spell wrappers out:
 an alias such as `type Response = Result<..>` is treated as a plain value. They nest freely. Examples are `Result<Option<Effects<Arc<T>>>, E>` and the following:
@@ -925,6 +939,11 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 
 - `impl Handler for X` gives you full control over dispatch, like Go's `Handle(callback, greedy, composer)`.
   Register it with `Setup::raw(X)`.
+- A hand-written `HandlerDescriptor` (`Describe` without the macro) registered by type is inferred like a
+  generated one: its handler type is resolved before any binding other than a constructor runs, even if
+  the binding's invoker never calls `Invocation::handler`. So give it a `BindingKind::Constructor` binding
+  for its own type (`Key::of::<Self>()`), or register it with `Setup::instance`. A constructor's invoker has
+  no receiver: `Invocation::handler` fails there.
 - With the default `discover` feature, `Setup::new().discover()` registers every `#[handler]` type linked
   into the binary. It uses `inventory` and replaces Go's `go:generate miruken`.
 
@@ -958,8 +977,10 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `any` fields of a struct, written with their type through the mapper | `json::Any` and `Poly<T>` fields, registry-driven | serde impls get no context: nested values use the registry's serde encoding, without `#[maps]` overrides |
 | interface-typed fields decoded through reflection | `Poly<dyn Trait>`, with `Feature::implements(cast)` at registration and `AsAny` as a supertrait | Rust can't turn an `Arc<Circle>` into an `Arc<dyn Shape>` at runtime without being told how |
 | `Scheduler.New` | not ported | belongs with `http` |
-| `setup.Specs(..)` types dispatched through the inference handler (`infer.go`): bindings indexed by key, a match resolves every instance of the handler type and dispatches to each, once per type | `Setup::handler::<T>()`: the registry scans every binding and resolves the handler once per matching binding (`resolve::<T>()`) | being ported: TASKS.md I1–I3 |
-| `CanInfer()` lets semantic and option callbacks skip inference; `setup.WithoutInference()` | neither (`Setup::without_inference` is planned in TASKS.md I3) | the port has no semantic or option callbacks |
+| `setup.Specs(..)` types dispatched through one `inferenceHandler` (`infer.go`) that sends a `Resolves` callback for the handler type | `Setup::handler::<T>()` entries of the registry, which resolve `T` (an explicit `Provides` callback) and dispatch to each instance (`Registry::infer`) | no composite handlers or `Resolves` callback in the port; the behaviour is the same |
+| `setup.WithoutInference()` | `Setup::without_inference()` | |
+| `CanInfer()` lets semantic and option callbacks skip inference | not ported | the port has no semantic or option callbacks |
+| `provides.Explicit` constraint | internal only (`Callback::explicit`, used by inference) | nothing else needs it |
 | `Content`, `Part`, `PartContainer` interfaces with private implementations | `Content` trait; `Part` and `PartContainer` are structs implementing it | one implementation each, so trait objects add nothing |
 | `Content.Body() any` (nil when absent) | `body() -> Option<&Instance>` | |
 | builders panic on an invalid media type or empty key | `build()` returns `Err(Error::Content)` | errors over panics |
@@ -1036,13 +1057,10 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
   tokio runtime; `block_on` alone panics there.
 - Under the `login.pwd` module, a wrong password isn't an error (as in Go): check
   `subject.authenticated()` after `login`.
-- Handlers registered by type (`Setup::handler`, `discover`) aren't dispatched the way Go's inference handler
-  does it (TASKS.md I1–I3 port it):
-  - greedy calls (`command_all`, `publish`, `resolve_all` through a `#[provides]` method) reach only the
-    first instance a handler type resolves to, where Go dispatches to every instance (for example both an
-    explicit `Setup::instance` and the constructed one);
-  - a transient handler is constructed once per matching binding of one dispatch, where Go resolves it once;
-  - the registry scans every binding of every handler for each callback instead of looking them up by key.
+- Inference resolves a handler type every way the composer can, even for a non-greedy call that uses only
+  the first instance (as Go does): a type with several providers builds them all. Its explicit resolution
+  skips registered instances, but a stashed value or stored context value of the handler type is still
+  returned and handled.
 - Nested `json::Any`/`Poly` fields ignore `#[maps(key = "application/json")]` and `type:info` overrides
   (async handler calls can't run inside serde) and always write `@type`/`@values`. They work only through
   `Json` and the api codec, not plain `serde_json`. A top-level `Vec<json::Any>` decoded with
@@ -1086,6 +1104,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `tests/jwt.rs` (15) | `jwt` feature: principals and claims from a token, expired token, wrong audience, wrong issuer, wrong signature, key choice by `kid`, a `Token` credential with `login_with`, missing and empty tokens, a module over a `DecodingKey`, invalid options; with `jwks`, against a local http server: key by `kid` and caching, refetch for an unknown `kid`, refetch after the ttl, an unreachable url, login with `jwks.uri` |
 | `tests/content.rs` (16) | `content` feature: parsing, formatting and json detection of media types, headers from metadata, part and container builders (filenames, metadata strings, errors), write builder defaults and boundaries; the multipart writer (exact form-data output, mixed with `Content-Id` and `start`, json values, empty containers, errors) and reader (form-data and mixed round trips, a handwritten `multipart/related` body, an empty main part, errors) |
 | `tests/discover.rs` (1) | link-time discovery |
+| `tests/inference.rs` (13) | the binding index (registration order with exact, `any` and raw handlers mixed, greedy and not; groups, `named`, `maps` pairs with an `Any` part); inference (a transient built once for two matching methods, every instance of a type with two providers or an instance plus the type, a scoped handler, an unconstructible handler, free functions, `implements` with `resolve_all`); ports of Go's inference tests (`Command` Single/All, `Infer` Invariant/Open/Disable, `ResolveAll` Invariant/Covariant) and `without_inference` |
 | `miruken-http/tests/feature.rs` (2) | the feature installs json (its own or a given `json::Feature`), the status mapper and the router |
 | `miruken-http/tests/server.rs` (18) | `/process` (response, `{}` for commands, `charset`, sub-paths, one handler), `/publish` (every handler, none), missing (400) and other (415) content types, 405; errors: unhandled (404), unknown type id (400), validation (422 with the outcome surrogate), malformed json, missing payload and a wrongly typed field (400), handler failure and panic (500), an application's own status mapper |
 | `miruken-http/tests/client.rs` (11) | against local axum servers: requests, commands, publish to `/publish`, custom paths, validation errors, remote errors, 415 as not handled, non-json failures as `HttpError`, timeouts, unreachable servers, other schemes, a batch sent as one `ConcurrentBatch` |
@@ -1164,7 +1183,7 @@ detail in the source before relying on it for something subtle.
 
 | To… | Look in |
 |---|---|
-| change how a callback reaches handlers | `composer.rs` (`Composer::handle`), `setup.rs` (`Registry::handle`), `binding.rs` (`HandlerDescriptor::dispatch`, `invoke`) |
+| change how a callback reaches handlers | `composer.rs` (`Composer::handle`), `setup.rs` (`Registry::handle`, `candidates`, `dispatch_type`, `infer`), `binding.rs` (`HandlerDescriptor::dispatch_bindings`, `provides_guard`, `invoke`) |
 | add a dependency (parameter) type | `dependency.rs` (`Dependency`, `DepSpec`, `Lazy` as a model) |
 | add a lifestyle or change caching | `binding.rs` (`Lifestyle`, invoke), `context.rs` (`Scope::cell`), `rt.rs` (`InstanceCell`) |
 | add a policy or `Composer` call shape | `policy.rs` (`Policy`, `Variance`, `PolicyRef`), `composer.rs` (`PolicyCall`) |
@@ -1187,18 +1206,35 @@ detail in the source before relying on it for something subtle.
    - then the **handlers added to the context** and its ancestors (`Context::add_handler`), nearest first
      (values they provide are captive for a `single` too);
    - then calls the registry.
-2. **`Registry::handle`** (`setup.rs`) walks the registered entries **in registration order**: instances
+2. **`Registry::handle`** (`setup.rs`) visits the registered entries **in registration order**: instances
    (`Setup::instance`/`shared`), types (`Setup::handler`) and raw `Handler`s (`Setup::raw`). It stops at the
    first handled result unless `greedy`, and always stops at a failure.
-3. **`HandlerDescriptor::dispatch`** (`binding.rs`) tries the handler's bindings **in declaration
-   order**.
+   - **The index.** `Setup::build` indexes every binding by policy and key (`PolicyIndex`): `exact` maps a
+     key to its `(entry, binding)` slots, and `wild` lists the bindings whose key holds `Key::Any` (`any`,
+     open providers, `maps` pairs with an `Any` part). `Registry::candidates` merges the callback key's
+     exact slots, the policy's wild ones and every raw handler, sorted by position, so the order is the
+     same as walking everything. Slots are grouped by entry and passed to `dispatch_bindings`.
+   - **Inference** (Go's `infer.go`, `Registry::dispatch_type`). For a type entry, a matching
+     `Constructor` binding runs directly (`Source::Construct`). The first other matching binding triggers
+     `Registry::infer`, once per entry and dispatch (Go's `inferenceGuard`); the rest are skipped. For
+     `Provides` it first applies `provides_guard` (open providers, reentry) and refuses the handler's own
+     key. `infer` sends `Callback::provides(T).many().explicit()` through the composer, under the frame the
+     binding would push for a `Provides` callback, so cycles through the handler's construction are still
+     found. `explicit` makes registered instances' constructor bindings decline (Go's `provides.Explicit`).
+     Each resolved instance then gets the original callback on the entry's non-constructor bindings
+     (`Source::Instance`), stopping at the first handled one unless greedy. A failed resolution fails the
+     callback; none means not handled. `without_inference` leaves type entries' non-constructor bindings
+     out of the index.
+3. **`HandlerDescriptor::dispatch_bindings`** (`binding.rs`) tries the given bindings (all of them for
+   `dispatch`) **in declaration order**.
    - `Binding::matches` checks the same policy, `key.accepts(cb.key())`, the `named` constraint and
      `group`s.
    - Each match is invoked. A **soft** error (`NotHandled`, `Unresolved`) means "this binding doesn't
      apply" and is swallowed; any other error fails the callback.
    - `Outcome`s are collected with `Callback::receive`.
 4. **`invoke`** (`binding.rs`), in order:
-   1. A `Constructor` binding on a registered instance returns the instance.
+   1. A `Constructor` binding on a registered instance returns the instance (not handled for an
+      `explicit` callback).
    2. For `Provides`:
       - open providers skip their own type and speculative loops;
       - otherwise `reentry` detects a cycle (`Error::Cycle`);
@@ -2339,6 +2375,39 @@ reader).
 - **Tasks:** TASKS.md I1 (index the registry's bindings), I2 (dispatch through resolved handler
   instances) and I3 (port Go's inference tests, `Setup::without_inference`).
 - **Verification:** documentation only; no code changed.
+
+### 38. I1–I3: Go's inference handler
+
+- **Request:** TASKS.md I1 (index the registry's bindings by policy and key), I2 (dispatch through
+  resolved handler instances) and I3 (port Go's inference tests and `Setup::without_inference`).
+- **I1.** `Setup::build` now builds a per-policy index (`exact` by key, `wild` for keys holding `Any`), and
+  `Registry::handle` visits only the candidate slots plus raw handlers, merged by position, so dispatch
+  order is unchanged. `HandlerDescriptor::dispatch` became a wrapper over `dispatch_bindings(indices, ..)`.
+- **I2.** Type entries dispatch through `Registry::dispatch_type` and `infer`: constructors run directly;
+  any other match resolves the handler type once per dispatch and hands the callback to every instance.
+  `Source::Resolve` became `Source::Construct` (constructors only), and `Invocation::handler` fails there.
+- **Decisions.**
+  - The planning note (log 37) said Rust's provides already behave as Go's `Explicit`. They don't: a
+    registered instance's constructor binding answers for its own type, which is Go's implied resolution.
+    Go's `ResolveAll` counts (5 and 8) need it excluded, so callbacks gained a crate-private `explicit`
+    flag, set only by inference. Without it, `instance(t)` plus `handler::<T>()` would dispatch to `t` twice.
+  - The handler type is resolved under the frame the triggering binding would push for a `Provides`
+    callback. The first version resolved it outside, and `open::real_cycles_are_still_reported_next_to_open_providers`
+    overflowed the stack: open providers were inferred for the type being resolved, which resolved them
+    again, with no frame to stop it.
+  - Inference never answers a `Provides` callback for the handler's own type (only constructors do), or it
+    would resolve the type to provide itself.
+  - `Setup::without_inference()` keeps only constructor bindings of type entries in the index.
+- **Problems.** `scoped::rooted_binding_is_shared_by_every_child` registered a hand-written descriptor
+  without a constructor by type; it now needs one (added, and documented under Hand-written handlers).
+- **Go ports.** `handles_test` `Command` Single/All Invariant (1 and 2), `provides_test` `Infer`
+  Invariant/Open (6)/Disable and `ResolveAll` Invariant (5)/Covariant (8). Go's covariance (`[]*Foo` and
+  `[2]*Bar` answering `Counter`) became two providers of `Vec<Arc<dyn Counted2>>`; `OpenProvider` is
+  reduced to the `Foo` key.
+- **Verification:** `cargo fmt --all --check`, `cargo clippy --workspace --all-features --all-targets -D
+  warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features` and
+  `cargo doc --no-deps -p miruken` (no warnings) all pass; 13 new tests in `tests/inference.rs`. The
+  Status test counts were recounted (319 in `miruken`, 191 with default features); they had drifted.
 
 ### Possible next steps
 

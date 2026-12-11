@@ -202,10 +202,11 @@ impl Binding {
 }
 
 pub(crate) enum Source {
-    /// A registered instance.
+    /// A registered or resolved instance.
     Instance(Instance),
-    /// A registered type: instances are resolved (constructed) on demand.
-    Resolve,
+    /// A registered type's constructor bindings, which create the receiver. Its
+    /// other bindings run on resolved instances (see `Registry::infer` in `setup.rs`).
+    Construct,
 }
 
 /// Passed to generated binding code to reach the handler, input and composer.
@@ -239,9 +240,12 @@ impl<'a> Invocation<'a> {
         }
     }
 
-    /// The receiver for a method binding: the registered instance, or one resolved
-    /// through the composer (honoring its lifestyle) when the handler was registered
-    /// by type.
+    /// The receiver for a method binding: the registered instance, or, when the
+    /// handler was registered by type, an instance the registry resolved through the
+    /// composer (honoring its lifestyle) before invoking the binding.
+    ///
+    /// A constructor binding has no receiver: there this fails with
+    /// [`Error::Unresolved`].
     pub async fn handler<T: Send + Sync + 'static>(&self) -> Result<Arc<T>, Error> {
         match self.source {
             Source::Instance(i) => i.get::<T>().ok_or_else(|| Error::TypeMismatch {
@@ -249,9 +253,10 @@ impl<'a> Invocation<'a> {
                 expected: type_name::<T>().into(),
                 found: i.type_name().into(),
             }),
-            Source::Resolve => self.composer.resolve::<T>().await?.ok_or_else(|| {
-                Error::unresolved(type_name::<T>(), "handler could not be constructed")
-            }),
+            Source::Construct => Err(Error::unresolved(
+                type_name::<T>(),
+                "a constructor binding has no receiver",
+            )),
         }
     }
 
@@ -321,6 +326,14 @@ impl HandlerDescriptor {
         &self.bindings
     }
 
+    /// The key of the handler type itself.
+    pub(crate) fn own_key(&self) -> Key {
+        Key::Type {
+            id: self.type_id,
+            name: self.type_name,
+        }
+    }
+
     pub(crate) async fn dispatch(
         &self,
         source: &Source,
@@ -329,11 +342,37 @@ impl HandlerDescriptor {
         composer: &Composer,
         globals: &[FilterSpec],
     ) -> HandleResult {
+        self.dispatch_bindings(
+            0..self.bindings.len(),
+            source,
+            cb,
+            greedy,
+            composer,
+            globals,
+        )
+        .await
+    }
+
+    /// Offers `cb` to the bindings at `indices` (ascending), each checked with
+    /// [`Binding::matches`], stopping after a failure or, unless greedy, the first
+    /// handled result.
+    pub(crate) async fn dispatch_bindings(
+        &self,
+        indices: impl IntoIterator<Item = usize>,
+        source: &Source,
+        cb: &mut Callback<'_>,
+        greedy: bool,
+        composer: &Composer,
+        globals: &[FilterSpec],
+    ) -> HandleResult {
         let mut result = HandleResult::NotHandled;
-        for binding in &self.bindings {
+        for index in indices {
             if result.is_failed() || (result.is_handled() && !greedy) {
                 break;
             }
+            let Some(binding) = self.bindings.get(index) else {
+                continue;
+            };
             if !binding.matches(cb) {
                 continue;
             }
@@ -362,36 +401,23 @@ impl HandlerDescriptor {
         composer: &Composer,
         globals: &[FilterSpec],
     ) -> Result<Outcome, Error> {
-        // A registered instance answers for its own type instead of constructing another.
+        // A registered instance answers for its own type instead of constructing
+        // another, unless the callback is explicit (inference resolving the type).
         if binding.kind == BindingKind::Constructor {
             if let Source::Instance(instance) = source {
-                return Ok(Outcome::Value(instance.clone()));
+                return Ok(if cb.is_explicit() {
+                    Outcome::NotHandled
+                } else {
+                    Outcome::Value(instance.clone())
+                });
             }
         }
 
         let addr = binding as *const Binding as usize;
         let open = binding.is_open();
         let composer = if cb.policy().is::<Provides>() {
-            if open {
-                // Open providers never answer for their own handler type, nor recurse
-                // into a key they are already working on or while being constructed.
-                let own = Key::Type {
-                    id: self.type_id,
-                    name: self.type_name,
-                };
-                if cb.key() == &own || composer.is_open_resolving(addr, cb.key(), &own) {
-                    return Ok(Outcome::NotHandled);
-                }
-            } else {
-                match composer.reentry(cb.key()) {
-                    Reentry::None => {}
-                    Reentry::Speculative => return Ok(Outcome::NotHandled),
-                    Reentry::Cycle => {
-                        return Err(Error::Cycle {
-                            path: composer.resolution_path(cb.key()),
-                        })
-                    }
-                }
+            if !self.provides_guard(binding, cb, composer)? {
+                return Ok(Outcome::NotHandled);
             }
             // A single outlives every context, so it must not capture a scoped (or
             // rooted, which is still scoped) instance.
@@ -456,6 +482,31 @@ impl HandlerDescriptor {
             }
         }
         Ok(outcome)
+    }
+
+    /// For a [`Provides`] callback, whether `binding` may answer it here: open
+    /// providers never answer for their own handler type, nor recurse into a key they
+    /// are already working on or while their handler is being constructed; other
+    /// bindings don't re-enter a key being resolved (a cycle is an error, unless it
+    /// runs through an open provider that was only being tried).
+    pub(crate) fn provides_guard(
+        &self,
+        binding: &Binding,
+        cb: &Callback<'_>,
+        composer: &Composer,
+    ) -> Result<bool, Error> {
+        if binding.is_open() {
+            let own = self.own_key();
+            let addr = binding as *const Binding as usize;
+            return Ok(cb.key() != &own && !composer.is_open_resolving(addr, cb.key(), &own));
+        }
+        match composer.reentry(cb.key()) {
+            Reentry::None => Ok(true),
+            Reentry::Speculative => Ok(false),
+            Reentry::Cycle => Err(Error::Cycle {
+                path: composer.resolution_path(cb.key()),
+            }),
+        }
     }
 
     async fn filters_for(
