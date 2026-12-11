@@ -4,8 +4,9 @@
 #![cfg(feature = "json")]
 
 use std::io::Cursor;
+use std::sync::Arc;
 
-use miruken::api::json::{self, Json, JsonError, TypeFieldInfo};
+use miruken::api::json::{self, AsAny, Json, JsonError, Poly, TypeFieldInfo};
 use miruken::api::{self, Message};
 use miruken::validates::Outcome;
 use miruken::{block_on, handler, Error, Instance, Setup};
@@ -630,4 +631,333 @@ fn from_json_untyped_array() {
             "{err}"
         );
     })
+}
+
+// ============================================================== nested polymorphism (J1)
+
+#[derive(Serialize, Deserialize, Debug)]
+struct Envelope {
+    id: u32,
+    body: json::Any,
+    items: Vec<json::Any>,
+    team: Poly<TeamData>,
+}
+
+const CHELSEA: &str = r#""Id":11,"Name":"Chelsea","Players":[]"#;
+
+fn chelsea() -> TeamData {
+    TeamData {
+        id: 11,
+        name: "Chelsea".into(),
+        players: vec![],
+    }
+}
+
+#[test]
+fn nested_any_round_trips() {
+    block_on(async {
+        let ctx = ctx();
+        let envelope = Envelope {
+            id: 1,
+            body: json::Any::new(breakaway(9)),
+            items: vec![
+                json::Any::new(chelsea()),
+                json::Any::new("hi".to_string()),
+                json::Any::new(5_i64),
+            ],
+            team: Poly::new(chelsea()),
+        };
+        let text = json::to_string(&ctx, &envelope).await.unwrap();
+        assert_eq!(
+            text,
+            format!(
+                r#"{{"id":1,"body":{{"@type":"test.TeamData",{BREAKAWAY}}},"items":[{{"@type":"test.TeamData",{CHELSEA}}},"hi",5],"team":{{"@type":"test.TeamData",{CHELSEA}}}}}"#
+            )
+        );
+
+        let back: Envelope = Json::new(&ctx).decode_slice(text.as_bytes()).await.unwrap();
+        assert_eq!(back.id, 1);
+        assert_eq!(*back.body.get::<TeamData>().unwrap(), breakaway(9));
+        assert_eq!(*back.items[0].get::<TeamData>().unwrap(), chelsea());
+        // Primitives carry no type info, so they come back as json values (as in Go).
+        assert_eq!(*back.items[1].get::<Value>().unwrap(), js!("hi"));
+        assert_eq!(*back.items[2].get::<Value>().unwrap(), js!(5));
+        assert_eq!(*back.team, chelsea());
+
+        // The top-level value keeps its own type info and the camelCase option.
+        let typed = Json::new(&ctx)
+            .polymorphic()
+            .camel_case()
+            .to_string(&Wrapper {
+                inner: json::Any::new(chelsea()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            typed,
+            r#"{"@type":"json::Wrapper","inner":{"@type":"test.TeamData","id":11,"name":"Chelsea","players":[]}}"#
+        );
+    })
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+struct Wrapper {
+    inner: json::Any,
+}
+
+#[test]
+fn nested_any_accepts_dollar_type_and_values() {
+    block_on(async {
+        let ctx = ctx();
+        let back: Wrapper = Json::new(&ctx)
+            .decode_slice(
+                br#"{"inner":{"$type":"[]test.TeamData","$values":[{"Id":2,"Name":"B"}]}}"#,
+            )
+            .await
+            .unwrap();
+        let teams = back.inner.get::<Vec<TeamData>>().unwrap();
+        assert_eq!(teams[0].name, "B");
+
+        let back: Wrapper = Json::new(&ctx)
+            .decode_slice(br#"{"inner":{"$type":"test.TeamData","Id":3,"Name":"C"}}"#)
+            .await
+            .unwrap();
+        assert_eq!(back.inner.get::<TeamData>().unwrap().id, 3);
+
+        let back: Wrapper = Json::new(&ctx)
+            .decode_slice(br#"{"inner":null}"#)
+            .await
+            .unwrap();
+        assert!(back.inner.is::<()>());
+    })
+}
+
+#[test]
+fn nested_unknown_type_id_fails() {
+    let ctx = ctx();
+    let err = block_on(
+        Json::new(&ctx).decode_slice::<Wrapper>(br#"{"inner":{"@type":"test.Nope","Id":1}}"#),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, Error::Json(JsonError::UnknownTypeId(id)) if id == "test.Nope"),
+        "{err}"
+    );
+}
+
+#[test]
+fn nested_unregistered_type_fails_to_encode() {
+    let ctx = ctx();
+    let err = block_on(json::to_string(
+        &ctx,
+        &Wrapper {
+            inner: json::Any::new(Person {
+                name: "x".into(),
+                age: 1,
+            }),
+        },
+    ))
+    .unwrap_err();
+    assert!(
+        matches!(&err, Error::Json(JsonError::Unregistered(ty)) if ty.ends_with("Person")),
+        "{err}"
+    );
+}
+
+#[test]
+fn poly_rejects_another_registered_type() {
+    #[derive(Serialize, Deserialize, Debug)]
+    struct Holder {
+        team: Poly<TeamData>,
+    }
+    let ctx = Setup::new()
+        .install(
+            json::Feature::new()
+                .register::<TeamData>("test.TeamData")
+                .register::<PlayerData>("test.PlayerData"),
+        )
+        .build();
+    let err = block_on(
+        Json::new(&ctx)
+            .decode_slice::<Holder>(br#"{"team":{"@type":"test.PlayerData","Id":1,"Name":"A"}}"#),
+    )
+    .unwrap_err();
+    match &err {
+        Error::Json(JsonError::WrongTypeId { expected, found }) => {
+            assert_eq!(expected, "test.TeamData");
+            assert_eq!(found.as_deref(), Some("test.PlayerData"));
+        }
+        other => panic!("expected WrongTypeId, got {other:?}"),
+    }
+    let err = block_on(Json::new(&ctx).decode_slice::<Holder>(br#"{"team":{"Id":1,"Name":"A"}}"#))
+        .unwrap_err();
+    assert!(err.to_string().contains("found none"), "{err}");
+}
+
+#[test]
+fn nested_any_in_message_payload() {
+    block_on(async {
+        let ctx = Setup::new()
+            .install(
+                json::Feature::new()
+                    .register::<TeamData>("test.TeamData")
+                    .register::<Wrapper>("test.Wrapper"),
+            )
+            .build();
+        let j = Json::new(&ctx);
+        let bytes = j
+            .encode_message(&Message::new(Wrapper {
+                inner: json::Any::new(chelsea()),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            s(bytes.clone()),
+            format!(
+                r#"{{"payload":{{"@type":"test.Wrapper","inner":{{"@type":"test.TeamData",{CHELSEA}}}}}}}"#
+            )
+        );
+        let message = j.decode_message(&bytes).await.unwrap();
+        let wrapper = message.get::<Wrapper>().unwrap();
+        assert_eq!(*wrapper.inner.get::<TeamData>().unwrap(), chelsea());
+    })
+}
+
+#[test]
+fn nested_any_outside_the_codec_fails() {
+    let wrapper = Wrapper {
+        inner: json::Any::new(chelsea()),
+    };
+    let err = serde_json::to_string(&wrapper).unwrap_err();
+    assert!(err.to_string().contains("no type registry"), "{err}");
+    let err = serde_json::from_str::<Wrapper>(r#"{"inner":1}"#).unwrap_err();
+    assert!(err.to_string().contains("no type registry"), "{err}");
+}
+
+// ============================================================== trait-object fields (J2)
+
+trait Shape: AsAny + std::fmt::Debug {
+    fn area(&self) -> f64;
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+struct Circle {
+    r: f64,
+}
+
+impl Shape for Circle {
+    fn area(&self) -> f64 {
+        3.0 * self.r * self.r
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+struct Square {
+    side: f64,
+}
+
+impl Shape for Square {
+    fn area(&self) -> f64 {
+        self.side * self.side
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+struct Triangle {
+    base: f64,
+}
+
+impl Shape for Triangle {
+    fn area(&self) -> f64 {
+        self.base / 2.0
+    }
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+struct Drawing {
+    shapes: Vec<Poly<dyn Shape>>,
+    focus: Option<Poly<dyn Shape>>,
+}
+
+fn shapes_ctx() -> miruken::Context {
+    Setup::new()
+        .install(
+            json::Feature::new()
+                .register::<Circle>("geo.Circle")
+                .implements(|c: Arc<Circle>| -> Arc<dyn Shape> { c })
+                .register::<Square>("geo.Square")
+                .implements(|s: Arc<Square>| -> Arc<dyn Shape> { s })
+                // Registered, but without the cast to dyn Shape.
+                .register::<Triangle>("geo.Triangle"),
+        )
+        .build()
+}
+
+#[test]
+fn trait_object_fields_round_trip() {
+    block_on(async {
+        let ctx = shapes_ctx();
+        let drawing = Drawing {
+            shapes: vec![
+                Poly::from_arc(Arc::new(Circle { r: 1.0 }) as Arc<dyn Shape>),
+                Poly::from_arc(Arc::new(Square { side: 2.0 }) as Arc<dyn Shape>),
+            ],
+            focus: None,
+        };
+        let text = json::to_string(&ctx, &drawing).await.unwrap();
+        assert_eq!(
+            text,
+            r#"{"shapes":[{"@type":"geo.Circle","r":1.0},{"@type":"geo.Square","side":2.0}],"focus":null}"#
+        );
+        let back: Drawing = json::from_slice(&ctx, text.as_bytes()).await.unwrap();
+        let areas: Vec<f64> = back.shapes.iter().map(|s| s.area()).collect();
+        assert_eq!(areas, vec![3.0, 4.0]);
+        assert!(back.focus.is_none());
+
+        let back: Drawing = json::from_slice(
+            &ctx,
+            br#"{"shapes":[],"focus":{"$type":"geo.Square","side":3.0}}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(back.focus.unwrap().area(), 9.0);
+    })
+}
+
+#[test]
+fn trait_object_field_without_cast_fails() {
+    let ctx = shapes_ctx();
+    let err = block_on(json::from_slice::<Drawing>(
+        &ctx,
+        br#"{"shapes":[{"@type":"geo.Triangle","base":1.0}],"focus":null}"#,
+    ))
+    .unwrap_err();
+    match &err {
+        Error::Json(JsonError::NotImplemented { id, target }) => {
+            assert_eq!(id, "geo.Triangle");
+            assert!(target.contains("Shape"), "{target}");
+        }
+        other => panic!("expected NotImplemented, got {other:?}"),
+    }
+}
+
+#[test]
+fn trait_object_field_with_unregistered_type_fails_to_encode() {
+    #[derive(Serialize, Debug)]
+    struct Hexagon;
+    impl Shape for Hexagon {
+        fn area(&self) -> f64 {
+            0.0
+        }
+    }
+    let ctx = shapes_ctx();
+    let drawing = Drawing {
+        shapes: vec![Poly::from_arc(Arc::new(Hexagon) as Arc<dyn Shape>)],
+        focus: None,
+    };
+    let err = block_on(json::to_string(&ctx, &drawing)).unwrap_err();
+    assert!(
+        matches!(&err, Error::Json(JsonError::Unregistered(ty)) if ty.ends_with("Hexagon")),
+        "{err}"
+    );
 }

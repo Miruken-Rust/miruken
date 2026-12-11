@@ -36,15 +36,65 @@
 //! `{"payload": ..}`, batches and [`ScheduledResult`] use Go's
 //! surrogates (`json.Concurrent`, `json.Sequential`, `stdjson.ScheduledResult`,
 //! `json.Error`, `json.Outcome`), and primitives use Go's type ids (`int`, `[]string`, ..).
+//!
+//! **Nested polymorphism.** Fields typed [`Any`] (any registered type, like a Go `any`
+//! field) and [`Poly<T>`] (a registered `T`, or a trait object `dyn Trait` whose
+//! implementations are registered with [`Feature::implements`]) write and read their
+//! own `@type` discriminators through the registry:
+//!
+//! ```
+//! use std::sync::Arc;
+//! use miruken::api::json::{self, AsAny, Json, Poly};
+//! use miruken::{block_on, Setup};
+//! use serde::{Deserialize, Serialize};
+//!
+//! trait Shape: AsAny { fn area(&self) -> f64; }
+//!
+//! #[derive(Serialize, Deserialize)]
+//! struct Square { side: f64 }
+//! impl Shape for Square { fn area(&self) -> f64 { self.side * self.side } }
+//!
+//! #[derive(Serialize, Deserialize)]
+//! struct Drawing { title: String, note: json::Any, shapes: Vec<Poly<dyn Shape>> }
+//!
+//! let ctx = Setup::new()
+//!     .install(
+//!         json::Feature::new()
+//!             .register::<Square>("geo.Square")
+//!             .implements(|s: Arc<Square>| -> Arc<dyn Shape> { s }),
+//!     )
+//!     .build();
+//! let drawing = Drawing {
+//!     title: "plan".into(),
+//!     note: json::Any::new(Square { side: 1.0 }),
+//!     shapes: vec![Poly::from_arc(Arc::new(Square { side: 2.0 }) as Arc<dyn Shape>)],
+//! };
+//! let text = block_on(json::to_string(&ctx, &drawing))?;
+//! assert_eq!(
+//!     text,
+//!     r#"{"title":"plan","note":{"@type":"geo.Square","side":1.0},"shapes":[{"@type":"geo.Square","side":2.0}]}"#
+//! );
+//! let back: Drawing = block_on(json::from_slice(&ctx, text.as_bytes()))?;
+//! assert_eq!(back.shapes[0].area(), 4.0);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! Serde gives `Serialize`/`Deserialize` impls no context, so [`Json`] (and the api
+//! codec) make the registry current on the thread for the span of each synchronous
+//! serde call. Outside that span these fields fail with [`JsonError::NoRegistry`].
+//! Nested values use the registry's serde encoding and the default `@type`/`@values`
+//! names: `#[maps]` overrides apply to the top-level value only.
 
-use std::any::{type_name, Any, TypeId};
+use std::any::{type_name, Any as StdAny, TypeId};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{Read, Write};
+use std::ops::Deref;
 use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use super::{ConcurrentBatch, Message, Published, ScheduledResult, SequentialBatch};
@@ -82,8 +132,8 @@ impl TypeFieldInfo {
 }
 
 /// The registered value as a `T` (entries are looked up by the value's `TypeId`).
-fn downcast<T: Any>(value: &(dyn Any + Send + Sync)) -> Result<&T, Error> {
-    (value as &dyn Any)
+fn downcast<T: StdAny>(value: &(dyn StdAny + Send + Sync)) -> Result<&T, Error> {
+    (value as &dyn StdAny)
         .downcast_ref::<T>()
         .ok_or_else(|| Error::TypeMismatch {
             context: "registered json type".into(),
@@ -104,6 +154,18 @@ pub enum JsonError {
     Malformed(String),
     /// Polymorphic json needs [`Feature`] installed.
     NotInstalled,
+    /// An [`Any`] or [`Poly`] field was encoded or decoded outside [`Json`], so no
+    /// type registry was current.
+    NoRegistry,
+    /// A [`Poly<T>`] field's discriminator is missing (`found` is `None`) or names a
+    /// type other than `expected`.
+    WrongTypeId {
+        expected: String,
+        found: Option<String>,
+    },
+    /// A [`Poly<dyn Trait>`](Poly) field names a registered type that has no
+    /// [`Feature::implements`] cast to the trait object.
+    NotImplemented { id: String, target: String },
 }
 
 impl fmt::Display for JsonError {
@@ -115,6 +177,22 @@ impl fmt::Display for JsonError {
             JsonError::NotInstalled => {
                 f.write_str("json: install api::json::Feature for polymorphic json")
             }
+            JsonError::NoRegistry => f.write_str(
+                "json: no type registry: encode and decode json::Any and json::Poly \
+                 fields through api::json::Json",
+            ),
+            JsonError::WrongTypeId {
+                expected,
+                found: Some(found),
+            } => write!(f, "json: expected type id {expected:?}, found {found:?}"),
+            JsonError::WrongTypeId {
+                expected,
+                found: None,
+            } => write!(f, "json: expected type id {expected:?}, found none"),
+            JsonError::NotImplemented { id, target } => write!(
+                f,
+                "json: {id:?} is not registered as {target} (register it with Feature::implements)"
+            ),
         }
     }
 }
@@ -138,11 +216,14 @@ fn serde_err(e: serde_json::Error) -> Error {
 // ===================================================================== registry
 
 type SerializeFn =
-    dyn Fn(&(dyn Any + Send + Sync), &Codec<'_>) -> Result<Value, Error> + Send + Sync;
+    dyn Fn(&(dyn StdAny + Send + Sync), &Codec<'_>) -> Result<Value, Error> + Send + Sync;
 type DeserializeFn = dyn Fn(Value, &Codec<'_>) -> Result<Instance, Error> + Send + Sync;
+/// Turns an `Instance` of a concrete type into one holding an `Arc<dyn Trait>`.
+type CastFn = dyn Fn(&Instance) -> Option<Instance> + Send + Sync;
 
 struct Entry {
     id: String,
+    type_id: TypeId,
     serialize: Box<SerializeFn>,
     deserialize: Box<DeserializeFn>,
 }
@@ -153,46 +234,57 @@ struct Entry {
 pub struct TypeRegistry {
     by_type: HashMap<TypeId, Arc<Entry>>,
     by_id: HashMap<String, Arc<Entry>>,
+    /// Keyed by (concrete type, trait object type).
+    casts: HashMap<(TypeId, TypeId), Box<CastFn>>,
 }
 
 impl TypeRegistry {
-    fn add(&mut self, type_id: TypeId, entry: Entry) {
+    fn add(&mut self, entry: Entry) {
         let entry = Arc::new(entry);
-        self.by_type.entry(type_id).or_insert_with(|| entry.clone());
+        self.by_type
+            .entry(entry.type_id)
+            .or_insert_with(|| entry.clone());
         self.by_id.insert(entry.id.clone(), entry);
     }
 
-    fn add_serde<T: Serialize + DeserializeOwned + Any + Send + Sync>(&mut self, id: &str) {
-        self.add(
-            TypeId::of::<T>(),
-            Entry {
-                id: id.into(),
-                serialize: Box::new(|value, _| {
-                    serde_json::to_value(downcast::<T>(value)?).map_err(serde_err)
-                }),
-                deserialize: Box::new(|value, _| {
-                    serde_json::from_value::<T>(value)
-                        .map(Instance::new)
-                        .map_err(serde_err)
-                }),
-            },
+    fn add_cast<C, D>(&mut self, cast: impl Fn(Arc<C>) -> Arc<D> + Send + Sync + 'static)
+    where
+        C: Send + Sync + 'static,
+        D: ?Sized + Send + Sync + 'static,
+    {
+        self.casts.insert(
+            (TypeId::of::<C>(), TypeId::of::<D>()),
+            Box::new(move |instance| instance.get::<C>().map(|c| Instance::of(cast(c)))),
         );
     }
 
-    fn add_custom<T: Any>(
+    fn add_serde<T: Serialize + DeserializeOwned + StdAny + Send + Sync>(&mut self, id: &str) {
+        self.add(Entry {
+            id: id.into(),
+            type_id: TypeId::of::<T>(),
+            serialize: Box::new(|value, codec| {
+                let value = downcast::<T>(value)?;
+                serde_scope(Some(codec.registry), || serde_json::to_value(value))
+            }),
+            deserialize: Box::new(|value, codec| {
+                serde_scope(Some(codec.registry), || serde_json::from_value::<T>(value))
+                    .map(Instance::new)
+            }),
+        });
+    }
+
+    fn add_custom<T: StdAny>(
         &mut self,
         id: &str,
         serialize: impl Fn(&T, &Codec<'_>) -> Result<Value, Error> + Send + Sync + 'static,
         deserialize: impl Fn(Value, &Codec<'_>) -> Result<Instance, Error> + Send + Sync + 'static,
     ) {
-        self.add(
-            TypeId::of::<T>(),
-            Entry {
-                id: id.into(),
-                serialize: Box::new(move |value, codec| serialize(downcast::<T>(value)?, codec)),
-                deserialize: Box::new(deserialize),
-            },
-        );
+        self.add(Entry {
+            id: id.into(),
+            type_id: TypeId::of::<T>(),
+            serialize: Box::new(move |value, codec| serialize(downcast::<T>(value)?, codec)),
+            deserialize: Box::new(deserialize),
+        });
     }
 
     /// The id written for `T`, if registered.
@@ -385,7 +477,7 @@ fn surrogate_to_outcome(surrogate: &Value) -> Result<Outcome, Error> {
 
 /// Synchronous, registry-driven encoding of untyped values (nested polymorphism).
 struct Codec<'r> {
-    registry: &'r TypeRegistry,
+    registry: &'r Arc<TypeRegistry>,
 }
 
 impl Codec<'_> {
@@ -593,6 +685,328 @@ fn camel_key(key: &str) -> String {
     out
 }
 
+// ===================================================================== nested fields
+
+thread_local! {
+    /// The registry for the serde call in progress on this thread (see [`serde_scope`]).
+    static SCOPE: RefCell<Option<Scope>> = const { RefCell::new(None) };
+}
+
+/// What [`Any`] and [`Poly`] fields read during one synchronous serde call.
+struct Scope {
+    registry: Option<Arc<TypeRegistry>>,
+    /// The library error behind the last serde error a field raised, so the codec can
+    /// return it rather than its text.
+    failure: Option<Error>,
+}
+
+/// Restores the enclosing scope on drop, so nested and panicking calls are safe.
+struct ScopeGuard {
+    previous: Option<Scope>,
+}
+
+impl ScopeGuard {
+    fn enter(registry: Option<Arc<TypeRegistry>>) -> Self {
+        let scope = Scope {
+            registry,
+            failure: None,
+        };
+        ScopeGuard {
+            previous: SCOPE.with(|current| current.borrow_mut().replace(scope)),
+        }
+    }
+
+    fn take_failure(&self) -> Option<Error> {
+        SCOPE.with(|current| {
+            current
+                .borrow_mut()
+                .as_mut()
+                .and_then(|scope| scope.failure.take())
+        })
+    }
+}
+
+impl Drop for ScopeGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        SCOPE.with(|current| *current.borrow_mut() = previous);
+    }
+}
+
+/// Runs a synchronous serde call with `registry` current, for the span of the call.
+/// Nothing awaits inside, so this is sound under multi-threaded runtimes. A field's
+/// failure comes back as its library error (e.g. [`Error::Json`]), not as text.
+fn serde_scope<R>(
+    registry: Option<&Arc<TypeRegistry>>,
+    f: impl FnOnce() -> serde_json::Result<R>,
+) -> Result<R, Error> {
+    let guard = ScopeGuard::enter(registry.cloned());
+    f().map_err(|e| match guard.take_failure() {
+        // Only if serde passed the field's error through unchanged (an untagged enum,
+        // for example, replaces it after trying other variants).
+        Some(failure) if e.to_string().starts_with(&failure.to_string()) => failure,
+        _ => serde_err(e),
+    })
+}
+
+/// The registry made current by [`serde_scope`].
+fn current_registry() -> Result<Arc<TypeRegistry>, Error> {
+    SCOPE
+        .with(|current| {
+            current
+                .borrow()
+                .as_ref()
+                .and_then(|scope| scope.registry.clone())
+        })
+        .ok_or(Error::Json(JsonError::NoRegistry))
+}
+
+/// Records `error` for the enclosing [`serde_scope`] and returns its text for serde.
+fn fail(error: Error) -> String {
+    let message = error.to_string();
+    SCOPE.with(|current| {
+        if let Some(scope) = current.borrow_mut().as_mut() {
+            scope.failure = Some(error);
+        }
+    });
+    message
+}
+
+/// A field holding a value of any registered type, written with its type
+/// discriminator (Go's `any` field). `()` is `null`; json without a discriminator
+/// decodes as a `serde_json::Value`.
+///
+/// Encode and decode it through [`Json`] (or the api codec): plain `serde_json` calls
+/// fail with [`JsonError::NoRegistry`]. A value whose type is not registered fails to
+/// encode with [`JsonError::Unregistered`].
+#[derive(Clone, Debug)]
+pub struct Any(pub Instance);
+
+impl Any {
+    pub fn new<T: Send + Sync + 'static>(value: T) -> Self {
+        Any(Instance::new(value))
+    }
+
+    pub fn into_inner(self) -> Instance {
+        self.0
+    }
+}
+
+impl From<Instance> for Any {
+    fn from(instance: Instance) -> Self {
+        Any(instance)
+    }
+}
+
+impl Deref for Any {
+    type Target = Instance;
+
+    fn deref(&self) -> &Instance {
+        &self.0
+    }
+}
+
+impl Serialize for Any {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        current_registry()
+            .and_then(|registry| {
+                Codec {
+                    registry: &registry,
+                }
+                .encode_poly(&self.0)
+            })
+            .map_err(|e| serde::ser::Error::custom(fail(e)))?
+            .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Any {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        current_registry()
+            .and_then(|registry| {
+                Codec {
+                    registry: &registry,
+                }
+                .decode_poly(value)
+            })
+            .map(Any)
+            .map_err(|e| serde::de::Error::custom(fail(e)))
+    }
+}
+
+/// Reaches the concrete type behind a trait object, so [`Poly<dyn Trait>`](Poly) can
+/// find its registered id. Make it a supertrait of the traits you use in `Poly`
+/// (`trait Shape: AsAny { .. }`); every sized `Send + Sync + 'static` type implements
+/// it.
+pub trait AsAny: StdAny + Send + Sync {
+    fn as_any(&self) -> &(dyn StdAny + Send + Sync);
+
+    /// The concrete type's name, for errors.
+    fn any_type_name(&self) -> &'static str;
+}
+
+impl<T: StdAny + Send + Sync> AsAny for T {
+    fn as_any(&self) -> &(dyn StdAny + Send + Sync) {
+        self
+    }
+
+    fn any_type_name(&self) -> &'static str {
+        type_name::<T>()
+    }
+}
+
+/// A field holding a registered `T`, written with its type discriminator.
+///
+/// - For a concrete `T`, decoding requires a discriminator naming `T`'s registered id
+///   (or an alias of it) and fails with [`JsonError::WrongTypeId`] otherwise.
+/// - For a trait object `T = dyn Trait` (where `Trait: AsAny`), decoding accepts any
+///   registered type that has a [`Feature::implements`] cast to `dyn Trait`, and fails
+///   with [`JsonError::NotImplemented`] for one that doesn't. Encoding finds the id of
+///   the concrete type behind the trait object.
+///
+/// It holds an `Arc<T>`, because a trait object can't be held by value; it derefs to
+/// `T`. As with [`Any`], encode and decode it through [`Json`].
+pub struct Poly<T: ?Sized>(pub Arc<T>);
+
+impl<T> Poly<T> {
+    pub fn new(value: T) -> Self {
+        Poly(Arc::new(value))
+    }
+}
+
+impl<T: ?Sized> Poly<T> {
+    pub fn from_arc(value: Arc<T>) -> Self {
+        Poly(value)
+    }
+
+    pub fn into_arc(self) -> Arc<T> {
+        self.0
+    }
+}
+
+impl<T: ?Sized> From<Arc<T>> for Poly<T> {
+    fn from(value: Arc<T>) -> Self {
+        Poly(value)
+    }
+}
+
+impl<T: ?Sized> Clone for Poly<T> {
+    fn clone(&self) -> Self {
+        Poly(self.0.clone())
+    }
+}
+
+impl<T: ?Sized> Deref for Poly<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: ?Sized + fmt::Debug> fmt::Debug for Poly<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Poly").field(&&*self.0).finish()
+    }
+}
+
+impl<T: ?Sized + PartialEq> PartialEq for Poly<T> {
+    fn eq(&self, other: &Self) -> bool {
+        *self.0 == *other.0
+    }
+}
+
+impl<T: ?Sized + AsAny> Serialize for Poly<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let value: &T = &self.0;
+        encode_concrete(value.as_any(), value.any_type_name())
+            .map_err(|e| serde::ser::Error::custom(fail(e)))?
+            .serialize(serializer)
+    }
+}
+
+impl<'de, T: ?Sized + Send + Sync + 'static> Deserialize<'de> for Poly<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        decode_as::<T>(value)
+            .map(Poly)
+            .map_err(|e| serde::de::Error::custom(fail(e)))
+    }
+}
+
+/// Encodes a value by its concrete type's registered entry, with type info.
+fn encode_concrete(value: &(dyn StdAny + Send + Sync), name: &str) -> Result<Value, Error> {
+    let registry = current_registry()?;
+    let entry = registry
+        .by_type
+        .get(&value.type_id())
+        .ok_or_else(|| JsonError::Unregistered(name.into()))?;
+    let json = (entry.serialize)(
+        value,
+        &Codec {
+            registry: &registry,
+        },
+    )?;
+    Ok(with_type_info(json, &TypeFieldInfo::new(&entry.id)))
+}
+
+/// Decodes a discriminated value as a `T`: the registered `T` itself, or a type with a
+/// registered cast to `T`.
+fn decode_as<T: ?Sized + Send + Sync + 'static>(value: Value) -> Result<Arc<T>, Error> {
+    let registry = current_registry()?;
+    let target = TypeId::of::<T>();
+    let own = registry.by_type.get(&target);
+    let expected = || own.map_or_else(|| type_name::<T>().to_string(), |e| e.id.clone());
+    let (id, value) = split_type_info(value)?;
+    let Some(id) = id else {
+        return Err(JsonError::WrongTypeId {
+            expected: expected(),
+            found: None,
+        }
+        .into());
+    };
+    let wrong = |id: String| -> Error {
+        JsonError::WrongTypeId {
+            expected: expected(),
+            found: Some(id),
+        }
+        .into()
+    };
+    let Some(entry) = registry.by_id.get(&id) else {
+        return Err(match own {
+            Some(_) => wrong(id),
+            None => JsonError::UnknownTypeId(id).into(),
+        });
+    };
+    let codec = Codec {
+        registry: &registry,
+    };
+    let instance = if entry.type_id == target {
+        (entry.deserialize)(value, &codec)?
+    } else if let Some(cast) = registry.casts.get(&(entry.type_id, target)) {
+        let concrete = (entry.deserialize)(value, &codec)?;
+        cast(&concrete).ok_or_else(|| mismatch::<T>(&concrete))?
+    } else if own.is_some() {
+        return Err(wrong(id));
+    } else {
+        return Err(JsonError::NotImplemented {
+            id,
+            target: type_name::<T>().into(),
+        }
+        .into());
+    };
+    instance.get::<T>().ok_or_else(|| mismatch::<T>(&instance))
+}
+
+fn mismatch<T: ?Sized>(found: &Instance) -> Error {
+    Error::TypeMismatch {
+        context: "json::Poly".into(),
+        expected: type_name::<T>().into(),
+        found: found.type_name().into(),
+    }
+}
+
 // ===================================================================== Json
 
 /// Json options (Go's `stdjson.Options` + `api.Options`), applied per call.
@@ -668,7 +1082,7 @@ impl<'c> Json<'c> {
     }
 
     /// Encodes `value`. A `#[maps(key = "application/json")]` method for `T` wins.
-    pub async fn to_vec<T: Serialize + Any + Send + Sync>(
+    pub async fn to_vec<T: Serialize + StdAny + Send + Sync>(
         &self,
         value: &T,
     ) -> Result<Vec<u8>, Error> {
@@ -682,7 +1096,8 @@ impl<'c> Json<'c> {
                 other => return other,
             }
         }
-        let mut json = serde_json::to_value(value).map_err(serde_err)?;
+        let registry = self.registry().await?;
+        let mut json = serde_scope(registry.as_ref(), || serde_json::to_value(value))?;
         if self.options.camel_case {
             json = camel_case(json);
         }
@@ -693,7 +1108,7 @@ impl<'c> Json<'c> {
         self.write(&json)
     }
 
-    pub async fn to_string<T: Serialize + Any + Send + Sync>(
+    pub async fn to_string<T: Serialize + StdAny + Send + Sync>(
         &self,
         value: &T,
     ) -> Result<String, Error> {
@@ -701,7 +1116,7 @@ impl<'c> Json<'c> {
     }
 
     /// Encodes `value` followed by a newline (like Go's `json.Encoder`).
-    pub async fn to_writer<T: Serialize + Any + Send + Sync>(
+    pub async fn to_writer<T: Serialize + StdAny + Send + Sync>(
         &self,
         value: &T,
         mut writer: impl Write,
@@ -712,17 +1127,26 @@ impl<'c> Json<'c> {
     }
 
     /// Decodes a `T`. With [`polymorphic`](Json::polymorphic), a type discriminator
-    /// must name a registered type, and `@values` arrays are unwrapped.
-    pub async fn decode_slice<T: DeserializeOwned + Any>(&self, bytes: &[u8]) -> Result<T, Error> {
+    /// must name a registered type, and `@values` arrays are unwrapped. That applies to
+    /// the top-level value and the elements of a top-level array, so decode a top-level
+    /// `Vec<json::Any>` without `polymorphic` (or with
+    /// [`decode_slice_many_any`](Json::decode_slice_many_any)).
+    pub async fn decode_slice<T: DeserializeOwned + StdAny>(
+        &self,
+        bytes: &[u8],
+    ) -> Result<T, Error> {
         let mut json: Value = serde_json::from_slice(bytes).map_err(serde_err)?;
+        let registry = self.registry().await?;
         if self.options.polymorphic {
-            let registry = self.require_registry().await?;
-            json = strip_types(json, &registry)?;
+            let registry = registry
+                .as_ref()
+                .ok_or(Error::Json(JsonError::NotInstalled))?;
+            json = strip_types(json, registry)?;
         }
-        serde_json::from_value(json).map_err(serde_err)
+        serde_scope(registry.as_ref(), || serde_json::from_value(json))
     }
 
-    pub async fn decode_reader<T: DeserializeOwned + Any>(
+    pub async fn decode_reader<T: DeserializeOwned + StdAny>(
         &self,
         reader: impl Read,
     ) -> Result<T, Error> {
@@ -825,7 +1249,7 @@ impl<'c> Json<'c> {
         .decode_error(payload)
     }
 
-    async fn type_info<T: Any + Send + Sync>(&self, value: &T) -> Result<TypeFieldInfo, Error> {
+    async fn type_info<T: StdAny + Send + Sync>(&self, value: &T) -> Result<TypeFieldInfo, Error> {
         let format = self
             .options
             .type_info_format
@@ -896,14 +1320,14 @@ fn strip_types(json: Value, registry: &TypeRegistry) -> Result<Value, Error> {
 }
 
 /// Encodes with default options (Go's `maps.Out[[]byte](h, v, api.ToJson)`).
-pub async fn to_vec<T: Serialize + Any + Send + Sync>(
+pub async fn to_vec<T: Serialize + StdAny + Send + Sync>(
     composer: &Composer,
     value: &T,
 ) -> Result<Vec<u8>, Error> {
     Json::new(composer).to_vec(value).await
 }
 
-pub async fn to_string<T: Serialize + Any + Send + Sync>(
+pub async fn to_string<T: Serialize + StdAny + Send + Sync>(
     composer: &Composer,
     value: &T,
 ) -> Result<String, Error> {
@@ -911,7 +1335,7 @@ pub async fn to_string<T: Serialize + Any + Send + Sync>(
 }
 
 /// Decodes with default options (Go's `maps.Out[T](h, bytes, api.FromJson)`).
-pub async fn from_slice<T: DeserializeOwned + Any>(
+pub async fn from_slice<T: DeserializeOwned + StdAny>(
     composer: &Composer,
     bytes: &[u8],
 ) -> Result<T, Error> {
@@ -947,12 +1371,32 @@ impl Feature {
         }
     }
 
-    pub fn register<T: Serialize + DeserializeOwned + Any + Send + Sync>(
+    pub fn register<T: Serialize + DeserializeOwned + StdAny + Send + Sync>(
         mut self,
         id: &str,
     ) -> Self {
         self.registry.add_serde::<T>(id);
         self.registry.add_serde::<Vec<T>>(&format!("[]{id}"));
+        self
+    }
+
+    /// Lets [`Poly<D>`](Poly) fields, where `D` is a trait object such as
+    /// `dyn Shape`, decode values of the concrete type `C`. `C` must also be
+    /// [`register`](Feature::register)ed. The cast is usually an unsizing coercion:
+    ///
+    /// ```ignore
+    /// .register::<Circle>("geo.Circle")
+    /// .implements(|c: Arc<Circle>| -> Arc<dyn Shape> { c })
+    /// ```
+    pub fn implements<C, D>(
+        mut self,
+        cast: impl Fn(Arc<C>) -> Arc<D> + Send + Sync + 'static,
+    ) -> Self
+    where
+        C: Send + Sync + 'static,
+        D: ?Sized + Send + Sync + 'static,
+    {
+        self.registry.add_cast(cast);
         self
     }
 }

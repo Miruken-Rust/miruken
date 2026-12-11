@@ -129,8 +129,8 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] O1 | OpenAPI: schema registry for message types | H2 |
 | [x] O2 | OpenAPI: document `/process` and `/publish` | O1 |
 | [x] O3 | OpenAPI: serve the document and Swagger UI | O2 |
-| [ ] J1 | Nested polymorphic json: `json::Any` and `Poly<T>` fields | — |
-| [ ] J2 | Nested polymorphic json: trait-object fields (`Poly<dyn Trait>`) | J1 |
+| [x] J1 | Nested polymorphic json: `json::Any` and `Poly<T>` fields | — |
+| [x] J2 | Nested polymorphic json: trait-object fields (`Poly<dyn Trait>`) | J1 |
 
 ---
 

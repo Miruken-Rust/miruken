@@ -60,7 +60,7 @@ assert_eq!(reply, "Hello World");
 | Role attributes on free functions (`#[handles]`, `#[provides]`, `#[maps]`, `#[validates]`, ..) | Done |
 | Link-time discovery (Go's `go:generate miruken`) | Done (`discover` feature) |
 | `api`: messaging, stash, scheduling, routing | Done |
-| `api/json` + `api/json/stdjson`: serde_json mapping, polymorphism, Go-compatible surrogates | Done (`json` feature) |
+| `api/json` + `api/json/stdjson`: serde_json mapping, polymorphism (nested `json::Any`/`Poly<T>` fields included), Go-compatible surrogates | Done (`json` feature) |
 | `api`: media types, parts, multipart writer and reader | Done (`content` feature) |
 | `logs`: `tracing` spans and events around handled callbacks | Done (`logs` feature) |
 | `config`: typed configuration as `Load<T>` dependencies; provider over the `config` crate | Done (`config`, `config-rs` features) |
@@ -761,6 +761,40 @@ let items: Vec<Instance> = Json::new(&ctx).decode_slice_many_any(bytes).await?; 
   - errors ↔ `json.Error {"Message"}`, validation outcomes ↔ `json.Outcome
     [{"PropertyName","Errors","Nested"}]`. Decoded errors come back as `Error::Validation` or a failed
     `JsonError`.
+- **Nested polymorphic fields** (Go's `any` and interface-typed fields):
+
+  ```rust
+  trait Shape: AsAny { fn area(&self) -> f64; }      // AsAny lets Poly<dyn Shape> find the concrete type
+
+  #[derive(Serialize, Deserialize)]
+  struct Envelope {
+      id: u32,
+      body: json::Any,                // any registered type: {"@type":"test.TeamData",..}
+      items: Vec<json::Any>,
+      team: Poly<TeamData>,           // must be a test.TeamData (or an alias of its id)
+      shapes: Vec<Poly<dyn Shape>>,   // any registered type with a cast to dyn Shape
+  }
+
+  json::Feature::new()
+      .register::<TeamData>("test.TeamData")
+      .register::<Circle>("geo.Circle")
+      .implements(|c: Arc<Circle>| -> Arc<dyn Shape> { c })
+  ```
+
+  - `json::Any(Instance)` encodes its value with the registered id and decodes whatever the discriminator
+    names; `()` is `null`, and json without a discriminator (primitives included) decodes as a
+    `serde_json::Value`, as `decode_slice_any` does.
+  - `Poly<T>(Arc<T>)` derefs to `T`. For a concrete `T` the discriminator is required and must name `T`
+    (`JsonError::WrongTypeId` names both ids). For `dyn Trait`, the trait needs `AsAny` as a supertrait
+    (encoding looks up the concrete type through it), and each implementation is registered with
+    `Feature::implements(cast)`; a registered type without the cast is `JsonError::NotImplemented`.
+    `Vec<Poly<dyn Shape>>` and `Option<Poly<dyn Shape>>` work through serde's own impls.
+  - These fields reach the registry through a thread-local that `Json` (and the api codec) set for the span
+    of each synchronous serde call. Plain `serde_json::to_string` on them fails with
+    `JsonError::NoRegistry`. Errors inside them come back as the `Error::Json` variant, not as text.
+  - Nested values use the registry's serde encoding and the default `@type`/`@values` names: `#[maps]`
+    overrides (`application/json`, `type:info`) apply to the top-level value only. `camel_case` leaves
+    `@type`/`$type` keys alone.
 
 ### Content and multipart (`api::content`, `content` feature)
 
@@ -921,6 +955,8 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `stdjson.CamelCase` (conjson transformers) | `Json::camel_case()` (also converts `snake_case` keys) | |
 | nil slices encode as `null` | empty `Vec`s encode as `[]` | |
 | decoding `[]any` into typed elements | `Json::decode_slice_many_any` returns `Vec<Instance>` | `decode_slice_any` still returns a `serde_json::Value` for an untyped array |
+| `any` fields of a struct, written with their type through the mapper | `json::Any` and `Poly<T>` fields, registry-driven | serde impls get no context: nested values use the registry's serde encoding, without `#[maps]` overrides |
+| interface-typed fields decoded through reflection | `Poly<dyn Trait>`, with `Feature::implements(cast)` at registration and `AsAny` as a supertrait | Rust can't turn an `Arc<Circle>` into an `Arc<dyn Shape>` at runtime without being told how |
 | `Scheduler.New` | not ported | belongs with `http` |
 | `Content`, `Part`, `PartContainer` interfaces with private implementations | `Content` trait; `Part` and `PartContainer` are structs implementing it | one implementation each, so trait objects add nothing |
 | `Content.Body() any` (nil when absent) | `body() -> Option<&Instance>` | |
@@ -998,6 +1034,10 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
   tokio runtime; `block_on` alone panics there.
 - Under the `login.pwd` module, a wrong password isn't an error (as in Go): check
   `subject.authenticated()` after `login`.
+- Nested `json::Any`/`Poly` fields ignore `#[maps(key = "application/json")]` and `type:info` overrides
+  (async handler calls can't run inside serde) and always write `@type`/`@values`. They work only through
+  `Json` and the api codec, not plain `serde_json`. A top-level `Vec<json::Any>` decoded with
+  `polymorphic()` has its element discriminators stripped first; decode it without `polymorphic`.
 - **`miruken-http`:** messages and responses must serialize as json objects (a unit struct such as
   `struct Ping;` is `null`, which has no room for `@type`; use `struct Ping {}`), and a server handler that
   answers with a `Deferred` (a routed message, say) isn't awaited: its response can't be encoded (500).
@@ -1024,7 +1064,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `tests/validates_validator.rs` (5) | `validator` adapter (feature): field, nested and list paths, message/code, alongside `#[validates]`, other types ignored, the filter |
 | `tests/validates_garde.rs` (5) | `garde` adapter (feature): the same cases as `validates_validator.rs` |
 | `tests/api.rs` (25) | port of Go's api tests: post/send/publish (panics, publish to all), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes) |
-| `tests/json.rs` (22) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding, untyped arrays into `Vec<Instance>`) and the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes) |
+| `tests/json.rs` (32) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding, untyped arrays into `Vec<Instance>`), the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes), nested `json::Any`/`Poly<T>` fields (exact round trips, `$type`/`$values`, unknown ids, unregistered types, wrong ids, inside a message payload, outside the codec) and `Poly<dyn Trait>` fields (round trip with trait calls, a type without the cast, an unregistered concrete type) |
 | `tests/tokio.rs` (5) | tokio multi-threaded runtime: handlers awaiting tokio timers, a `single` built once across 32 spawned tasks, batch `Deferred`s awaited after the batch, the await-inside-batch guard after the task may have moved threads, overlapping `concurrent` requests |
 | `tests/functions.rs` (8) | role attributes on free functions: handles with injection, provides with `single`, async, `#[maps]`, `#[validates]`, `#[filter]` stacking, calling the function through its type, discovery |
 | `tests/stateless.rs` (6) | methods without `&self`: handles, provides, `#[maps]` and `#[creates]`, async, and the same construction and `single` lifestyle behaviour as with `&self` |
@@ -2235,6 +2275,42 @@ reader).
 - **Verification:** `cargo fmt --all --check`, `cargo clippy --workspace --all-features --all-targets -- -D
   warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features` and
   `cargo doc --no-deps` for `miruken` and `miruken-http --all-features` (no warnings) all pass.
+
+### 36. J1–J2: nested polymorphic json (`json::Any`, `Poly<T>`, `Poly<dyn Trait>`)
+
+- **Request:** TASKS.md J1 (nested polymorphic json: `json::Any` and `Poly<T>` fields) and J2 (trait-object
+  fields, `Poly<dyn Trait>`).
+- **Registry in scope.** A private thread-local holds the registry for the span of each synchronous serde
+  call (`serde_scope`), with a guard that restores the enclosing scope on drop, so nested and panicking
+  calls are safe. `Json::to_vec` and `decode_slice` now resolve the registry in every mode (it stays
+  optional outside `polymorphic`), and the registry's serde entries open a scope too, so fields nested
+  inside message payloads, batches and `ScheduledResult`s work. `Codec` now holds `&Arc<TypeRegistry>` so
+  the entries can make it current.
+- **Errors.** A field's failure is a serde error with the library error's text. The field also records the
+  library error in the scope, and `serde_scope` returns that instead of the text when serde passed the
+  error through unchanged (checked by its message, since an untagged enum may swallow one attempt). So a
+  nested unknown id is `Error::Json(UnknownTypeId)`, not `Error::Failed`. New `JsonError` variants:
+  `NoRegistry` (outside the codec), `WrongTypeId { expected, found }` and `NotImplemented { id, target }`.
+- **`json::Any`** (named `Any` as the task preferred; the module now imports `std::any::Any as StdAny`)
+  wraps an `Instance` and reuses `Codec::encode_poly`/`decode_poly`.
+- **One `Poly<T: ?Sized>(pub Arc<T>)`** rather than J1's owned `Poly<T>(T)` plus a separate `PolyDyn`:
+  a trait object needs the `Arc`, and one type keeps `Vec<Poly<dyn Shape>>` reading as the task's goal.
+  The cost is no `DerefMut` (use `Arc::get_mut` on `.0`). Decoding finds the entry by id and accepts it if
+  it is `T`'s own entry (so id aliases such as `int64` work), else applies a registered cast
+  `(concrete TypeId, TypeId of T) → Fn(&Instance) -> Option<Instance>`. Encoding goes through the new
+  `AsAny` trait (blanket impl for sized types) to the concrete `TypeId`. `Entry` gained its `TypeId` for
+  this.
+- **`Feature::implements(cast)`** takes the cast closure; its argument type names the concrete type, so no
+  "last registered type" state is needed and `register` still returns `Feature`.
+- **camelCase:** `camel_key` lowercases only the first character and drops underscores, so `@type`,
+  `$type` and `@values` are unchanged; no adjustment needed (tested).
+- **Problems hit:** `self.0.as_any()` on the `Arc<T>` picked the blanket `AsAny` impl for `Arc<T>` itself
+  and reported `Arc<dyn Shape>` as unregistered; the call now goes through `&T`.
+- **C8** was already done; `Vec<json::Any>` now also covers its use case inside structs.
+- **Tests:** 11 new tests in `tests/json.rs` (8 for J1, 3 for J2), plus a doctest in the module docs.
+- **Verification:** `cargo fmt --all --check`, `cargo clippy --workspace --all-features --all-targets -- -D
+  warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features` and
+  `cargo doc --no-deps -p miruken` (no warnings) all pass.
 
 ### Possible next steps
 
