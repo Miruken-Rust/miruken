@@ -21,7 +21,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | `Handler` interface, `ToHandler` | `Handler` trait (raw), `#[handler]` types (`Describe`) | ✅ | | [`composer.rs`](miruken/src/composer.rs#L50)<br>[`binding.rs`](miruken/src/binding.rs#L562) |
 | `HandleContext` (a handler sees the callback, greedy, composer) | `Composer` parameter; a `&T` attachment; `key: &Key` for open providers | ⚠️ | Handler methods can't see `greedy` or the callback object itself. A private filter is used where this is needed (the http router). | [`composer.rs`](miruken/src/composer.rs#L105)<br>[`key.rs`](miruken/src/key.rs#L13) |
 | `NotHandledError`, `RejectedError`, `CanceledError` | `Error::NotHandled`, `Error::Unresolved`, `Error::ContextEnded`, .. (one `Error` enum) | ✅ | errors are values of one enum, not separate types | [`error.rs`](miruken/src/error.rs#L8) |
-| `HandleResult` (`Handled`, `NotHandled`, `Stop`, `And`/`Or`/`Then`/`Otherwise` combinators) | `Outcome` + `HandleResult` (internal) | ⚠️ | Used internally. The fluent combinators aren't public API, because ordinary Rust control flow replaces them. | [`callback.rs`](miruken/src/callback.rs#L9) |
+| `HandleResult` (`Handled`, `NotHandled`, `Stop`, `And`/`Or`/`Then`/`Otherwise` combinators) | `HandleResult` (`HANDLED`, `HANDLED_AND_STOP`, `NOT_HANDLED`, `NOT_HANDLED_AND_STOP`, `or`/`and`/`then`/`otherwise`..), `Outcome::Stop`, `Error::Multiple` | ✅ | Constants instead of package variables, closures for `HandleResultBlock`. Every dispatch loop stops on `is_stop() \|\| (is_handled() && !greedy)`. | [`error.rs`](miruken/src/error.rs#L218)<br>[`callback.rs`](miruken/src/callback.rs#L9) |
 | `Policy`, `PolicyDispatch`, `DispatchPolicy` | `Policy` trait, `#[policy(..)]`, `PolicyRef` | ✅ | | [`policy.rs`](miruken/src/policy.rs#L53)<br>[`macros`](miruken-macros/src/lib.rs#L576) |
 | `CovariantPolicy`, `ContravariantPolicy`, `BivariantPolicy` | `Variance::{Covariant, Contravariant, Bivariant}` | ⚠️ | Variance only chooses which part of the key to match. Matching is exact (TypeId or name). Go's assignability, interface contravariance and covariance, and implied resolution aren't ported, because Rust can't test assignability at runtime. Workarounds: `implements(dyn Trait)`, `Arc<dyn Trait>`, `&dyn Any`, open providers. | [`policy.rs`](miruken/src/policy.rs#L9) |
 | `Callback`, `CallbackBase`, `CallbackBuilder`, results (`ReceiveResult`, `SetResult`, `AcceptResult`) | `Callback` (crate-internal builder), `Composer::handle(cb)` | ⚠️ | You can't write your own callback types. Custom *policies* cover the use cases. | [`callback.rs`](miruken/src/callback.rs#L24)<br>[`composer.rs`](miruken/src/composer.rs#L134) |
@@ -278,7 +278,6 @@ port**), written as idiomatic Rust. Once a task lands, update its rows here.
 
 | Gap | Tasks |
 |---|---|
-| `HandleResult` stop (`HandledAndStop`, `NotHandledAndStop`) and combinators | R1, R2 |
 | Builders: `BuildUp`, `With`, `AddHandlers` per call, `MutableHandlers` | B1, B6 |
 | Call semantics: `BestEffort`, `Broadcast`, `Notify` | B2 |
 | Options: `Options`, `GetOptions`, `MergeOptions`, `FromOptions`; moving the stand-ins onto it | B3, B4 |

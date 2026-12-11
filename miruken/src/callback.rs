@@ -12,11 +12,35 @@ pub enum Outcome {
     Unit,
     Value(Instance),
     Many(Vec<Instance>),
+    /// The inner outcome, after which dispatch stops even if greedy: a handler
+    /// method returned [`HandleResult::HANDLED_AND_STOP`] or
+    /// [`HandleResult::NOT_HANDLED_AND_STOP`]. Filters pass it through.
+    ///
+    /// [`HandleResult::HANDLED_AND_STOP`]: crate::HandleResult::HANDLED_AND_STOP
+    /// [`HandleResult::NOT_HANDLED_AND_STOP`]: crate::HandleResult::NOT_HANDLED_AND_STOP
+    Stop(Box<Outcome>),
 }
 
 impl Outcome {
     pub fn is_handled(&self) -> bool {
-        !matches!(self, Outcome::NotHandled)
+        match self {
+            Outcome::NotHandled => false,
+            Outcome::Stop(inner) => inner.is_handled(),
+            _ => true,
+        }
+    }
+
+    /// Whether dispatch stops after this outcome.
+    pub fn is_stop(&self) -> bool {
+        matches!(self, Outcome::Stop(_))
+    }
+
+    /// The outcome without its stop marker, and whether it had one.
+    pub fn into_parts(self) -> (Outcome, bool) {
+        match self {
+            Outcome::Stop(inner) => (inner.into_parts().0, true),
+            other => (other, false),
+        }
     }
 }
 
@@ -174,6 +198,7 @@ impl<'a> Callback<'a> {
     pub(crate) fn receive(&mut self, outcome: Outcome) -> bool {
         match outcome {
             Outcome::NotHandled => false,
+            Outcome::Stop(inner) => self.receive(*inner),
             Outcome::Unit => self.policy.variance() == Variance::Contravariant,
             Outcome::Value(i) => {
                 self.results.push(i);

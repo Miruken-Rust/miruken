@@ -70,19 +70,23 @@ where
         _composer: &Composer,
     ) -> HandleResult {
         if !cb.policy().is::<Validates>() {
-            return HandleResult::NotHandled;
+            return HandleResult::NOT_HANDLED;
         }
         let (Some(source), Some(validation)) = (cb.input::<T>(), cb.attachment::<Validation>())
         else {
-            return HandleResult::NotHandled;
+            return HandleResult::NOT_HANDLED;
         };
-        if let Err(report) = source.validate() {
-            let mut outcome = validation.outcome();
-            for (path, error) in report.iter() {
-                outcome.add_error(&path.to_string(), error.message());
+        // Like Go's adapters, a failure stops the remaining validators.
+        match source.validate() {
+            Ok(()) => HandleResult::HANDLED,
+            Err(report) => {
+                let mut outcome = validation.outcome();
+                for (path, error) in report.iter() {
+                    outcome.add_error(&path.to_string(), error.message());
+                }
+                HandleResult::HANDLED_AND_STOP
             }
         }
-        HandleResult::Handled
     }
 }
 

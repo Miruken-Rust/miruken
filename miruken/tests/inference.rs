@@ -53,9 +53,9 @@ impl AnyThenExact {
         match cb.downcast_ref::<Trace>() {
             Some(t) => {
                 t.push("any");
-                HandleResult::Handled
+                HandleResult::HANDLED
             }
-            None => HandleResult::NotHandled,
+            None => HandleResult::NOT_HANDLED,
         }
     }
 
@@ -73,9 +73,9 @@ impl Handler for RawTrace {
         match cb.input::<Trace>() {
             Some(t) => {
                 t.push("raw");
-                HandleResult::Handled
+                HandleResult::HANDLED
             }
-            None => HandleResult::NotHandled,
+            None => HandleResult::NOT_HANDLED,
         }
     }
 }
@@ -243,9 +243,9 @@ impl Twice {
             Some(foo) => {
                 foo.inc();
                 assert_eq!(self.id, TWICE_BUILT.load(Ordering::SeqCst));
-                HandleResult::Handled
+                HandleResult::HANDLED
             }
-            None => HandleResult::NotHandled,
+            None => HandleResult::NOT_HANDLED,
         }
     }
 }
@@ -433,8 +433,8 @@ impl CounterHandler {
     fn foo(foo: &Foo) -> Result<HandleResult, Error> {
         match foo.inc() {
             c if c % 3 == 0 => Err(Error::Invalid(format!("{c} is divisible by 3"))),
-            c if c % 2 == 0 => Ok(HandleResult::NotHandled),
-            _ => Ok(HandleResult::Handled),
+            c if c % 2 == 0 => Ok(HandleResult::NOT_HANDLED),
+            _ => Ok(HandleResult::HANDLED),
         }
     }
 }
@@ -475,10 +475,7 @@ fn go_provides_infer_invariant() {
         let ctx = Setup::new().handler::<SpecificationHandler>().build();
         let foo = Foo::default();
         let mut cb = Callback::with_input(PolicyRef::of::<Handles>(), Key::of::<Foo>(), &foo);
-        assert!(matches!(
-            ctx.handle(&mut cb, false).await,
-            HandleResult::Handled
-        ));
+        assert_eq!(ctx.handle(&mut cb, false).await, HandleResult::HANDLED);
         assert_eq!(foo.count(), 1);
     })
 }

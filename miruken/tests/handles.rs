@@ -56,11 +56,10 @@ impl CounterHandler {
     #[handles]
     fn handle_foo(foo: &Foo) -> HandleResult {
         match foo.inc() {
-            c if c % 3 == 0 => {
-                HandleResult::Failed(Error::Invalid(format!("{c} is divisible by 3")))
-            }
-            c if c % 2 == 0 => HandleResult::NotHandled,
-            _ => HandleResult::Handled,
+            c if c % 3 == 0 => HandleResult::NOT_HANDLED
+                .with_error(Error::Invalid(format!("{c} is divisible by 3"))),
+            c if c % 2 == 0 => HandleResult::NOT_HANDLED,
+            _ => HandleResult::HANDLED,
         }
     }
 }
@@ -139,9 +138,9 @@ impl EverythingHandler {
     fn everything(cb: &dyn Any) -> HandleResult {
         if let Some(foo) = cb.downcast_ref::<Foo>() {
             foo.inc();
-            HandleResult::Handled
+            HandleResult::HANDLED
         } else {
-            HandleResult::NotHandled
+            HandleResult::NOT_HANDLED
         }
     }
 }
@@ -429,7 +428,7 @@ impl Handler for RawFooHandler {
                 let bar = Bar::default();
                 composer.handle(&mut Callback::handles(&bar), false).await
             }
-            None => HandleResult::NotHandled,
+            None => HandleResult::NOT_HANDLED,
         }
     }
 }

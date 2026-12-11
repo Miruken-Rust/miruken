@@ -70,16 +70,20 @@ impl<T: Validate + Any + Send + Sync> Handler for ValidatorAdapter<T> {
         _composer: &Composer,
     ) -> HandleResult {
         if !cb.policy().is::<Validates>() {
-            return HandleResult::NotHandled;
+            return HandleResult::NOT_HANDLED;
         }
         let (Some(source), Some(validation)) = (cb.input::<T>(), cb.attachment::<Validation>())
         else {
-            return HandleResult::NotHandled;
+            return HandleResult::NOT_HANDLED;
         };
-        if let Err(errors) = source.validate() {
-            add_errors(&mut validation.outcome(), "", &errors);
+        // Like Go's adapters, a failure stops the remaining validators.
+        match source.validate() {
+            Ok(()) => HandleResult::HANDLED,
+            Err(errors) => {
+                add_errors(&mut validation.outcome(), "", &errors);
+                HandleResult::HANDLED_AND_STOP
+            }
         }
-        HandleResult::Handled
     }
 }
 

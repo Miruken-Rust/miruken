@@ -64,7 +64,7 @@ impl Composer {
     ) -> Result<bool, Error> {
         let mut cb = Callback::with_input_any(PolicyRef::of::<Authorizes>(), key, action);
         let result = self.handle(&mut cb, false).await;
-        if let Some(e) = result.err() {
+        if let Some(e) = result.error() {
             return Err(e.clone());
         }
         if !result.is_handled() {

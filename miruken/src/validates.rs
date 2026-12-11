@@ -316,7 +316,7 @@ async fn run(
         }
         composer.handle(&mut cb, true).await
     };
-    match result.err() {
+    match result.error() {
         Some(e) => Err(e.clone()),
         None => Ok(validation.into_outcome()),
     }

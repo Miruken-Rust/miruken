@@ -210,10 +210,10 @@ impl Registry {
         composer: &Composer,
     ) -> HandleResult {
         let provides = cb.policy().is::<Provides>();
-        let mut result = HandleResult::NotHandled;
+        let mut result = HandleResult::NOT_HANDLED;
         let mut inferred = false;
         for &index in indices {
-            if result.is_failed() || (result.is_handled() && !greedy) {
+            if result.is_stop() || (result.is_handled() && !greedy) {
                 break;
             }
             let Some(binding) = descriptor.bindings().get(index) else {
@@ -247,7 +247,7 @@ impl Registry {
                         Ok(true) => {}
                         Ok(false) => continue,
                         Err(e) => {
-                            result = result.or(HandleResult::Failed(e));
+                            result = result.or(HandleResult::NOT_HANDLED.with_error(e));
                             continue;
                         }
                     }
@@ -303,12 +303,12 @@ impl Registry {
         } else {
             composer.handle(&mut resolves, true).await
         };
-        if let HandleResult::Failed(e) = resolved {
-            return HandleResult::Failed(e);
+        if let Some(e) = resolved.into_error() {
+            return HandleResult::NOT_HANDLED.with_error(e);
         }
-        let mut result = HandleResult::NotHandled;
+        let mut result = HandleResult::NOT_HANDLED;
         for instance in resolves.into_results() {
-            if result.is_failed() || (result.is_handled() && !greedy) {
+            if result.is_stop() || (result.is_handled() && !greedy) {
                 break;
             }
             let r = descriptor
@@ -335,10 +335,10 @@ impl Handler for Registry {
         composer: &Composer,
     ) -> HandleResult {
         let slots = self.candidates(cb);
-        let mut result = HandleResult::NotHandled;
+        let mut result = HandleResult::NOT_HANDLED;
         let mut rest = slots.as_slice();
         while let Some(&(e, _)) = rest.first() {
-            if result.is_failed() || (result.is_handled() && !greedy) {
+            if result.is_stop() || (result.is_handled() && !greedy) {
                 break;
             }
             let len = rest.iter().take_while(|(entry, _)| *entry == e).count();

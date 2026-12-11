@@ -80,6 +80,9 @@ pub enum Error {
     Invalid(String),
     /// Validation failed (Go returns the `*validates.Outcome` as the error).
     Validation(Box<crate::validates::Outcome>),
+    /// Several failures combined, such as two handlers' errors in one
+    /// [`HandleResult`] (Go's `errors.Join`).
+    Multiple(Vec<Error>),
 }
 
 impl Error {
@@ -170,6 +173,15 @@ impl fmt::Display for Error {
             Error::Failed(e) => write!(f, "{e}"),
             Error::Invalid(msg) => f.write_str(msg),
             Error::Validation(outcome) => write!(f, "{outcome}"),
+            Error::Multiple(errors) => {
+                for (i, e) in errors.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str("\n")?;
+                    }
+                    write!(f, "{e}")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -189,51 +201,213 @@ impl StdError for Error {
     }
 }
 
-/// The outcome of offering a callback to one or more handlers.
+/// The outcome of offering a callback to one or more handlers (Go's `HandleResult`):
+/// whether it was handled, whether dispatch must stop, and an optional error.
+///
+/// Every dispatch loop stops when `is_stop() || (is_handled() && !greedy)`, so a
+/// handler can stop a greedy dispatch after itself ([`HANDLED_AND_STOP`]) or veto a
+/// call without handling it ([`NOT_HANDLED_AND_STOP`]). An error always stops.
+///
+/// Results compare equal when they agree on handled and stop and both have no error,
+/// or both have errors that display the same.
+///
+/// [`HANDLED_AND_STOP`]: HandleResult::HANDLED_AND_STOP
+/// [`NOT_HANDLED_AND_STOP`]: HandleResult::NOT_HANDLED_AND_STOP
 #[derive(Clone, Debug, Default)]
 #[must_use]
-pub enum HandleResult {
-    /// At least one handler accepted the callback.
-    Handled,
-    /// No handler accepted it.
-    #[default]
-    NotHandled,
-    /// A handler failed; dispatch stops.
-    Failed(Error),
+pub struct HandleResult {
+    handled: bool,
+    stop: bool,
+    error: Option<Error>,
 }
 
 impl HandleResult {
+    /// Handled; dispatch goes on if greedy.
+    pub const HANDLED: Self = Self::new(true, false);
+    /// Handled; dispatch stops even if greedy.
+    pub const HANDLED_AND_STOP: Self = Self::new(true, true);
+    /// Not handled; dispatch goes on.
+    pub const NOT_HANDLED: Self = Self::new(false, false);
+    /// Not handled, and dispatch stops: a veto.
+    pub const NOT_HANDLED_AND_STOP: Self = Self::new(false, true);
+
+    const fn new(handled: bool, stop: bool) -> Self {
+        Self {
+            handled,
+            stop,
+            error: None,
+        }
+    }
+
+    /// Whether a handler accepted the callback.
     pub fn is_handled(&self) -> bool {
-        matches!(self, HandleResult::Handled)
+        self.handled
     }
 
-    /// Whether dispatch must stop (a handler failed).
-    pub fn is_failed(&self) -> bool {
-        matches!(self, HandleResult::Failed(_))
+    /// Whether dispatch must stop.
+    pub fn is_stop(&self) -> bool {
+        self.stop
     }
 
-    pub fn err(&self) -> Option<&Error> {
-        match self {
-            HandleResult::Failed(e) => Some(e),
-            _ => None,
+    /// Whether a handler failed.
+    pub fn is_error(&self) -> bool {
+        self.error.is_some()
+    }
+
+    /// The failure, if any.
+    pub fn error(&self) -> Option<&Error> {
+        self.error.as_ref()
+    }
+
+    /// Takes the failure, if any.
+    pub fn into_error(self) -> Option<Error> {
+        self.error
+    }
+
+    /// This result with `error`, which also stops dispatch (Go's `WithError`).
+    pub fn with_error(self, error: Error) -> Self {
+        Self {
+            handled: self.handled,
+            stop: true,
+            error: Some(error),
         }
     }
 
-    /// Combines two results: the first failure wins, then handled.
+    /// This result without its error; stop is kept.
+    pub fn without_error(self) -> Self {
+        Self {
+            error: None,
+            ..self
+        }
+    }
+
+    /// Handled if either is, stop if either is; the errors combine.
     pub fn or(self, other: HandleResult) -> Self {
-        match (self, other) {
-            (HandleResult::Failed(e), _) | (_, HandleResult::Failed(e)) => HandleResult::Failed(e),
-            (HandleResult::Handled, _) | (_, HandleResult::Handled) => HandleResult::Handled,
-            _ => HandleResult::NotHandled,
+        let handled = self.handled || other.handled;
+        let stop = self.stop || other.stop;
+        Self::combine(handled, stop, self.error, other.error)
+    }
+
+    /// Like [`or`](Self::or), but `other` is only evaluated when this result is not
+    /// handled; a handled result drops its error (Go's `OrBlock`).
+    pub fn or_else(self, other: impl FnOnce() -> HandleResult) -> Self {
+        if self.handled {
+            return Self::new(true, self.stop);
+        }
+        let other = other();
+        let stop = self.stop || other.stop;
+        Self::combine(false, stop, self.error, other.error)
+    }
+
+    /// Handled if both are, stop if either is; the errors combine.
+    pub fn and(self, other: HandleResult) -> Self {
+        let handled = self.handled && other.handled;
+        let stop = self.stop || other.stop;
+        Self::combine(handled, stop, self.error, other.error)
+    }
+
+    /// Unless stopped, [`or`](Self::or) with the result of `block`.
+    pub fn then(self, block: impl FnOnce() -> HandleResult) -> Self {
+        if self.stop {
+            self
+        } else {
+            self.or(block())
         }
     }
 
-    /// Converts a handler method's `HandleResult` return into a binding outcome.
-    pub fn into_outcome(self) -> Result<crate::Outcome, Error> {
-        match self {
-            HandleResult::Failed(e) => Err(e),
-            HandleResult::Handled => Ok(crate::Outcome::Unit),
-            HandleResult::NotHandled => Ok(crate::Outcome::NotHandled),
+    /// Unless stopped or `condition` is false, [`or`](Self::or) with the result of
+    /// `block`.
+    pub fn then_if(self, condition: bool, block: impl FnOnce() -> HandleResult) -> Self {
+        if self.stop || !condition {
+            self
+        } else {
+            self.or(block())
         }
+    }
+
+    /// Unless handled or stopped, the result of `block` (replacing this one).
+    pub fn otherwise(self, block: impl FnOnce() -> HandleResult) -> Self {
+        if self.handled || self.stop {
+            self
+        } else {
+            block()
+        }
+    }
+
+    /// Unless stopped, or handled and `condition` is false, [`or`](Self::or) with the
+    /// result of `block`.
+    pub fn otherwise_if(self, condition: bool, block: impl FnOnce() -> HandleResult) -> Self {
+        if self.stop || (self.handled && !condition) {
+            self
+        } else {
+            self.or(block())
+        }
+    }
+
+    /// This result, also handled if `handled` is true.
+    pub fn otherwise_handled_if(self, handled: bool) -> Self {
+        let other = Self::new(handled || self.handled, self.stop);
+        self.or(other)
+    }
+
+    fn combine(handled: bool, stop: bool, e1: Option<Error>, e2: Option<Error>) -> Self {
+        let error = match (e1, e2) {
+            (Some(e1), Some(e2)) => {
+                let mut all = match e1 {
+                    Error::Multiple(errors) => errors,
+                    e => vec![e],
+                };
+                match e2 {
+                    Error::Multiple(errors) => all.extend(errors),
+                    e => all.push(e),
+                }
+                Some(Error::Multiple(all))
+            }
+            (e1, e2) => e1.or(e2),
+        };
+        let result = Self::new(handled, stop);
+        match error {
+            Some(e) => result.with_error(e),
+            None => result,
+        }
+    }
+
+    /// Converts a handler method's `HandleResult` return into a binding outcome: an
+    /// error fails the binding, and a stop wraps the outcome in [`Outcome::Stop`].
+    ///
+    /// [`Outcome::Stop`]: crate::Outcome::Stop
+    pub fn into_outcome(self) -> Result<crate::Outcome, Error> {
+        if let Some(e) = self.error {
+            return Err(e);
+        }
+        let outcome = if self.handled {
+            crate::Outcome::Unit
+        } else {
+            crate::Outcome::NotHandled
+        };
+        Ok(if self.stop {
+            crate::Outcome::Stop(Box::new(outcome))
+        } else {
+            outcome
+        })
+    }
+}
+
+impl From<bool> for HandleResult {
+    /// [`HANDLED`](Self::HANDLED) or [`NOT_HANDLED`](Self::NOT_HANDLED).
+    fn from(handled: bool) -> Self {
+        Self::new(handled, false)
+    }
+}
+
+impl PartialEq for HandleResult {
+    fn eq(&self, other: &Self) -> bool {
+        self.handled == other.handled
+            && self.stop == other.stop
+            && match (&self.error, &other.error) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.to_string() == b.to_string(),
+                _ => false,
+            }
     }
 }

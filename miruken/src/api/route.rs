@@ -107,7 +107,7 @@ impl Filter for Routes {
             let pending = batch.add(routed, ctx.greedy);
             return Ok(Outcome::Value(Instance::new(pending)));
         }
-        let response = match next.pipe().await? {
+        let response = match next.pipe().await?.into_parts().0 {
             Outcome::NotHandled => return Ok(Outcome::NotHandled),
             Outcome::Unit => Instance::new(()),
             Outcome::Value(value) => flatten(value),
@@ -115,6 +115,7 @@ impl Filter for Routes {
                 .into_iter()
                 .next()
                 .map_or_else(|| Instance::new(()), flatten),
+            Outcome::Stop(_) => Instance::new(()),
         };
         Ok(Outcome::Value(Instance::new(Deferred::ready(response))))
     }

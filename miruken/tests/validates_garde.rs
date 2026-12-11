@@ -98,6 +98,20 @@ fn runs_alongside_validates_methods() {
     );
 }
 
+/// Like Go's adapters, a failure stops the validators after it (`HandledAndStop`);
+/// a pass lets them run.
+#[test]
+fn failure_stops_later_validators() {
+    let ctx = Setup::new()
+        .install(validates::garde::register::<Order>())
+        .handler::<OrderRules>()
+        .build();
+    let outcome = block_on(ctx.validate(&order("test", "", &[]))).unwrap();
+    assert_eq!(outcome.fields(), ["address"]);
+    let outcome = block_on(ctx.validate(&order("test", "Austin", &[]))).unwrap();
+    assert_eq!(outcome.fields(), ["name"]);
+}
+
 #[test]
 fn ignores_other_types() {
     let ctx = Setup::new()

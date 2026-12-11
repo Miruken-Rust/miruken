@@ -69,7 +69,7 @@ assert_eq!(reply, "Hello World");
 | `security/jwt` and `security/jwt/jwks`: JWT login module, JWKS documents over http(s) | Done (`jwt`, `jwks` features) |
 | `api/http` (`miruken-http` crate): server `/process` and `/publish` with mapped error status codes; client router for `http(s)` routes with policies; request-scoped contexts; Basic/Bearer authentication and 401/403 for access denied; OpenAPI 3.1 document and Swagger UI | Done (`security`, `openapi` features) |
 
-There are 403 integration tests: 319 in `miruken` (191 with the default features; one of them runs the compile-fail cases) and 84 in `miruken-http` (51 without its `security` and `openapi` features). There are 33 doctests: 26 in `miruken` (10 with the default features; 2 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 432 integration tests: 348 in `miruken` (218 with the default features; one of them runs the compile-fail cases) and 84 in `miruken-http` (51 without its `security` and `openapi` features). There are 33 doctests: 26 in `miruken` (10 with the default features; 2 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -270,7 +270,7 @@ an alias such as `type Response = Result<..>` is treated as a plain value. They 
 | `Vec<Arc<T>>`, `Vec<T>` | many values (`#[provides]`) |
 | `Option<_>` | `None` = **not handled**, so dispatch moves on to the next candidate |
 | `Result<_, E>` | `Err` fails the callback (converted with `Error::failed`) |
-| `HandleResult` | explicit control (handled / not handled / failed-and-stop) |
+| `HandleResult` | explicit control: handled or not, stop, error (see below) |
 | `Effects<_>` | a result plus effects to apply after success |
 
 **Sending:**
@@ -285,6 +285,31 @@ let all = ctx.resolve_all::<Foo>().await?;
 ctx.resolve_key::<Foo>("Foo").await?;  // #[provides(key = "Foo")]
 ctx.resolve_named::<String>("primary").await?; // #[provides(named = "primary")]
 ```
+
+**Stopping dispatch.** A `#[handles]` method returning `HandleResult` controls dispatch the way Go's does.
+Every dispatch loop stops when the result says stop, or when it is handled and the call isn't greedy:
+
+| Return | Effect |
+|---|---|
+| `HandleResult::HANDLED` | handled; a greedy call (`command_all`, `publish`) goes on to the next handler |
+| `HandleResult::HANDLED_AND_STOP` | handled, and no later handler runs, even for a greedy call |
+| `HandleResult::NOT_HANDLED` | not handled; the next handler is tried |
+| `HandleResult::NOT_HANDLED_AND_STOP` | a **veto**: not handled, and no later handler is tried (`command` fails with `NotHandled`) |
+| `r.with_error(e)` | fails the call with `e`; an error always stops |
+
+```rust
+#[handles]
+fn approve(&self, order: &Order) -> HandleResult {
+    if order.frozen {
+        return HandleResult::NOT_HANDLED_AND_STOP; // nobody else may approve it
+    }
+    order.approve();
+    HandleResult::HANDLED_AND_STOP                 // the first approver wins, even greedily
+}
+```
+
+The stop passes through filters (as `Outcome::Stop`), inference, handlers added to a context and batchers
+that are handlers.
 
 ### Dependency injection
 
@@ -529,7 +554,8 @@ Setup::new()
 
 - The adapter is a raw `Handler` under the `Validates` policy, so it runs alongside `#[validates]` methods
   for the same type and with `ctx.validate`, `validate_groups` (it has no group, so it always runs) and the
-  filter.
+  filter. Like Go's adapters, it returns `HANDLED_AND_STOP` when the value is invalid, so validators
+  registered after it don't run then.
 - Errors land at their paths: `name`, `address.city`, `lines[1].quantity`. `validator` errors use their
   `message`, falling back to their `code` (`length`, `range`, ..); struct-level (`schema`) errors are
   recorded on the struct itself (`""` at the top level). `garde` errors use garde's message and path.
@@ -939,6 +965,12 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 
 - `impl Handler for X` gives you full control over dispatch, like Go's `Handle(callback, greedy, composer)`.
   Register it with `Setup::raw(X)`.
+- Its `HandleResult` is Go's: `is_handled()`, `is_stop()`, `error()`, the constants `HANDLED`,
+  `HANDLED_AND_STOP`, `NOT_HANDLED`, `NOT_HANDLED_AND_STOP`, `with_error(e)` (which also stops) and
+  `without_error()`. They combine like Go's: `or`/`and` (handled if either/both, stop if either; two errors
+  become `Error::Multiple`), `or_else(|| ..)`, `then(|| ..)`, `then_if`, `otherwise(|| ..)`, `otherwise_if`
+  and `otherwise_handled_if`. `HandleResult::from(bool)` is `HANDLED` or `NOT_HANDLED`. Results compare
+  equal when handled, stop and the error message agree.
 - A hand-written `HandlerDescriptor` (`Describe` without the macro) registered by type is inferred like a
   generated one: its handler type is resolved before any binding other than a constructor runs, even if
   the binding's invoker never calls `Invocation::handler`. So give it a `BindingKind::Constructor` binding
@@ -1078,6 +1110,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 
 | File | Covers |
 |---|---|
+| `tests/results.rs` (27) | port of Go's result test (every `Or`/`And` table, combined errors), the `then`/`otherwise` blocks; stopping dispatch: `HANDLED_AND_STOP` ends a greedy call, `NOT_HANDLED_AND_STOP` vetoes, through instances, filters, context handlers and batcher handlers; Go's "NotHandled With Error" and `SingletonErrorHandler` Error/Panic |
 | `tests/handles.rs` (13) | commands, requests, `HandleResult`/`Option`/`Result`, greedy, `&dyn Any`, DI (required/optional/many/strict/keyed), custom resolver with metadata, composer injection, raw handlers |
 | `tests/provides.rs` (8) | providers, constructors, `#[init]`, lifestyles, fallible constructors, `implements(dyn Trait)`, named, cycle detection |
 | `tests/filters.rs` (6) | order, abort, `skip_filters` + `required`, `order = N`, unresolvable filters, handler and global filters |
@@ -1088,8 +1121,8 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `tests/effects.rs` (9) | port of Go's cascade test (reservations), publish, custom effects, skipping, failures, provider cascades, `Cascade::with_handler` |
 | `tests/batch.rs` (13) | port of Go's batch test, deferred results, failures, no batch after completion, await-inside guard, `no_batch`, batch tags, batchers that are also handlers |
 | `tests/validates.rs` (14) | port of Go's validates test: `Outcome` paths and formatting, groups, the filter, output validation |
-| `tests/validates_validator.rs` (5) | `validator` adapter (feature): field, nested and list paths, message/code, alongside `#[validates]`, other types ignored, the filter |
-| `tests/validates_garde.rs` (5) | `garde` adapter (feature): the same cases as `validates_validator.rs` |
+| `tests/validates_validator.rs` (6) | `validator` adapter (feature): field, nested and list paths, message/code, alongside `#[validates]`, a failure stops later validators, other types ignored, the filter |
+| `tests/validates_garde.rs` (6) | `garde` adapter (feature): the same cases as `validates_validator.rs` |
 | `tests/api.rs` (25) | port of Go's api tests: post/send/publish (panics, publish to all), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes) |
 | `tests/json.rs` (32) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding, untyped arrays into `Vec<Instance>`), the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes), nested `json::Any`/`Poly<T>` fields (exact round trips, `$type`/`$values`, unknown ids, unregistered types, wrong ids, inside a message payload, outside the codec) and `Poly<dyn Trait>` fields (round trip with trait calls, a type without the cast, an unregistered concrete type) |
 | `tests/tokio.rs` (5) | tokio multi-threaded runtime: handlers awaiting tokio timers, a `single` built once across 32 spawned tasks, batch `Deferred`s awaited after the batch, the await-inside-batch guard after the task may have moved threads, overlapping `concurrent` requests |
@@ -1214,7 +1247,10 @@ detail in the source before relying on it for something subtle.
    - then calls the registry.
 2. **`Registry::handle`** (`setup.rs`) visits the registered entries **in registration order**: instances
    (`Setup::instance`/`shared`), types (`Setup::handler`) and raw `Handler`s (`Setup::raw`). It stops at the
-   first handled result unless `greedy`, and always stops at a failure.
+   first handled result unless `greedy`, and always stops at a stopping result (Go's `result.stop ||
+   (result.handled && !greedy)`, stop checked first): a failure, or a handler returning
+   `HANDLED_AND_STOP`/`NOT_HANDLED_AND_STOP`. `Composer::handle`, `infer`, `dispatch_type`,
+   `dispatch_bindings` and the batcher and context-handler loops use the same rule.
    - **The index.** `Setup::build` indexes every binding by policy and key (`PolicyIndex`): `exact` maps a
      key to its `(entry, binding)` slots, and `wild` lists the bindings whose key holds `Key::Any` (`any`,
      open providers, `maps` pairs with an `Any` part). `Registry::candidates` merges the callback key's
@@ -1237,7 +1273,9 @@ detail in the source before relying on it for something subtle.
      `group`s.
    - Each match is invoked. A **soft** error (`NotHandled`, `Unresolved`) means "this binding doesn't
      apply" and is swallowed; any other error fails the callback.
-   - `Outcome`s are collected with `Callback::receive`.
+   - `Outcome`s are collected with `Callback::receive`. An `Outcome::Stop(inner)` (a handler method
+     returned a stopping `HandleResult`; filters pass it through) is received as `inner` and makes the
+     result stop.
 4. **`invoke`** (`binding.rs`), in order:
    1. A `Constructor` binding on a registered instance returns the instance (not handled for an
       `explicit` callback).
@@ -1286,10 +1324,11 @@ The batch and stash travel into nested calls automatically, because handlers rec
   - `Any` (a wildcard on a binding, which also makes an open provider).
 
   `accepts` matches part by part.
-- **`Outcome`** is what one binding produced: `NotHandled | Unit | Value | Many`. `Unit` counts as
-  handled only for contravariant policies.
-- **`HandleResult`** is what a whole dispatch produced: `Handled | NotHandled | Failed(Error)`.
-  Combining keeps the first failure.
+- **`Outcome`** is what one binding produced: `NotHandled | Unit | Value | Many | Stop(Box<Outcome>)`.
+  `Unit` counts as handled only for contravariant policies. `Stop` marks an outcome after which dispatch
+  stops; `into_parts` splits it off.
+- **`HandleResult`** is what a whole dispatch produced, as in Go: handled, stop and an optional error
+  (`with_error` also sets stop). `or`/`and` combine them, and two errors become `Error::Multiple`.
 
 ### How `#[handler]` generates code
 
@@ -2414,6 +2453,37 @@ reader).
   warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features` and
   `cargo doc --no-deps -p miruken` (no warnings) all pass; 13 new tests in `tests/inference.rs`. The
   Status test counts were recounted (319 in `miruken`, 191 with default features); they had drifted.
+
+### 39. R1–R2: `HandleResult` with Go's stop
+
+- **Request:** TASKS.md R1 (`HandleResult` with Go's handled/stop/error and combinators) and R2 (stop
+  through handler methods, filters and every dispatch loop).
+- **R1.** `HandleResult` is now a struct `{handled, stop, error}` with private fields, the constants
+  `HANDLED`, `HANDLED_AND_STOP`, `NOT_HANDLED`, `NOT_HANDLED_AND_STOP`, the accessors `is_handled`,
+  `is_stop`, `is_error`, `error`, `into_error`, the builders `with_error` (sets stop) and `without_error`,
+  and the combinators `or`, `or_else` (Go's `OrBlock`), `and`, `then`, `then_if`, `otherwise`,
+  `otherwise_if`, `otherwise_handled_if`; Go's `HandleResultBlock` became `FnOnce` closures. Two errors
+  combine into the new `Error::Multiple(Vec<Error>)` (flattened; displayed one per line, like
+  `errors.Join`). `HandleResult::Failed(e)` became `NOT_HANDLED.with_error(e)`, `err()` became `error()`.
+  `PartialEq` compares handled, stop and the error's message (errors aren't `PartialEq`), so tests read
+  like Go's `assert.Equal`. Because of that hand-written `PartialEq`, the constants can't be used as
+  `match` patterns; one test switched from `matches!` to `assert_eq!`.
+- **R2.** `Outcome` gained `Stop(Box<Outcome>)`. `HandleResult::into_outcome` wraps a stopping result's
+  outcome in it (an error still becomes `Err`, so a handled-with-error result loses its handled flag, which
+  no caller sees: an error fails the call either way). Filters pass it through; `Callback::receive`
+  unwraps it, and `dispatch_bindings` turns it into a stopping result. Every loop now checks `is_stop()`
+  instead of `is_failed()`, before handled, as Go does. The routing filter strips the marker before
+  wrapping the response. The `validator` and `garde` adapters return `HANDLED_AND_STOP` on failure, like
+  Go's govalidator and play adapters (log 26 had chosen to keep running other validators).
+- **Decisions.** Go's batch handler passes a handled-and-stopped batch result on to the real handler
+  (`r.Handled() && !r.Stop()`); the port applies the ordinary stop rule to batchers that are handlers,
+  which is what the task's tests ask for. Go's `SingletonErrorHandler` "Panic" case is checked through
+  `post`, since only the api methods turn panics into errors; the single's cell stays empty after the
+  panic, so the third call builds it.
+- **Verification:** `cargo fmt --all --check`, `cargo clippy --workspace --all-features --all-targets -D
+  warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features` and
+  `cargo doc --no-deps -p miruken` (no warnings) all pass; 27 new tests in `tests/results.rs` and one more
+  in each validation adapter test file.
 
 ### Possible next steps
 

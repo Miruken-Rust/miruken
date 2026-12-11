@@ -354,8 +354,8 @@ impl HandlerDescriptor {
     }
 
     /// Offers `cb` to the bindings at `indices` (ascending), each checked with
-    /// [`Binding::matches`], stopping after a failure or, unless greedy, the first
-    /// handled result.
+    /// [`Binding::matches`], stopping after a stopping result (a failure, or an
+    /// [`Outcome::Stop`]) or, unless greedy, the first handled result.
     pub(crate) async fn dispatch_bindings(
         &self,
         indices: impl IntoIterator<Item = usize>,
@@ -365,9 +365,9 @@ impl HandlerDescriptor {
         composer: &Composer,
         globals: &[FilterSpec],
     ) -> HandleResult {
-        let mut result = HandleResult::NotHandled;
+        let mut result = HandleResult::NOT_HANDLED;
         for index in indices {
-            if result.is_failed() || (result.is_handled() && !greedy) {
+            if result.is_stop() || (result.is_handled() && !greedy) {
                 break;
             }
             let Some(binding) = self.bindings.get(index) else {
@@ -381,12 +381,14 @@ impl HandlerDescriptor {
                 .await
             {
                 Ok(outcome) => {
-                    if cb.receive(outcome) {
-                        result = result.or(HandleResult::Handled);
+                    let (outcome, stop) = outcome.into_parts();
+                    result = result.or(HandleResult::from(cb.receive(outcome)));
+                    if stop {
+                        result = result.or(HandleResult::NOT_HANDLED_AND_STOP);
                     }
                 }
                 Err(e) if e.is_soft() => {}
-                Err(e) => result = result.or(HandleResult::Failed(e)),
+                Err(e) => result = result.or(HandleResult::NOT_HANDLED.with_error(e)),
             }
         }
         result

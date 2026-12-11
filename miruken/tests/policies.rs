@@ -207,7 +207,7 @@ impl OrderRules {
         if order.sku.is_empty() {
             violations.0.lock().unwrap().push("sku".into());
         }
-        HandleResult::Handled
+        HandleResult::HANDLED
     }
 
     /// The same message under `handles` is a different binding.

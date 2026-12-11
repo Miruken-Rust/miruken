@@ -134,8 +134,8 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] I1 | Inference: index the registry's bindings by policy and key | — |
 | [x] I2 | Inference: dispatch through resolved handler instances | I1 |
 | [x] I3 | Inference: port Go's inference tests and `Setup::without_inference` | I2 |
-| [ ] R1 | `HandleResult` with Go's handled/stop/error and combinators | — |
-| [ ] R2 | Stop through handler methods, filters and every dispatch loop | R1 |
+| [x] R1 | `HandleResult` with Go's handled/stop/error and combinators | — |
+| [x] R2 | Stop through handler methods, filters and every dispatch loop | R1 |
 | [ ] B1 | Composer layers: `with`, `with_handler`, `with_handlers` | — |
 | [ ] B2 | Call semantics: `best_effort`, `broadcast`, `notify` | B1 |
 | [ ] B3 | Options: `Options` trait, `#[derive(Options)]`, `with_options`, `FromOptions` | B1 |

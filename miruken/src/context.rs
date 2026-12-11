@@ -119,7 +119,7 @@ impl Scope {
 
     /// Offers values stored in this scope and its ancestors (nearest first).
     pub(crate) fn provide_stored(&self, cb: &mut Callback<'_>, greedy: bool) -> HandleResult {
-        let mut result = HandleResult::NotHandled;
+        let mut result = HandleResult::NOT_HANDLED;
         if cb.name_constraint().is_some() {
             return result;
         }
@@ -135,7 +135,7 @@ impl Scope {
                     return result;
                 }
                 if cb.receive(Outcome::Value(instance)) {
-                    result = result.or(HandleResult::Handled);
+                    result = result.or(HandleResult::HANDLED);
                 }
             }
             scope = s.parent.as_deref();

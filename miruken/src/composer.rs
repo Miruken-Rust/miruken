@@ -35,9 +35,9 @@ pub(crate) type HandlerInstance = (Arc<HandlerDescriptor>, Instance);
 ///     async fn handle(&self, cb: &mut Callback<'_>, _greedy: bool, _composer: &Composer) -> HandleResult {
 ///         if cb.input::<Ping>().is_some() {
 ///             cb.respond(Instance::new("pong"));
-///             HandleResult::Handled
+///             HandleResult::HANDLED
 ///         } else {
-///             HandleResult::NotHandled
+///             HandleResult::NOT_HANDLED
 ///         }
 ///     }
 /// }
@@ -133,18 +133,18 @@ impl Composer {
 
     pub async fn handle(&self, cb: &mut Callback<'_>, greedy: bool) -> HandleResult {
         if self.scope.is_ended() {
-            return HandleResult::Failed(Error::ContextEnded {
+            return HandleResult::NOT_HANDLED.with_error(Error::ContextEnded {
                 callback: format!("{cb:?}"),
             });
         }
-        let mut result = HandleResult::NotHandled;
+        let mut result = HandleResult::NOT_HANDLED;
         let provides = cb.policy().is::<Provides>();
         // Batchers that are also handlers see callbacks first (Go's `batchHandler.Handle`).
         if !provides {
             if let Some(handlers) = self.batch.as_ref().map(|b| b.handlers()) {
                 if !handlers.is_empty() {
                     result = self.dispatch_instances(&handlers, cb, greedy).await;
-                    if result.is_failed() || (result.is_handled() && !greedy) {
+                    if result.is_stop() || (result.is_handled() && !greedy) {
                         return result;
                     }
                 }
@@ -154,18 +154,14 @@ impl Composer {
             result = match StashFrame::lookup(self.stash.as_deref(), cb.key()) {
                 // A stash value (Composer::stash) wins; a hidden one also hides the context.
                 Lookup::Found(instance) if cb.name_constraint().is_none() => {
-                    if cb.receive(crate::Outcome::Value(instance)) {
-                        HandleResult::Handled
-                    } else {
-                        HandleResult::NotHandled
-                    }
+                    HandleResult::from(cb.receive(crate::Outcome::Value(instance)))
                 }
-                Lookup::Hidden => HandleResult::NotHandled,
+                Lookup::Hidden => HandleResult::NOT_HANDLED,
                 _ => self.scope.provide_stored(cb, greedy),
             };
             if result.is_handled() {
                 if let Some(single) = self.single_ancestor() {
-                    return HandleResult::Failed(Error::Captive {
+                    return HandleResult::NOT_HANDLED.with_error(Error::Captive {
                         dependency: cb.key().to_string(),
                         single: single.to_string(),
                         stored: true,
@@ -182,7 +178,7 @@ impl Composer {
             let r = self.dispatch_instances(&added, cb, greedy).await;
             if provides && r.is_handled() {
                 if let Some(single) = self.single_ancestor() {
-                    return HandleResult::Failed(Error::Captive {
+                    return HandleResult::NOT_HANDLED.with_error(Error::Captive {
                         dependency: cb.key().to_string(),
                         single: single.to_string(),
                         stored: true,
@@ -190,7 +186,7 @@ impl Composer {
                 }
             }
             result = result.or(r);
-            if result.is_failed() || (result.is_handled() && !greedy) {
+            if result.is_stop() || (result.is_handled() && !greedy) {
                 return result;
             }
         }
@@ -204,9 +200,9 @@ impl Composer {
         cb: &mut Callback<'_>,
         greedy: bool,
     ) -> HandleResult {
-        let mut result = HandleResult::NotHandled;
+        let mut result = HandleResult::NOT_HANDLED;
         for (descriptor, instance) in handlers {
-            if result.is_failed() || (result.is_handled() && !greedy) {
+            if result.is_stop() || (result.is_handled() && !greedy) {
                 break;
             }
             let source = Source::Instance(instance.clone());
@@ -344,7 +340,7 @@ impl Composer {
             cb = cb.named(name);
         }
         let result = self.handle(&mut cb, many).await;
-        if let Some(e) = result.err() {
+        if let Some(e) = result.error() {
             return Err(e.clone());
         }
         Ok(cb.into_results())
@@ -375,7 +371,7 @@ impl Composer {
         greedy: bool,
     ) -> Result<Vec<Instance>, Error> {
         let result = self.handle(&mut cb, greedy).await;
-        if let Some(e) = result.err() {
+        if let Some(e) = result.error() {
             return Err(e.clone());
         }
         if !result.is_handled() {
@@ -637,7 +633,7 @@ impl<P: Policy> PolicyCall<'_, P> {
             cb = cb.many();
         }
         let result = self.composer.handle(&mut cb, many).await;
-        if let Some(e) = result.err() {
+        if let Some(e) = result.error() {
             return Err(e.clone());
         }
         cb.into_results()
