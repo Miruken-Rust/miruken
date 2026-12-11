@@ -273,41 +273,38 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 
 ## Summary of gaps
 
-The gaps with real behaviour behind them, in rough order of impact:
+The target is a 100% port: every ⚠️ and ❌ row above is scheduled in `TASKS.md` (section **Toward a 100%
+port**), written as idiomatic Rust. Once a task lands, update its rows here.
 
-1. **Context graph and axes.** These Go features aren't ported:
-   - `TraversingAxis`, `HandleAxis`, the `Axis` builder
-   - `Children`/`Root`, traversals
-   - observers, `Unwind`, end reasons and `State`
+| Gap | Tasks |
+|---|---|
+| `HandleResult` stop (`HandledAndStop`, `NotHandledAndStop`) and combinators | R1, R2 |
+| Builders: `BuildUp`, `With`, `AddHandlers` per call, `MutableHandlers` | B1, B6 |
+| Call semantics: `BestEffort`, `Broadcast`, `Notify` | B2 |
+| Options: `Options`, `GetOptions`, `MergeOptions`, `FromOptions`; moving the stand-ins onto it | B3, B4 |
+| Per-call filters, `FilterOptions`, `FilterFunc`/`Reentrant` | B5 |
+| `HandleContext` and `CallbackArg` in handlers; public callbacks; binding metadata | D1, D2, D3 |
+| General constraints (`Metadata`, `Qualifier`, custom), `provides.For`/`ForGraph`, authorization constraints | K1, K2, K3 |
+| Variance and implied resolution (declared once, since Rust can't discover assignability) | A1, A2 |
+| `RequestAll`, `maps.All`, map formats (direction, params, rules), `maps.Into` | Q1, Q2, Q3, Q4 |
+| `creates` by string key, `GoPolymorphism` type names, `Scheduler.New` | Q5 |
+| Context state, reasons, `Unwind`, `Children`/`Root`, observers | X1, X2 |
+| Graph traversal, axes, `HandleAxis`, `Axis(..)` | X3, X4 |
+| `Contextual`, deterministic disposal (`Disposable`) | X5, X6 |
+| Rooted and `Lazy` captive checks; custom lifestyles, `ErrScopeInactiveContext` | Y1, Y2 |
+| Filter stages, `FilteredScope`, `PipeComposer`, `Abort`/`Fail` | F1 |
+| `effect.Async`/`Group`/`Ensure`; batch completion results, `RouteReply` | E1, E2 |
+| Fallible features, `FeatureFunc`, `FeatureSet`, `DependsOn`, `Tag`, `AfterInstall`, `Bootstrap`, `ExcludeSpecs`, observers | U1, U2, U3, U4 |
+| Keyed stash, `Timespan` | N1, N2 |
+| Per-handler logger and verbosity | L3 |
+| `principal.Parse`, principals in metadata | S10 |
+| `SetValidationOutcome`, `OpenValidator`/`ValidateMe` | V3 |
+| `ListenAndServe`/`Config`, `H`/`M`/`Use`, `Accept` negotiation and multipart, OpenAPI from bindings, `servers`, OAuth, bundled UI | W1, W2, W3, W4 |
+| Remaining Go test cases | N3, T1, T2, then T3 reconciles this map |
 
-   Dispatch is fixed to self → ancestors.
-2. **Builders and options.** These aren't ported:
-   - `BuildUp`, `With`, `Options`/`FromOptions`
-   - per-call filters (`UseFilters`/`RemoveFilters`)
-   - `Pipe`/`PipeAwait`
-   - `BestEffort`/`Notify` semantics
-   - `Reentrant`, `SuppressDispatch`
-
-   Stored context values and stash entries are the workaround.
-3. **Variance and implied resolution.** Matching is exact. Interface covariance and contravariance must be declared (`implements(dyn Trait)`).
-4. **Setup lifecycle.** These aren't ported:
-   - `Bootstrap` startup and shutdown hooks, and `ContextAsync`
-   - `DependsOn` graph ordering, `FeatureSet`, `Tag` dedup
-   - `AfterInstall`, `ExcludeSpecs`
-5. **Maps directions.** `maps.From`, `maps.Into` (map into an existing target), `maps.All` and format params aren't ported.
-6. **Smaller items:**
-   - `RequestAll`
-   - custom lifestyles
-   - general constraints (metadata and qualifiers)
-   - keyed stash entries
-   - `Timespan`
-   - `effect.Async`/`Group`
-   - `ListenAndServe`
-   - `Accept` negotiation and multipart bodies over http
-   - OpenAPI OAuth and `servers`
-
-These aren't needed in Rust (➖):
-- promises and `either` (async and `Result`)
-- reflection-based parsers and observers (the macros)
-- `Trampoline`, `Composition`, `Resolves` (internal plumbing replaced by the registry)
+Out of scope, because Rust can't express it or makes it moot (➖):
+- promises and `either` (native `async` and `Result`)
+- runtime reflection helpers (`runtime_test.go`, `internal/*`), `BindingParser`/`HandlerInfoFactory` (the macro parses bindings at compile time; U4 ports the observers)
+- `Trampoline`, `Composition`, the `Resolves` callback (plumbing; B1–B6 and the inference registry give the behaviour)
 - `cmd/miruken` code generation (`discover`)
+- nil slices encoded as `null` (Rust has no nil `Vec`; use `Option<Vec<T>>`)

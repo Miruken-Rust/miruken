@@ -134,6 +134,55 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] I1 | Inference: index the registry's bindings by policy and key | — |
 | [x] I2 | Inference: dispatch through resolved handler instances | I1 |
 | [x] I3 | Inference: port Go's inference tests and `Setup::without_inference` | I2 |
+| [ ] R1 | `HandleResult` with Go's handled/stop/error and combinators | — |
+| [ ] R2 | Stop through handler methods, filters and every dispatch loop | R1 |
+| [ ] B1 | Composer layers: `with`, `with_handler`, `with_handlers` | — |
+| [ ] B2 | Call semantics: `best_effort`, `broadcast`, `notify` | B1 |
+| [ ] B3 | Options: `Options` trait, `#[derive(Options)]`, `with_options`, `FromOptions` | B1 |
+| [ ] B4 | Move the stand-ins onto options | B3 |
+| [ ] B5 | Per-call filters, filter options and `Reentrant` | B1, B3 |
+| [ ] B6 | Mutable handler lists | B1 |
+| [ ] D1 | A `HandleContext` parameter | — |
+| [ ] D2 | Public callbacks and results | — |
+| [ ] D3 | Binding metadata | — |
+| [ ] K1 | The `Constraint` trait, metadata constraints and qualifiers | B1 |
+| [ ] K2 | Contextual providers: `provides.For` and `ForGraph` | K1 |
+| [ ] K3 | Constraints on authorization | K1 |
+| [ ] A1 | Declared assignability (contravariance, covariance) | — |
+| [ ] A2 | Implied resolution for declared traits | A1 |
+| [ ] Q1 | Greedy requests: `request_all`, `map_all` | — |
+| [ ] Q2 | Map formats: direction, params and rules | — |
+| [ ] Q3 | Map into an existing target | — |
+| [ ] Q4 | Port the remaining `maps` tests | Q1, Q2, Q3 |
+| [ ] Q5 | `creates` by string key and Go's type-name polymorphism | — |
+| [ ] X1 | Context state, end reasons, unwind, children and root | — |
+| [ ] X2 | Context observers | X1 |
+| [ ] X3 | Graph traversal | — |
+| [ ] X4 | Dispatch along an axis | X3, B1 |
+| [ ] X5 | Contextual objects | X2 |
+| [ ] X6 | Deterministic disposal | X1 |
+| [ ] Y1 | Captive checks Go has and the port lacks | — |
+| [ ] Y2 | Custom lifestyles | — |
+| [ ] F1 | Filter stages, filtered scopes and `Next` helpers | — |
+| [ ] E1 | `effect::Async`, `effect::Group`, `effect::ensure` | — |
+| [ ] E2 | Batch completion results and `RouteReply` | — |
+| [ ] U1 | Fallible features, feature closures and feature sets | — |
+| [ ] U2 | Feature dependencies, install-once and overrides | U1 |
+| [ ] U3 | After-install hooks and bootstrap | U1 |
+| [ ] U4 | Excluding specs and observing bindings | — |
+| [ ] N1 | Stash entries keyed by name | — |
+| [ ] N2 | `Timespan` | — |
+| [ ] N3 | Port the remaining `api` and json tests | E2, N1, Q5 |
+| [ ] L3 | `logs`: per-handler logger and verbosity | D3 |
+| [ ] S10 | `security`: principal parsing and principal metadata | D3 |
+| [ ] V3 | Validation: outcome on the source, self-validating types | A1 |
+| [ ] W1 | HTTP: `serve(ctx, config)` | — |
+| [ ] W2 | HTTP handlers and middleware resolved through miruken | — |
+| [ ] W3 | HTTP content negotiation, `api::Content` and multipart | Q2 |
+| [ ] W4 | OpenAPI from bindings, servers, OAuth, bundled UI | U4 |
+| [ ] T1 | Port the remaining core tests | R2, B6, D3, K2, A2, Q4, X6, Y2, F1, E2, U4 |
+| [ ] T2 | Port the remaining package tests | N3, L3, S10, V3, W2, W3, W4, U2, U3 |
+| [ ] T3 | Reconcile the feature map | T1, T2 |
 
 ---
 
@@ -1120,6 +1169,946 @@ stay direct.
 
 ---
 
+## Toward a 100% port
+
+The goal is a **complete port of miruken-go**: every feature, concept and behaviour, unless Rust can't
+express it. `GO_FEATURE_MAP.md` lists every Go package against the port. The groups below close each ⚠️ and
+❌ row there. When a task is done, update its rows in `GO_FEATURE_MAP.md` as well as the README.
+
+**Idiomatic Rust first.** Port the *behaviour*, not the Go shapes:
+- methods on `Composer`/`Context`/`Setup` instead of free functions that take a handler;
+- `async fn` instead of promises, `Result` instead of `(value, error)`;
+- builders returning `Self` (`#[must_use]`);
+- traits plus `#[handler]`/derive macros instead of reflection and struct tags;
+- `Option<T>` instead of nil;
+- RAII guards instead of `Dispose` callbacks where the lifetime is lexical.
+
+When the Go API and idiomatic Rust differ, keep the Rust shape and record the mapping in README →
+Differences and in the feature map's Rust column.
+
+**Out of scope** (Rust can't or doesn't need it; record each in the feature map as ➖):
+- runtime reflection helpers (`runtime_test.go`, `internal/*`);
+- `promise` and `either` (native `async` and `Result`);
+- Go's nil-slice-vs-empty-slice json distinction (use `Option<Vec<T>>`);
+- `BindingParser` / `HandlerInfoFactory` (the macro parses bindings at compile time; U4 ports the observer
+  part);
+- `Trampoline` and `Composition` (plumbing whose behaviour B1–B6 cover).
+
+---
+
+## R — Handle results: stop (Go `result.go`)
+
+Go's `HandleResult` is `{handled, stop, err}`. Every dispatch loop stops when
+`result.stop || (result.handled && !greedy)`, and `WithError` always sets `stop`. So a handler can:
+- **stop** a greedy dispatch after itself (`HandledAndStop`);
+- **veto** a call without handling it (`NotHandledAndStop`).
+
+The port's `HandleResult` (`miruken/src/error.rs`) is an enum `Handled | NotHandled | Failed(Error)`. It
+has no stop flag, and a failure loses whether anything was handled.
+
+### R1. `HandleResult` with Go's handled/stop/error and combinators
+
+- **Goal:** `HandleResult` carries handled, stop and an optional error, and combines exactly like Go's.
+- **Read first:**
+  - Go: `result.go`, `test/result_test.go`.
+  - Rust: `miruken/src/error.rs` (`HandleResult`), every `HandleResult::` use (`grep -rn HandleResult miruken
+    miruken-http`).
+- **Design:**
+  - A struct with private fields and `const`s: `HandleResult::HANDLED`, `HANDLED_AND_STOP`, `NOT_HANDLED`,
+    `NOT_HANDLED_AND_STOP`.
+  - Accessors: `is_handled()`, `is_stop()`, `error() -> Option<&Error>`.
+  - Builders: `with_error(e)` (sets stop, as Go does) and `without_error()`.
+  - Combinators: `or`, `and`, `then(|| ..)`, `then_if`, `otherwise(|| ..)`, `otherwise_if`,
+    `otherwise_handled_if` (closures for Go's `HandleResultBlock`).
+  - Several errors combine like Go's `combineErrors`. Add an `Error::Multiple(Vec<Error>)` variant if
+    there is none.
+  - Keep `into_outcome` for handler methods returning `HandleResult` (R2 extends it).
+  - Update every call site and the raw `Handler` docs. `HandleResult::Failed(e)` becomes
+    `NOT_HANDLED.with_error(e)`.
+- **Tests:** port `result_test.go` (every `Or`/`And` table, `TestHandleResultErrors`) into a new
+  `miruken/tests/results.rs`.
+- **README:** Guide → Hand-written handlers (the new result API), Differences (drop the `HandleResult`
+  row if it now matches), Internals → Values, keys and outcomes, the Tests table, and a log entry.
+
+### R2. Stop through handler methods, filters and every dispatch loop
+
+- **Depends on:** R1.
+- **Goal:** a handler method returning `HandleResult::HANDLED_AND_STOP` or `NOT_HANDLED_AND_STOP` stops
+  dispatch everywhere Go's does, including through filters.
+- **Read first:**
+  - Go: `describe.go` (`Dispatch`: `result.stop || (result.handled && !greedy)`), `provides.go`,
+    `build.go`, `context/context.go` (`Handle`), `callback.go` (`AddResult`, `res.stop`), `batch.go`
+    (`Handle`), `validates/go/validator.go` and `validates/play/validator.go` (`HandledAndStop`).
+  - Rust: `HandleResult::into_outcome`, `Outcome` (`miruken/src/callback.rs`), `Callback::receive`,
+    `HandlerDescriptor::dispatch_bindings` (`binding.rs`), `Registry::dispatch_type`/`infer`/`handle`
+    (`setup.rs`), `Composer::handle`/`dispatch_instances` (`composer.rs`), `Scope::provide_stored`
+    (`context.rs`), and the validator adapters.
+- **Steps:**
+  1. Let an `Outcome` carry stop: add `Outcome::Stop(Box<Outcome>)`. Filters pass it through untouched.
+     `Callback::receive` unwraps it, and `dispatch_bindings` turns it into a stopping result.
+  2. Change every loop's `is_failed()` check to `is_stop()`. Keep Go's order: stop is checked before
+     handled.
+  3. Make the `validator` and `garde` adapters return `HANDLED_AND_STOP`, as Go's adapters do.
+- **Tests:**
+  - A greedy `command_all` whose first handler returns `HANDLED_AND_STOP`: later handlers don't run.
+  - `NOT_HANDLED_AND_STOP` vetoes a non-greedy `command`: `NotHandled`, and the next handler isn't
+    tried.
+  - The same results through a filter, through inference (a type entry), through a context-added
+    handler and through a batcher handler.
+  - Port `handles_test.go` "NotHandled With Error", and `filter_test.go` `SingletonErrorHandler` "Error"
+    and "Panic" (the result is `NOT_HANDLED_AND_STOP` plus the error).
+- **README:** Guide → Handlers and policies (returning `HandleResult`), Internals → How a callback is
+  handled (the stop rule), the Tests table, and a log entry.
+
+---
+
+## B — Builders, options and call semantics (Go `build.go`, `provider.go`, `options.go`, `semantics.go`)
+
+Go decorates a handler per call: `miruken.BuildUp(h, builders...)` wraps it with values (`With`), extra
+handlers (`AddHandlers`), options (`Options`), semantics (`BestEffort`, `Broadcast`, `Notify`), filters
+(`UseFilters`, `DisableFilters`), constraints and an axis.
+
+The port has none of this. Stored context values and the stash stand in.
+
+**Shared design for B1–B6.** `Composer` is cheap to clone and already carries a stash chain and global
+filters. Add a persistent linked list of **layers** (`Arc<Layer>`), consulted before the context in
+`Composer::handle`. Each builder method returns a new `Composer` with one more layer:
+
+```rust
+ctx.with(value).best_effort().with_options(HttpOptions { .. }).command(&cmd).await
+```
+
+The context and its scopes stay untouched. A layer lives only as long as the returned composer.
+
+### B1. Composer layers: `with`, `with_handler`, `with_handlers`
+
+- **Goal:** Go's `BuildUp`, `With(values...)`/`NewProvider` and `AddHandlers` as composer layers.
+- **Read first:**
+  - Go: `build.go` (`BuildUp`, `withHandler`, `withHandlers`, `ComposeBuilders`, `PipeBuilders`),
+    `provider.go`.
+  - Rust: `miruken/src/composer.rs` (`Composer` fields, `handle`, `StashFrame` as a model for a chain),
+    `miruken/src/api/stash.rs`.
+- **Steps:**
+  1. Add a `Layer` enum (values, handler instances) and a `layers` chain on `Composer`.
+     - `with(value)` provides a value for its type, like a stored context value but only for this
+       composer.
+     - `with_handler(h)` / `with_handlers(..)` dispatch to `#[handler]` instances first.
+  2. In `handle`, offer the callback to the layers (innermost first) before the stash, batch and
+     context. Use the same stop rules, and R2's once it lands.
+  3. Layers must survive into nested calls made by handlers. The composer passed to a handler is a
+     clone of the caller's.
+- **Tests** (new `miruken/tests/builders.rs`):
+  - `with` overrides a stored value and doesn't leak to the context;
+  - `with_handler` answers before registered handlers, and a later `with_handler` comes before an
+    earlier one;
+  - a nested call made by a handler still sees the layer;
+  - a `single` resolved through a layer value is rejected as captive, as a stored value would be.
+- **README:** Guide (new "Per-call builders" section), Differences (replace the `BuildUp` rows),
+  Internals → Composer state, the Tests table, and a log entry.
+
+### B2. Call semantics: `best_effort`, `broadcast`, `notify`
+
+- **Depends on:** B1.
+- **Goal:** Go's `CallWith(SemanticBroadcast | SemanticBestEffort)` and the `Broadcast`, `BestEffort`
+  and `Notify` builders.
+- **Read first:** Go: `semantics.go`, and the uses of `BestEffort`/`Broadcast`/`Notify` in the Go tests
+  and in `api` (`grep -rn "BestEffort\|Broadcast\|Notify" --include=*.go`).
+- **Steps:**
+  - `Composer::broadcast()` makes every call greedy.
+  - `best_effort()` turns `NotHandled` into `Ok`, for commands only, as in Go.
+  - `notify()` is both.
+  - Semantics merge like Go's `MergeInto`: an inner layer's explicit setting wins.
+  - `publish` in `api` should use `notify()` rather than its own logic.
+- **Tests:** each semantic on `command`; `request` still fails when nothing answers under
+  `best_effort` (Go's behaviour); merging two layers; publish unchanged.
+- **README:** Guide, Differences (the `CanInfer` row: semantics now exist, so decide and document whether
+  inference skips them as Go's `CanInfer` does), the Tests table, and a log entry.
+
+### B3. Options: the `Options` trait, `#[derive(Options)]`, `with_options`, `FromOptions`
+
+- **Depends on:** B1.
+- **Goal:** Go's options system. These are struct values merged from inner to outer layers, then read by
+  handlers and injected with `FromOptions`.
+- **Read first:**
+  - Go: `options.go` (`Option[T]`, `Options`, `GetOptions`, `MergeOptions`, `FromOptions`,
+    `optionMerger`), `test/options_test.go`.
+  - Rust: `miruken/src/dependency.rs` (`Resolver`, `Dependency`), `miruken-macros/src/lib.rs`.
+- **Design:**
+  - `trait Options: Clone + Default + Send + Sync + 'static { fn merge(&mut self, from: &Self); }`.
+  - `#[derive(Options)]` (in `miruken-macros`) implements `merge` field by field: an `Option<T>` field is
+    filled if unset, and a `Vec` field appends (Go's "AppendsSlice"). Go's `Option[T]` becomes plain
+    `Option<T>`.
+  - `Composer::with_options(o)` adds a layer.
+  - `Composer::options::<T>() -> Option<T>` merges every layer's `T`, innermost first.
+  - A parameter type `FromOptions<T>` (derefs to `T`, `Option<FromOptions<T>>` when optional) injects
+    the merged options.
+- **Tests:** port `options_test.go` (Inline, InlineWithOptionsPtr, Creates, MergesInline, MergesCreate,
+  Combines, AppendsSlice, NoMatch, NoMatchCreate, FromOptions, Errors, Nil Options, Not Struct Options).
+  Map the reflection-only cases to their compile-time equivalents, or say in a comment why they don't
+  apply.
+- **README:** Guide (Options), Differences (remove the "no `BuildUp(Options)`" rows), the Tests table, and
+  a log entry.
+
+### B4. Move the stand-ins onto options
+
+- **Depends on:** B3.
+- **Goal:** the places that worked around the missing options system use it, as Go does.
+- **Read first:** README → Differences rows mentioning `BuildUp(Options)`: `HttpOptions`
+  (`miruken-http/src/client.rs`), `AuthorizeOptions` (`miruken/src/security/authorizes.rs`), login
+  `ModuleOptions` (`miruken/src/security/login.rs`).
+- **Steps:**
+  1. Make each an `Options` type, read through `options::<T>()`, and keep reading a stored context value
+     as a fallback for one release (document it).
+  2. Pass login module options with `with_options` rather than the stash.
+  3. Add `Setup::with(value)` and `Setup::with_options(o)`, applied as root layers (Go's builder
+     `With`/`Options`/`Builders`).
+- **Tests:** the existing http, authorize and login tests pass both ways; new cases set the options per
+  call.
+- **README:** Differences, Guide (http, security), and a log entry.
+
+### B5. Per-call filters, filter options and `Reentrant`
+
+- **Depends on:** B1, B3.
+- **Goal:**
+  - Go's `UseFilters`/`ProvideFilters` add filters for one call.
+  - `DisableFilters`/`EnableFilters` (`FilterOptions.SkipFilters`) turn filters off for one call.
+  - `Reentrant(FilterFunc)` and `FilterFunc` wrap a call in a closure.
+- **Read first:**
+  - Go: `filter.go` (`FilterOptions`, `UseFilters`, `ProvideFilters`, `DisableFilters`, `EnableFilters`),
+    `build.go` (`FilterFunc`, `Reentrant`, `filterHandler`).
+  - Rust: `miruken/src/filter.rs`, `Composer::with_filters`.
+- **Steps:**
+  - `Composer::use_filters([spec, ..])` adds filters to every binding for calls through it.
+  - `skip_filters()` / `enable_filters()` override `required`, as Go's options do.
+  - `Composer::intercept(|cb, composer, proceed| async { .. })` is Go's `FilterFunc`. `Reentrant` lets
+    nested calls through the interceptor again.
+- **Tests:** a per-call filter runs once per binding; `skip_filters` skips non-required filters only if
+  Go does (check `filter_test.go` "SkipFilters"); `intercept` sees every callback and can short-circuit.
+- **README:** Guide → Filters, the Tests table, and a log entry.
+
+### B6. Mutable handler lists
+
+- **Depends on:** B1.
+- **Goal:** Go's `MutableHandlers` (`ResetHandlers`, `AppendHandlers`, `InsertHandlers`,
+  `RemoveHandlers`) and handlers removed from a context.
+- **Read first:**
+  - Go: `build.go` (`MutableHandlers`, `SuppressDispatch`), `context/context.go` (`AddHandlers`).
+  - Rust: `Context::add_handler`, `Scope::handlers` (`context.rs`).
+- **Steps:**
+  - A `HandlerList` type (`Clone`, shared, interior mutability) with `append`, `insert(index, ..)`,
+    `remove::<T>()`, `reset`. It is usable as a layer (`Composer::with_handler_list(list)`) and as a
+    context's own list: `Context::insert_handler`, `remove_handler::<T>()`.
+  - `SuppressDispatch` (a handler that isn't dispatched to as a plain instance) needs no port if layers
+    never self-dispatch. Say so in the feature map.
+- **Tests:** append, insert at the front, remove and reset, each visible on the next call; removing a
+  context handler hides it from child contexts too.
+- **README:** Guide → Lifestyles and contexts, the Tests table, and a log entry.
+
+---
+
+## D — What a handler can see (Go `HandleContext`, `CallbackArg`, binding metadata)
+
+### D1. A `HandleContext` parameter
+
+- **Goal:** Go handler methods may take `ctx miruken.HandleContext` (callback, binding, greedy,
+  composer). Give Rust handlers the same.
+- **Read first:**
+  - Go: `handler.go` (`HandleContext`), `arg.go` (`CallbackArg`), uses in `api/route.go` and
+    `api/poly.go`.
+  - Rust: `miruken-macros/src/lib.rs` (parameter classification: `Composer`, `Context`, `&Key`, `&T`
+    attachment), `Invocation` (`binding.rs`).
+- **Design:** a parameter `ctx: &HandleContext` exposing:
+  - `key()`, `policy()`, `greedy()`;
+  - `binding()` (key, kind, metadata);
+  - `composer()`;
+  - `callback()`, a read-only view of the callback (input, many, named, groups).
+
+  Recognize it in the macro like `Composer`.
+- **Steps:** add the type, recognize it in the macro, and replace the http router's private greedy
+  filter with it (README → Differences "handler methods can't see `greedy`").
+- **Tests:** a handler reading `greedy()` under `command` and `command_all`; a provider reading the
+  requested key; an open provider reading `binding()`.
+- **README:** Guide → Dependency injection, Differences, the Tests table, and a log entry.
+
+### D2. Public callbacks and results
+
+- **Goal:** Go lets you build and send any callback and read its results (`Callback.Result`,
+  `ReceiveResult`, many vs single, async results).
+- **Read first:**
+  - Go: `callback.go`, `test/callback_test.go`.
+  - Rust: `miruken/src/callback.rs`, `Composer::handle`.
+- **Steps:**
+  1. Make a builder public: `Callback::builder(PolicyRef::of::<P>(), key).input(&v).many().named(..)`.
+  2. Add `results()` / `result::<T>()` accessors.
+  3. Document `Composer::handle(&mut cb, greedy)` as the low-level entry point.
+- **Tests:** port `callback_test.go` (#Result single and multiple, async, #ReceiveResult).
+- **README:** Guide → Hand-written handlers, the Tests table, and a log entry.
+
+### D3. Binding metadata
+
+- **Goal:** Go bindings carry metadata from struct tags. For example, `authorizes.Required` reads the
+  required principals from the binding. Port it as `#[meta(expr)]` on methods.
+- **Read first:**
+  - Go: `bind.go` (`Metadata`), `security/authorizes/` (`Required` reading binding metadata),
+    `security/principal` (`InitWithTag`).
+  - Rust: `#[meta]` on parameters (`miruken-macros`), `Binding`, `Required` (`authorizes.rs`).
+- **Steps:**
+  1. `#[meta(expr)]` on a method or on `#[handler(meta(..))]` stores values on the `Binding`.
+     `Binding::metadata::<M>() -> Option<&M>` reads them, and filters get the binding through `Next` or
+     D1's `HandleContext`.
+  2. `Required` reads principals from the binding's metadata when the filter instance has none
+     (`#[meta(Requires::roles(["admin"]))]`).
+- **Tests:** metadata on a method and on the handler; `Required` driven by metadata.
+- **README:** Guide (Filters, Security), Differences (`authorizes.Required` row), and a log entry.
+
+---
+
+## K — Constraints (Go `constraint.go`, `constraint/`, `provides/for.go`)
+
+The port has two hard-coded constraints: `named` (required by the callback) and `group` (required by the
+binding).
+
+### K1. The `Constraint` trait, metadata constraints and qualifiers
+
+- **Depends on:** B1.
+- **Goal:** Go's general constraints: `Named`, `Metadata` (key/values), `Qualifier[T]`, custom
+  constraints. They apply to bindings and to callbacks, are required or implied, and decide
+  `Satisfies`.
+- **Read first:**
+  - Go: `constraint.go`, `constraint/helper.go`, `test/constraint_test.go`.
+  - Rust: `Callback::name_constraint`/`groups`, `Binding::matches`, the macro options `named` and
+    `group`.
+- **Design:**
+  - `trait Constraint: Debug + Send + Sync + 'static { fn required(&self) -> bool; fn implied(&self) ->
+    bool; fn satisfies(&self, required: Option<&dyn Constraint>, ctx: &HandleContext) -> bool; }`.
+  - Built-ins: `Named`, `Metadata` (a `BTreeMap<String, String>`), and `Qualifier<Q>` (a zero-sized
+    marker type: `#[provides(qualifier = Fast)]`).
+  - Bindings declare them with `#[provides(named = "..", meta(k = "v"), qualifier = Q)]`.
+  - Callbacks require them with `Composer::with_constraint(c)` (a layer, B1) or a parameter attribute
+    `#[constraint(..)]`.
+  - Reimplement `named` and `group` on top.
+- **Tests:** port `constraint_test.go` (No Constraints, Named Resolve/ResolveAll/Inject, Metadata
+  Resolve/ResolveAll/Inject, Qualifier).
+- **README:** Guide, Differences (remove "Constraints in general"), the Tests table, and a log entry.
+
+### K2. Contextual providers: `provides.For` and `ForGraph`
+
+- **Depends on:** K1.
+- **Goal:** a provider that applies only when the dependency is requested for a given parent type
+  (`For[T]`), or anywhere above it in the resolution chain (`ForGraph[T]`).
+- **Read first:**
+  - Go: `provides/for.go`, `provides/test/for_test.go`.
+  - Rust: the composer's frame stack (`Composer::push`, `Frame`), `provides_guard`.
+- **Steps:**
+  - `#[provides(for_type = Parent)]` and `#[provides(for_graph = Parent)]` become constraints that check
+    the frames: the immediate dependent, or any ancestor.
+  - Rust has no assignability, so "parent type" means the frame's key, or a trait the parent declares
+    with `implements`.
+- **Tests:** port `for_test.go` (Default, Constructor, Method, Interface, Hierarchy).
+- **README:** Guide → Dependency injection, the Tests table, and a log entry.
+
+### K3. Constraints on authorization
+
+- **Depends on:** K1.
+- **Goal:** Go's `authorizes.Access(h, action, constraints...)`.
+- **Read first:**
+  - Go: `security/authorizes/` (`Access`), `security/authorizes/test/authorizes_test.go`.
+  - Rust: `Composer::authorize`/`authorize_with`.
+- **Steps:** `ctx.with_constraint(..).authorize(&action)`, plus `#[policy(Authorizes, named = "fast")]`
+  bindings.
+- **Tests:** the Go constraint cases in `authorizes_test.go`.
+- **README:** Differences (remove the row), and a log entry.
+
+---
+
+## A — Variance (Go `covar.go`, `contravar.go`, `bivar.go`)
+
+Go matches keys by assignability. A handler for an interface receives every message that implements it
+(contravariance), a request for an interface finds every provider of an implementing type (covariance),
+and an instance answers for its interfaces (implied resolution). The port matches keys exactly.
+
+Rust can't test "does type X implement trait Y" at runtime. It **can** when the relationship is
+declared once.
+
+### A1. Declared assignability
+
+- **Goal:** contravariant and covariant matching for declared relationships.
+- **Read first:**
+  - Go: `covar.go`, `contravar.go`, `bivar.go` (`MatchesKey`), the Contravariant and Covariant cases in
+    `test/handles_test.go`, `test/provides_test.go` and `context/test/context_test.go` (Infer Handles
+    Contravariant, Build Covariant).
+  - Rust: `Key::accepts` (`key.rs`), `implements(dyn Trait)` (`binding.rs`, macro), `Poly<dyn Trait>`
+    registration (`api/json.rs`, `Feature::implements`).
+- **Design:**
+  - A registry of upcasts, `Setup::assignable::<Concrete, dyn Trait>(|c| c as Arc<dyn Trait>)`. Also add
+    a shorter `#[handler(implements(dyn Trait))]`, which already exists for providers. Reuse it for
+    messages with a derive: `#[derive(Message)] #[message(implements(dyn Event))]`.
+  - `Key::accepts` consults the registry:
+    - a `#[handles] fn f(e: &dyn Event)` binding accepts a `Created` command whose type declares
+      `dyn Event`, and the generated code upcasts the input;
+    - a `resolve::<dyn Event>()` request finds providers of declared implementors, which already works
+      through `implements`.
+- **Tests:** a trait-object handler receiving two concrete message types; `command_all` reaching both a
+  concrete and a trait handler in registration order; the Go contravariant cases rewritten with declared
+  traits.
+- **README:** Guide, Differences (the implicit-interfaces row now says "declare once"), the Tests table,
+  and a log entry.
+
+### A2. Implied resolution for declared traits
+
+- **Depends on:** A1.
+- **Goal:** an instance registered with `Setup::instance`, stored in a context or put in a layer answers
+  `resolve::<dyn Trait>()` for its declared traits, as Go's implied resolution does. `Explicit` (already
+  internal) still suppresses it.
+- **Read first:**
+  - Go: `provides.go` (`Explicit`, implied).
+  - Rust: `BindingKind::Constructor` handling in `invoke`, `Scope::provide_stored`.
+- **Tests:** stored values and instances resolved through a declared trait; inference still uses
+  `explicit`.
+- **README:** Differences (the `provides.Explicit` row), and a log entry.
+
+---
+
+## Q — Policy gaps: `handles`, `maps`, `creates`
+
+### Q1. Greedy requests: `request_all`, `map_all`
+
+- **Goal:** Go's `handles.RequestAll[T]` / `ExecuteAll` and `maps.All[T]`: a greedy call that collects
+  every handler's result.
+- **Read first:**
+  - Go: `handles/it.go`, `handles.go` (`ExecuteAll`), `maps/it.go` (`All`).
+  - Rust: `Composer::request`, `PolicyCall::request` (`composer.rs`), `Callback::many`.
+- **Steps:** `Composer::request_all::<R>(&req) -> Result<Vec<R>, Error>`, `PolicyCall::request_all`, and
+  `Composer::map_all::<R>(&v)`.
+- **Tests:** two handlers answering one request; none (an empty `Vec`, as in Go); the maps "All" case
+  from `maps/test/maps_test.go`.
+- **README:** Guide, the cheat sheet, the Tests table, and a log entry.
+
+### Q2. Map formats: direction, params and rules
+
+- **Goal:** Go's `maps.Format`: To and From directions, params, and match rules (Equals, StartsWith,
+  EndsWith, Pattern, All).
+- **Read first:**
+  - Go: `maps/format.go`, `maps/test/maps_test.go` ("Format": StartsWith, EndsWith, Pattern).
+  - Rust: `Maps` (`policy.rs`), `Composer::map_to`, `#[maps(key = "..")]`.
+- **Design:**
+  - A `Format` type (name, direction, rule, params). Bindings declare `#[maps(to = "application/*")]`
+    and `#[maps(from = "application/json")]`; `*` gives StartsWith/EndsWith, `/re/` a pattern, and `*`
+    alone All.
+  - `Composer::map_to(&v, Format::to("x").param("k", "v"))` and `map_from::<R>(&bytes, "x")`.
+  - `Key` gains a format part, or `Format` becomes a constraint (K1). Decide which, and record why.
+- **Tests:** the Go Format cases.
+- **README:** Guide → Custom policies, `Maps`, `Creates`; the Tests table; a log entry.
+
+### Q3. Map into an existing target
+
+- **Goal:** Go's `maps.Into[T](h, source, &target)`.
+- **Read first:** Go: `maps/it.go` (`Into`), `maps/test/maps_test.go` (Into, IntoPtr).
+- **Design:**
+  - `Composer::map_into(&src, &mut target)`. The callback carries the target as a one-shot
+    `&mut dyn Any` (behind a `Mutex<Option<..>>` in the callback, taken by the first binding).
+  - A binding declares it with a `&mut T` parameter: `#[maps] fn f(src: &A, into: &mut B)`.
+  - Document that only one binding can fill the target.
+- **Tests:** the Go Into cases.
+- **README:** Guide, the Tests table, and a log entry.
+
+### Q4. Port the remaining `maps` tests
+
+- **Depends on:** Q1, Q2, Q3.
+- **Goal:** every case in `maps/test/maps_test.go` and `maps/test/feature_test.go` passes (It, Out, Open,
+  ToMap, FromMap, Invalid).
+- **README:** the Tests table, and a log entry.
+
+### Q5. `creates` by string key, and Go's type-name polymorphism
+
+- **Goal:** Go creates instances from string keys (`creates.Key[T](h, "id")`, `#[creates]` methods with
+  several keys). `api.GoPolymorphism` uses this to decode `@type` names, and `Scheduler.New` uses it for
+  the api batch types.
+- **Read first:**
+  - Go: `creates/it.go`, `api/poly.go` (`Static`, `Dynamic`, `staticTypeMap`), `api/schedule.go`
+    (`New`), `test/creates_test.go`.
+  - Rust: `Creates` (`policy.rs`), `Composer::create`, the json registry (`api/json.rs`,
+    `json::Feature::register`).
+- **Steps:**
+  1. `#[creates(key = "a", key = "b")]` on one method, and `Composer::create_key::<T>("id")`.
+  2. When the json registry has no type for an `@type`, fall back to `create_key`, so handlers can supply
+     types as in Go.
+  3. Register Go's static names (`int`, `[]string`, ..) for Go wire compatibility.
+  4. Add `Scheduler`'s `#[creates]` method for `api.ConcurrentBatch` and the other api types.
+- **Tests:** port `creates_test.go`; decode a payload whose `@type` comes only from a `#[creates]`
+  method; Go's primitive names round-trip.
+- **README:** Guide → JSON, the cheat sheet (remove "lookup by name: TASKS.md S5"), Differences
+  (`Scheduler.New`, type ids), the Tests table, and a log entry.
+
+---
+
+## X — Context (Go `context/context.go`, `graph.go`, `axis.go`, `context/lifestyle.go`)
+
+### X1. State, end reasons, unwind, children and root
+
+- **Goal:** Go's `State` (Active, Ending, Ended), `End(reason)`, `Unwind`, `UnwindToRoot`, `Children`,
+  `HasChildren` and `Root`.
+- **Read first:**
+  - Go: `context/context.go`, and `context/test/context_test.go` (InitiallyActive, GetSelf,
+    RootNoParent, GetRootContext, GetParentContext, NoChildrenByDefault, ChildrenAvailable, Handlers,
+    End, EndChild, EndWhenDisposed, Unwind, UnwindRoot, Store).
+  - Rust: `miruken/src/context.rs` (`Scope`: weak children, `root()`, `end`).
+- **Steps:**
+  - `Context::state() -> ContextState` (`#[non_exhaustive]` enum), `end_with(reason)`, and keep `end()`
+    as `end_with(EndReason::Ended)`.
+  - `EndReason` is an enum (`AlreadyEnded`, `Unwound`, `Disposed`, `Custom(Arc<dyn Any + Send + Sync>)`).
+  - `unwind()` ends every child and returns self; `unwind_to_root()` does the same from the root.
+  - `children()`, `has_children()`, `root()`.
+- **Tests:** port the cases listed.
+- **README:** Guide → Lifestyles and contexts, the Tests table, and a log entry.
+
+### X2. Context observers
+
+- **Depends on:** X1.
+- **Goal:** Go's `Observe` with Ending, Ended, ChildEnding and ChildEnded observers.
+- **Read first:** Go: `context/context.go` (`Observe`, the observer interfaces), context_test (Observe,
+  StateEnding, StateEnded, ChildContextEnding, ChildContextEnded).
+- **Design:**
+  - `Context::observe(observer) -> Subscription`, where `Subscription` is a RAII guard that unsubscribes
+    on drop (Go returns a `Disposable`).
+  - `observer` implements `ContextObserver`, with default-empty `ending`, `ended`, `child_ending` and
+    `child_ended` methods (`&self, ctx: &Context, reason: &EndReason`). Closures work too
+    (`on_ending(|ctx, r| ..)`).
+- **Tests:** port the cases listed.
+- **README:** Guide, the Tests table, and a log entry.
+
+### X3. Graph traversal
+
+- **Goal:** Go's `Traversing` interface, `TraversingAxis`, pre-order, post-order, level-order and
+  reverse-level-order traversal, the visitor that can stop early, and `TraversalCircularityError`.
+- **Read first:** Go: `graph.go`, `test/graph_test.go`.
+- **Design:**
+  - `trait Traversing { fn parent(&self) -> Option<Self>; fn children(&self) -> Vec<Self>; }` with
+    provided `traverse(axis, visitor)`.
+  - `#[non_exhaustive] enum TraversingAxis` with all 13 Go axes.
+  - The visitor is `FnMut(&T) -> ControlFlow<()>`.
+  - `Error::TraversalCycle`.
+  - Implement it for `Context`.
+- **Tests:** port every `graph_test.go` test on a small test tree type.
+- **README:** Guide, the Tests table, and a log entry.
+
+### X4. Dispatch along an axis
+
+- **Depends on:** X3, B1.
+- **Goal:** Go's `Context.HandleAxis` and the `Axis(..)` builder: send a callback to the handlers and
+  stored values of the contexts on an axis, not just self → ancestors.
+- **Read first:**
+  - Go: `axis.go`, `context/context.go` (`HandleAxis`), context_test (Traverse, AncestorsByDefault,
+    Self, Root, Children, Siblings, ChildrenOrSelf, SiblingsOrSelf, Ancestors, AncestorsOrSelf,
+    Descendants, DescendantsReverse, DescendantsOrSelf, DescendantsOrSelfReverse,
+    AncestorsSiblingsOrSelf).
+  - Rust: `Composer::handle`, `Scope::handlers`/`provide_stored`.
+- **Steps:**
+  1. Split scope dispatch so it can dispatch to *one* scope's own handlers and values.
+  2. `Composer::axis(TraversingAxis)` (a layer) and `Context::handle_axis(axis, cb, greedy)` walk the
+     axis, dispatching to each scope's own handlers. SelfOrAncestor stays the default.
+  3. The root registry is consulted once at the end, as today.
+- **Tests:** port the cases listed (Go counts handled results per axis).
+- **README:** Guide, Differences, the feature map, the Tests table, and a log entry.
+
+### X5. Contextual objects
+
+- **Depends on:** X2.
+- **Goal:** Go's `Contextual`/`ContextualBase`: an object bound to a context, notified when it changes,
+  added to and removed from the context, and ended with it.
+- **Read first:** Go: `context/context.go` (`ContextualBase`, `ChangeContext`, `EndContext`, the changing
+  and changed observers), `context/lifestyle.go` (`Scoped` with `Contextual`), context_test
+  `TestContextual`.
+- **Design:** a `Contextual` struct to embed (interior mutability) with `context()`,
+  `set_context(Option<Context>)` and `observe(..)`. A scoped binding that implements `Contextual` (via
+  `implements(dyn Contextual)` or a macro option) is assigned its context on creation, as in Go.
+- **Tests:** port `TestContextual` (every case listed there).
+- **README:** Guide, the Tests table, and a log entry.
+
+### X6. Deterministic disposal
+
+- **Depends on:** X1.
+- **Goal:** Go disposes scoped and rooted instances that implement `Disposable` when their context ends,
+  and the context itself on `Dispose`. In the port, instances drop only when the last `Arc` goes, which
+  is late or never when something holds them.
+- **Read first:**
+  - Go: `dispose.go`, `context/lifestyle.go` (disposal on end), context_test (EndWhenDisposed,
+    DisposedWhenContextEnds).
+  - Rust: the scoped cache in `context.rs`, README → Known limitations (the scoped-holds-context cycle).
+- **Design:**
+  - `trait Disposable: Send + Sync { fn dispose(&self); }`, declared with `#[handler(scoped,
+    disposable)]`, which generates `implements(dyn Disposable)`.
+  - On end, the context disposes its cached instances in reverse creation order, then clears the cache,
+    which also breaks the self-reference cycle.
+  - `Context` gets a `Drop`-free `dispose()` equal to `end_with(Disposed)`.
+- **Tests:** disposal order; disposal on child end; a scoped instance holding its context is freed after
+  `end`.
+- **README:** Guide, Known limitations (remove the cycle note if fixed), the Tests table, and a log
+  entry.
+
+---
+
+## Y — Lifestyles (Go `lifestyle.go`, `context/lifestyle.go`)
+
+### Y1. Captive checks Go has and the port lacks
+
+- **Goal:**
+  - Go refuses a `rooted` instance that depends on a child's `scoped` instance.
+  - `Lazy<T>` should not bypass the single/scoped captive check.
+
+  Both are listed under README → Known limitations.
+- **Read first:**
+  - Go: `context/lifestyle.go` (`Rooted`, the captive error), context_test
+    (RejectScopedDependencyInSingleton).
+  - Rust: `Composer::single_ancestor`, `Error::Captive`, `Lazy` (`dependency.rs`).
+- **Steps:** track the outermost lifestyle in the frame stack, so rooted counts as a captive holder of
+  scoped values, and carry it into `Lazy` when created.
+- **Tests:** a rooted holding a child's scoped instance fails; a single holding `Lazy<Scoped>` fails when
+  forced.
+- **README:** Known limitations (remove both), the Tests table, and a log entry.
+
+### Y2. Custom lifestyles
+
+- **Goal:** Go lifestyles are pluggable (`LifestyleProvider`, `LifestyleInit`): a lifestyle is a filter
+  around the provider binding that decides whether to reuse an instance.
+- **Read first:**
+  - Go: `lifestyle.go`, `context/lifestyle.go` (`Scoped` as an example, `ErrScopeInactiveContext`).
+  - Rust: `Lifestyle` (`binding.rs`), the instance caches in `composer.rs` and `context.rs`.
+- **Design:**
+  - `trait LifestyleProvider: Send + Sync + 'static { async fn get(&self, binding: &Binding, ctx:
+    &HandleContext, create: ..) -> Result<Instance, Error>; }`, selected with
+    `#[handler(lifestyle = MyLifestyle)]`.
+  - Reimplement `single`, `scoped` and `rooted` on it if that stays simple. Otherwise keep the enum and
+    add `Lifestyle::Custom`.
+  - Add `Error::ScopeInactive` for a scoped resolution in an ended context.
+- **Tests:** a per-thread or per-key custom lifestyle; scoped in an ended context fails with the new
+  error.
+- **README:** Guide → Lifestyles, the Tests table, and a log entry.
+
+---
+
+## F — Filters (Go `filter.go`)
+
+### F1. Filter stages, filtered scopes and `Next` helpers
+
+- **Goal:**
+  - Go's stage constants (`FilterStage` 0, `Logging` 10, `Authorization` 30, `Validation` 50), used by
+    the built-in filters.
+  - `FilteredScope`: add and remove filters on a handler at runtime.
+  - `Next.PipeComposer`: continue with another composer.
+  - `Abort` and `Fail`.
+- **Read first:**
+  - Go: `filter.go`, `test/filter_test.go`.
+  - Rust: `miruken/src/filter.rs`; the `order` values used by the logs, authorizes and validates
+    filters.
+- **Steps:**
+  - `filter::stage::{LOGGING, AUTHORIZATION, VALIDATION}` constants, used by the built-in filters.
+  - `Next::pipe_with(composer)`, `Next::abort()` (not handled), `Next::fail(e)`.
+  - A handler holding a `FilterSet` (shared, mutable) that it exposes with `#[handler(filters_from =
+    field)]`, so it can add and remove its filters at runtime.
+- **Tests:** port the remaining `filter_test.go` cases (check which already exist in
+  `miruken/tests/filters.rs`).
+- **README:** Guide → Filters, the Tests table, and a log entry.
+
+---
+
+## E — Effects and batching (Go `effect/`, `batch.go`, `api/route.go`)
+
+### E1. `effect::Async`, `effect::Group`, `effect::ensure`
+
+- **Goal:** Go's effect helpers.
+  - `Async` runs an effect without awaiting it.
+  - `Group` bundles effects into one.
+  - `Ensure` turns a value into an effect, or reports why it can't.
+- **Read first:**
+  - Go: `effect/async.go`, `effect/group.go`, `test/effect_test.go`.
+  - Rust: `miruken/src/effect.rs`, `miruken/src/rt.rs` (the core is runtime-agnostic).
+- **Design:**
+  - `Async` needs a spawner. Resolve a `Spawn` handler from the composer (`trait Spawn { fn
+    spawn(&self, fut: BoxFuture<'static, ()>); }`), with a tokio implementation behind the `tokio`
+    feature (`Setup::install(rt::TokioSpawn)`).
+  - Without one, `Async` fails with a clear error.
+  - `Group` is `Effects::group([..])`.
+- **Tests:** port `effect_test.go` (Single, Multiple, Error, ErrorAsync), and an `Async` effect observed
+  after a yield.
+- **README:** Differences (remove the `effect.Async`/`Group` row), Guide → Effects, the Tests table, and a
+  log entry. Remove the item from "Decisions needed".
+
+### E2. Batch completion results and `RouteReply`
+
+- **Goal:**
+  - Go's `Batch` returns each batcher's completion results.
+  - The router's completion is a list of `RouteReply { uri, responses }`.
+- **Read first:**
+  - Go: `batch.go` (`Batch`, `BatchAsync`), `api/route.go` (`RouteReply`), `test/batch_test.go`,
+    `api/test/route_test.go`.
+  - Rust: `Composer::batch` (`batch.rs`), the `Batcher` trait, `api/route.rs`.
+- **Steps:**
+  - `Composer::batch_with_results(..) -> Result<(R, Vec<Instance>), Error>`, keeping `batch` as is.
+  - `Batcher::complete` returns its results.
+  - The router's batcher returns `Vec<RouteReply>`.
+- **Tests:** the Go batch and route cases that assert on results.
+- **README:** Differences (remove the batch-results rows), the Tests table, and a log entry.
+
+---
+
+## U — Setup and features (Go `setup/`)
+
+### U1. Fallible features, feature closures and feature sets
+
+- **Goal:** Go's `Feature.Install` returns an error (joined across features), `FeatureFunc` makes a
+  function a feature, and `FeatureSet` groups features.
+- **Read first:**
+  - Go: `setup/feature.go`, `setup/builder.go` (`build`, `installGraph`), `setup/test/setup_test.go`
+    ("Errors").
+  - Rust: `Setup`, `Feature` (`setup.rs`), every `impl Feature for` (`grep -rn "Feature for"`).
+- **Design:**
+  - Keep `install(self, Setup) -> Setup` for chaining. Add `Setup::fail(err)`, which records an error.
+  - `Setup::try_build() -> Result<Context, Error>` joins the errors (`Error::Multiple`). `build()` panics
+    on them, documented under `# Panics`.
+  - `impl<F: FnOnce(Setup) -> Setup> Feature for F` replaces `FeatureFunc`.
+  - `Feature` for tuples and `Vec<Box<dyn DynFeature>>` replaces `FeatureSet`.
+- **Tests:** an erroring feature; two errors joined; a closure feature; a tuple feature set.
+- **README:** Guide, the Tests table, and a log entry.
+
+### U2. Feature dependencies, install-once and overrides
+
+- **Depends on:** U1.
+- **Goal:** Go's `DependsOn` with level-order installation (so overrides can be applied in any order),
+  and `Tag` (install once).
+- **Read first:** Go: `setup/builder.go` (`installGraph`, `Tag`), `setup/test/setup_test.go` ("Installs
+  once", "Installs Dependencies", "Overrides Dependencies").
+- **Design:**
+  - `Feature::depends_on(&self) -> Vec<Box<dyn DynFeature>>` (default empty).
+  - `Setup::install` queues features, and `build` installs them breadth-first.
+  - A feature is installed once per `Feature::tag()` (default: its `TypeId`), and the first one queued
+    wins, as in Go.
+  - Convert `miruken-http::Feature` (which installs json) and `jwt` (which falls back to a shared JWKS
+    cache) to `depends_on`.
+- **Tests:** the Go cases listed.
+- **README:** Guide, the README log note on `jwt`/`DependsOn`, the Tests table, and a log entry.
+
+### U3. After-install hooks and bootstrap
+
+- **Depends on:** U1.
+- **Goal:** Go's `AfterInstall(builder, handler)`, plus `Bootstrap`: `Startup` runs concurrently with a
+  timeout, `Shutdown` runs in reverse order with a timeout when the root is disposed, and
+  `ContextAsync()` waits for startup.
+- **Read first:** Go: `setup/builder.go`, `setup/bootstrap.go`, `setup/test/setup_test.go` (Bootstrap,
+  Startup Timeout, Shutdown Timeout).
+- **Design:**
+  - `Feature::after_install(&self, ctx: &Context) -> Result<(), Error>` (default no-op).
+  - `trait Bootstrap: Send + Sync { async fn startup(&self, ctx: &Context) -> Result<(), Error>; async
+    fn shutdown(&self) -> Result<(), Error>; }`, provided like any dependency.
+  - `Setup::start().await -> Result<Context, Error>` resolves every `Bootstrap` and runs `startup` under
+    `BootstrapOptions { startup_timeout, shutdown_timeout }`.
+  - Shutdown runs on `Context::shutdown().await`, and on root end once X6 exists.
+- **Tests:** the Go cases listed (use tokio's `time::pause` in the tests).
+- **README:** Guide, the Tests table, and a log entry.
+
+### U4. Excluding specs and observing bindings
+
+- **Goal:** Go's `ExcludeSpecs(predicate)` (with `CombinePredicates`), and the `HandlerInfoObserver` /
+  `BindingCreated` hooks that features such as openapi use to see every binding.
+- **Read first:**
+  - Go: `setup/builder.go`, `predicate.go`, `describe.go` (observers), `setup/test/setup_test.go`
+    (Specs, ExcludeSpecs).
+  - Rust: `Setup::discover`, `HandlerDescriptor`, `Binding`.
+- **Steps:**
+  - `Setup::exclude(|d: &HandlerDescriptor| ..)` (several combine with "or").
+  - `Setup::observe(|d: &HandlerDescriptor| ..)`, run at `build` for every registered descriptor.
+  - Make enough of `HandlerDescriptor`/`Binding` public and read-only (type name, bindings: policy, key,
+    kind, metadata) to be useful.
+- **Tests:** the Go cases listed; an observer counting bindings.
+- **README:** Guide → Hand-written handlers and discovery, the Tests table, and a log entry.
+
+---
+
+## N — `api`, json and small types
+
+### N1. Stash entries keyed by name
+
+- **Goal:** Go's `StashPutKey`, `StashGetKey`, `StashGetOrPutKey`, `StashGetOrPutKeyFunc` and
+  `StashDropKey`.
+- **Read first:** Go: `api/stash.go`, `api/test/stash_test.go`. Rust: `miruken/src/api/stash.rs` (the
+  private `get_key`/`put_key` already take a `Key`).
+- **Steps:** add `put_key`, `get_key`, `get_or_put_key(_with)` and `remove_key` to `Stash`, taking `impl
+  Into<Key>`.
+- **Tests:** port the keyed cases of `stash_test.go`.
+- **README:** Guide → api, the Tests table, and a log entry.
+
+### N2. `Timespan`
+
+- **Goal:** Go's `Timespan` (a duration formatted the .NET way), used on the wire by miruken services.
+- **Read first:** Go: `timespan.go` and its uses.
+- **Steps:** `Timespan(Duration)` with `Display`/`FromStr` in Go's format and serde as a string, behind
+  the `json` feature if only json needs it.
+- **Tests:** round-trip Go's formats.
+- **README:** Guide → JSON, and a log entry.
+
+### N3. Port the remaining `api` and json tests
+
+- **Depends on:** E2, N1, Q5.
+- **Goal:** every case in these files has a Rust equivalent, or a comment saying why it doesn't apply:
+  - `api/test/*` (feature, message, route, schedule, stash);
+  - `api/json/stdjson/test/*` (feature, mapper);
+  - `cascade/test/cascade_test.go`.
+- **README:** the Tests table, and a log entry.
+
+---
+
+## Package gaps: logs, security, validation
+
+### L3. `logs`: a per-handler logger and verbosity
+
+- **Goal:** Go's `logs` provides a logger per handler, named after its type, with a verbosity (`V(n)`)
+  that the filter honours (`verbosity=N` in binding metadata).
+- **Read first:**
+  - Go: `logs/feature.go`, `logs/factory.go`, `logs/filter.go`, `logs/test/log_test.go`.
+  - Rust: `miruken/src/logs.rs`.
+- **Design:**
+  - A `logs::Logger` dependency (a `tracing::Span` plus target named after the requesting handler, via
+    the frame stack or D1) that handlers can take as a parameter.
+  - Verbosity maps to `tracing` levels, set per binding with `#[meta(logs::Verbosity(2))]` (D3).
+  - Keep the span filter.
+- **Depends on:** D3.
+- **Tests:** port the remaining `log_test.go` cases.
+- **README:** Guide → Logging, Differences (the logs row), the Tests table, and a log entry.
+
+### S10. `security`: principal parsing and principal metadata
+
+- **Goal:** Go's `principal.Parse("role:admin")` and principals declared in tags (`InitWithTag`).
+- **Read first:** Go: `security/principal/helper.go`, `security/principal/standard.go`,
+  `security/test/subject_test.go`. Rust: `miruken/src/security.rs`.
+- **Steps:**
+  - `Principal` parsing: `"kind:name"` gives `Role`, `Group`, `User` and the other standard kinds;
+    `parse_principals("a:b, c:d")`.
+  - Use it in D3's `Required` metadata (`#[meta(Requires::parse("role:admin"))]`).
+- **Depends on:** D3.
+- **Tests:** the Go parse cases.
+- **README:** Differences (remove the row), and a log entry.
+
+### V3. Validation: outcome on the source, and self-validating types
+
+- **Goal:**
+  - Go writes the validation outcome back onto a message that accepts it (`SetValidationOutcome`).
+  - `OpenValidator` validates any type implementing `ValidateMe`.
+- **Read first:**
+  - Go: `validates/` (`Outcome`, `SetValidationOutcome`, the open validator), `validates/test/validates_test.go`.
+  - Rust: `miruken/src/validates.rs`.
+- **Design:**
+  - `trait ValidationAware { fn set_validation_outcome(&self, outcome: Outcome); }` (interior
+    mutability). The validation filter calls it when the message declares `implements(dyn
+    ValidationAware)` (A1's declaration).
+  - `trait ValidateMe { fn validate(&self, v: &Validation); }` plus `Setup::validate_me::<T>()`, which
+    registers the one-line validator the README describes today.
+- **Depends on:** A1.
+- **Tests:** the Go cases for both, and the remaining `validates_test.go` cases.
+- **README:** Differences (remove both rows), "Decisions needed" (remove the item), the Tests table, and
+  a log entry.
+
+---
+
+## W — HTTP (Go `api/http/httpsrv`, `auth`, `openapi`)
+
+### W1. `serve(ctx, config)`
+
+- **Goal:** Go's `httpsrv.ListenAndServe` and `Config` (address, timeouts, TLS if Go has it).
+- **Read first:** Go: `api/http/httpsrv/config.go`. Rust: `miruken-http/src/lib.rs`, `server.rs`.
+- **Steps:** `miruken_http::serve(ctx, ServerConfig { addr, .. }).await` builds the router, the request
+  scope and auth from the installed features.
+- **Tests:** serve on `127.0.0.1:0` and round-trip `/process`.
+- **README:** Guide → HTTP, Differences, and a log entry.
+
+### W2. HTTP handlers and middleware resolved through miruken
+
+- **Goal:** Go's `httpsrv.H[T]`, `M[T]`, `Handler`, `Middleware`, `Use(..)` and `Pipe`: http handlers and
+  middleware are resolved from the request's context, so they get injection and lifestyles.
+- **Read first:**
+  - Go: `api/http/httpsrv/handler.go`, `pipeline.go`, and `test/handler_test.go` and
+    `test/pipeline_test.go`.
+  - Rust: `miruken-http/src/scope.rs` (`RequestContext`).
+- **Design:**
+  - `trait HttpHandler: Send + Sync { async fn serve(&self, req: Request, ctx: &Context) ->
+    Response; }` and `trait HttpMiddleware { async fn call(&self, req, ctx, next) -> Response; }`.
+  - `miruken_http::handler::<T>()` gives an axum handler that resolves `T` per request.
+  - `miruken_http::middleware::<M>()` gives a tower layer.
+  - `use_(ctx, handler, [middleware..])` is Go's `Use`.
+- **Tests:** port `handler_test.go` and `pipeline_test.go`.
+- **README:** Guide → HTTP, Differences (the `H`/`M` row), the Tests table, and a log entry.
+
+### W3. Content negotiation, `api::Content` and multipart over http
+
+- **Depends on:** Q2.
+- **Goal:** Go negotiates the response format from `Accept` and the request format from
+  `Content-Type` through the maps formats. It accepts `api.Content` payloads and multipart bodies.
+- **Read first:**
+  - Go: `api/http/httpsrv/poly.go`, `api/http/router.go`, `api/multipart.go` (`MultipartMapper`),
+    `test/poly_test.go`.
+  - Rust: `miruken-http/src/server.rs` and `client.rs`, `api/content/multipart.rs`.
+- **Steps:**
+  1. Make `write_multipart`/`read_multipart` `#[maps]` bindings for the `multipart/*` formats (Q2).
+  2. The server picks the decoder and encoder by format through `map_from`/`map_to`.
+  3. The client sends multipart when the message is `Content`.
+- **Tests:** the remaining `poly_test.go` cases (multipart, non-json `Accept`).
+- **README:** Differences (the json-only row), the Tests table, and a log entry.
+
+### W4. OpenAPI from bindings, servers, OAuth and a bundled UI
+
+- **Depends on:** U4.
+- **Goal:** Go builds the document from every handler binding (`BindingCreated`), with one operation per
+  message at `/process/<name>`, `servers` from the request, `openapi.Config` (OAuth settings for Swagger
+  UI, `ScopeMap`, `ExtraComponents`) and a bundled UI.
+- **Read first:**
+  - Go: `api/http/httpsrv/openapi/*.go`, `openapi/ui`, and `test/openapi_test.go` and
+    `test/feature_test.go`.
+  - Rust: `miruken-http/src/openapi.rs` (`ApiSchema`).
+- **Design:**
+  - Under the `openapi` feature, the macro records a schema function per binding whose input implements
+    `schemars::JsonSchema`. Use autoref specialization so types without it are skipped, not rejected.
+    `ApiSchema` collects them through `Setup::observe`.
+  - `register` stays for types the macro can't see.
+  - Add `servers` from the request's host and scheme, a `Config` with OAuth fields, and an optional
+    `swagger-ui` feature that embeds the assets.
+- **Tests:** port the Go openapi tests.
+- **README:** Differences (the openapi rows), Known limitations (the "only registered messages" note),
+  the Tests table, and a log entry.
+
+---
+
+## T — Test parity
+
+### T1. Port the remaining core tests
+
+- **Depends on:** R2, B6, D3, K2, A2, Q4, X6, Y2, F1, E2, U4.
+- **Goal:** every case in `test/*_test.go` and `context/test/context_test.go` has a Rust equivalent, or a
+  comment in the nearest Rust test file explaining why it can't apply.
+  - The files: `handles_test.go`, `provides_test.go`, `creates_test.go`, `batch_test.go`,
+    `filter_test.go`, `callback_test.go`, `constraint_test.go`, `graph_test.go`, `options_test.go`,
+    `result_test.go`, `feature_test.go`.
+  - `runtime_test.go` is reflection only and out of scope.
+- **Steps:** list the Go cases (`grep -oE 'suite.Run\("[^"]+"'`), match them to Rust tests, and port the
+  gaps.
+- **README:** the Tests table, and a log entry listing every case marked not applicable, with its reason.
+
+### T2. Port the remaining package tests
+
+- **Depends on:** N3, L3, S10, V3, W2, W3, W4, U2, U3.
+- **Goal:** the same for:
+  - `config/koanf`, `logs`, `security/*`, `validates/*`;
+  - `api/http/httpsrv/*` (auth, openapi, feature, handler, pipeline, poly);
+  - `setup/test/*`, `provides/test/for_test.go`, `maps/test/*`.
+- **README:** the Tests table, and a log entry.
+
+### T3. Reconcile the feature map
+
+- **Depends on:** T1, T2.
+- **Goal:** every row of `GO_FEATURE_MAP.md` is ✅, or ➖ with the reason Rust can't or needn't port it.
+  Update the summary, the README **Status** and **Differences** to match, and remove the "Decisions
+  needed" items the tasks resolved.
+
+---
+
 ## Decisions needed (not tasks)
 
 These came up but need a decision from the project owner before anyone works on them. Don't pick them
@@ -1128,17 +2117,11 @@ up autonomously.
 - **Panicking constructors vs `Result`:** `Routed::new` (empty route), `Routes::schemes` (no schemes) and
   validation paths like `Players[]` panic on programming errors, as Go does. Should they also get
   fallible `try_*` variants?
-- **`effect.Async` / `effect.Group`:** effects already run in order and are awaited. `Async`
-  (fire-and-forget) would need an executor, which the core deliberately doesn't depend on.
-- **`SetValidationOutcome` on the source:** Go writes the outcome back onto the message. In Rust, messages
-  are shared references, so the outcome is returned instead.
 - **Cross-task `single` deadlock:** two concurrent tasks building `single`s that depend on each other can
   deadlock (README → Known limitations). Fixing it needs a design, for example a global in-flight graph or
   timeouts.
 - **Return-shape detection through type aliases:** the macro recognizes `Option`/`Result`/`Effects` by how
   they're written. A trait-based approach needs specialization, which stable Rust lacks; autoref tricks
   might cover some cases. This is research, not a 30-minute task.
-- **`Lazy<T>` and the captive check:** `Lazy` is detached from the resolution chain, so a `single`
-  holding a `Lazy` of a scoped type isn't rejected.
 - **`#![warn(missing_docs)]`:** desirable for a published crate, but it means documenting every public
   item, which is more than 30 minutes. It could be split per module if wanted.

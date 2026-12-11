@@ -1137,6 +1137,10 @@ Fix formatting with `cargo fmt --all`. `git commit --no-verify` skips the hook.
 
 ### Conventions
 
+- **A 100% port, in idiomatic Rust.** Every miruken-go feature, concept and behaviour is ported unless
+  Rust can't express it. Port the behaviour, not the Go shape: methods, `async fn`, `Result`, builders,
+  traits and macros instead of free functions, promises, struct tags and reflection. `GO_FEATURE_MAP.md`
+  tracks every Go package against the port, and `TASKS.md` schedules each remaining gap.
 - **No co-author trailers in commits.** Commit messages don't carry a `Co-Authored-By:` line (or any
   other AI attribution trailer), even when a tool adds one by default. Leave it out.
 - **Formatting follows rustfmt.** All code, including tests and the proc-macro, is formatted with
