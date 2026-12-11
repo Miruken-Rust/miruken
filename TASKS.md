@@ -131,6 +131,9 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] O3 | OpenAPI: serve the document and Swagger UI | O2 |
 | [x] J1 | Nested polymorphic json: `json::Any` and `Poly<T>` fields | — |
 | [x] J2 | Nested polymorphic json: trait-object fields (`Poly<dyn Trait>`) | J1 |
+| [ ] I1 | Inference: index the registry's bindings by policy and key | — |
+| [ ] I2 | Inference: dispatch through resolved handler instances | I1 |
+| [ ] I3 | Inference: port Go's inference tests and `Setup::without_inference` | I2 |
 
 ---
 
@@ -981,6 +984,139 @@ encoding and the default `@type`/`@values` field names. The top-level value keep
   error; an unregistered concrete type fails to encode.
 - **README:** document trait-object fields in Guide → JSON, and update Differences (Go decodes into
   interfaces through reflection; Rust needs the `implements` cast at registration).
+
+---
+
+## I — Inference (Go `infer.go`)
+
+Go's `setup` doesn't dispatch callbacks to handler types itself. It wraps every type registered with
+`Specs(..)` in one `inferenceHandler` (`infer.go`), which:
+
+- **indexes** the bindings of all those types by policy and key, keeping one link per handler type and
+  key (the first invariant binding, each indexed key, and one `any` binding);
+- on a match, **doesn't call the method**. `methodIntercept.Invoke` sends a `Resolves` callback
+  (`resolves.go`) for the *handler type*, with the original callback attached and its `greedy` flag. The
+  composer resolves that type through every provider (the constructor, a `provides` method returning
+  the handler, an explicit instance, child contexts, lifestyles), and `Resolves.accept` dispatches the
+  original callback to each resolved instance: all of them when greedy, else until one handles it;
+- uses `inferenceGuard` so one dispatch infers each handler type **once**, however many of its bindings
+  match;
+- links constructor bindings directly (they create the receiver, so resolving the handler type itself
+  doesn't recurse), and Go's free-function bindings too;
+- lets a callback opt out with `CanInfer() == false`, and `setup.WithoutInference()` turns it off.
+
+The Rust port does the same job inline. `Registry::handle` (`miruken/src/setup.rs`) walks every entry and
+`HandlerDescriptor::dispatch` (`miruken/src/binding.rs`) every binding; for a type entry each matching
+binding is invoked with `Source::Resolve`, and the generated code gets its receiver with
+`Invocation::handler`, which calls `composer.resolve::<T>()`. The observable differences:
+
+| | Go | Rust today |
+|---|---|---|
+| finding bindings | indexed by policy and key | linear scan over every entry and binding |
+| greedy calls (`command_all`, `publish`, `resolve_all`) | every resolved instance of the handler type | the first provider's instance only |
+| several matching bindings on one handler | the handler is resolved once per dispatch | resolved once per matching binding (a transient is constructed each time) |
+| opting out | `CanInfer()`, `WithoutInference()` | neither |
+
+Two things need no port. Go's `Explicit` constraint stops `Provides` from accepting a handler just
+because it is assignable to the requested type ("implied resolution"); Rust never does that (a handler
+answers for its own type only through its constructor binding, which `Setup::instance` turns into "return
+this instance"), so Rust's provides already behave as `Explicit`. `CanInfer` exists for Go's semantic and
+option callbacks (`CallWith(Broadcast)`, ..), which the port doesn't have; note it in README → Differences
+rather than adding an unused hook.
+
+**Shared design for I1–I3.** Keep `Entry::Instance` and `Entry::Raw` dispatch as they are (Go's
+explicit `Handlers(..)` aren't inferred either). Inference applies to `Entry::Type` only, and to every
+binding except `BindingKind::Constructor`. Every other generated binding already resolves the handler:
+method bodies call `__inv.handler::<Self>()` even without `&self` (see `MethodInfo::has_receiver` in
+`miruken-macros/src/lib.rs`), `implements` bindings do too, and a free function is a `Default` handler
+type like any other. So no new binding metadata is needed; constructors are the only bindings that must
+stay direct.
+
+### I1. Inference: index the registry's bindings by policy and key
+
+- **Goal:** `Registry` finds the bindings that can match a callback without scanning every entry, with
+  exactly the dispatch order it has today. Behaviour is unchanged; this prepares I3 and speeds up
+  `Setup::discover()` with many handlers.
+- **Read first:** `miruken/src/setup.rs` (`Entry`, `Registry::handle`); `miruken/src/binding.rs`
+  (`Binding::matches`, `HandlerDescriptor::dispatch` and `invoke`); `miruken/src/key.rs` (`Key::accepts`,
+  `Hash`); `miruken/src/policy.rs` (`PolicyRef`). Go: `infer.go` (`NewInferenceHandler`), `policy.go`
+  (`policyInfo`: `index`, `invariant`, `variant`).
+- **Steps:**
+  1. In `Setup::build`, build an index: for each `(PolicyRef, Key)` a `Vec<(entry, binding)>` of
+     positions in registration order, plus a per-policy "wild" list for bindings whose key is `Key::Any`
+     or a `Key::Pair` with an `Any` part (they can't be looked up by equality). `Entry::Raw` handlers
+     aren't indexed: they see every callback, in their registration position.
+  2. Split `HandlerDescriptor::dispatch` so the registry can invoke a given subset of bindings (for
+     example `dispatch_bindings(&self, indices, ..)`, `pub(crate)`), keeping `matches` (groups, `named`)
+     as the final check.
+  3. In `Registry::handle`, merge the exact and wild lists and the raw entries by position, group them by
+     entry, and dispatch in that order with today's stop rules (`is_failed`, handled and not greedy).
+- **Tests** (new `miruken/tests/inference.rs`): dispatch order is unchanged when exact and `any` bindings
+  are mixed across several handlers, greedy and not; a raw handler registered between two typed ones
+  keeps its place; group and `named` constraints still apply; `maps` pairs with an `Any` part still
+  match. Everything in the existing suite still passes.
+- **README:** Internals → How a callback is handled (the index), the Tests table, and a log entry.
+
+### I2. Inference: dispatch through resolved handler instances
+
+- **Depends on:** I1.
+- **Goal:** Go's inference semantics for `Entry::Type`: a matching receiver binding resolves *all*
+  instances of the handler type and dispatches the callback to each, once per handler type per dispatch.
+- **Read first:** Go: `infer.go`, `resolves.go` (`Resolves.accept`), `provides.go` (`Provides.Dispatch`
+  and `Explicit`). Rust: I1's index, `BindingKind`, `Composer::provide` and `handle`
+  (`miruken/src/composer.rs`), `Composer::dispatch_instances`, `Source`.
+- **Steps:**
+  1. In `Registry::handle`, for a type entry, invoke matching constructor bindings as today. If any other
+     binding matches, do the following **once** for that entry and skip its other bindings (Go's
+     `inferenceGuard`).
+  2. Resolve the handler type with `composer.provide(Key::Type { id, name } of the descriptor, None,
+     true)`. Go resolves greedily even for non-greedy callbacks (`ctx.Handle(resolves, true, nil)`) and
+     stops *dispatching*, not resolving, after the first success, so construct them all, as Go does.
+     A failed resolution fails the callback; no instances means not handled.
+  3. Dispatch the original callback to each instance with
+     `descriptor.dispatch(&Source::Instance(i), cb, greedy, composer, filters)`, stopping after the first
+     handled result unless greedy. Filters then run on that inner dispatch, as with Go's
+     `methodIntercept` (`SkipFilters`).
+  4. Constructor bindings create the handler, so they must stay direct (step 1), or resolving the
+     handler type recurses into itself. Check that the cycle detection in `HandlerDescriptor::invoke`
+     still reports real cycles, and that open providers (`#[provides(any)]`) still refuse their own
+     handler type.
+  5. `Source::Resolve` then only serves constructors, which never call `Invocation::handler`; remove
+     what becomes dead.
+  6. A hand-written `HandlerDescriptor` (README → Hand-written handlers and discovery) registered by type
+     now has its type resolved before its bindings run, even if an invoker never calls
+     `Invocation::handler`. Say so in that README section.
+- **Tests** (in `miruken/tests/inference.rs`): a transient handler with two bindings matching one
+  greedy callback (e.g. a `#[handles]` method for `Foo` and one for any key) is constructed once per
+  dispatch, and both methods run on that instance;
+  a handler type available from two providers (its constructor plus a `#[provides]` method returning it,
+  or `Setup::instance` plus `Setup::handler`) handles a `command_all` on both and a `command` on the
+  first only; a `scoped` handler resolves to the context's instance; a handler whose constructor fails
+  with a missing dependency fails the command; a free-function handler and an `implements(dyn Trait)`
+  binding still work, and `resolve_all::<dyn Trait>()` returns every instance of the implementing type.
+- **README:** Guide → Handlers and policies (what registering a type means), Differences, Known
+  limitations (remove the gap), Internals, the Tests table and a log entry.
+
+### I3. Inference: port Go's inference tests and `Setup::without_inference`
+
+- **Depends on:** I2.
+- **Goal:** the Go tests that count results through inference pass with Go's numbers, and inference can
+  be turned off.
+- **Read first:** Go: `test/handles_test.go` (the `All` / `Invariant` case counting results from
+  explicit instances and inference), `test/provides_test.go` (`Infer`: `Invariant`, `Open`, `Disable`;
+  `ResolveAll`: `Invariant`, `Covariant`), `setup/builder.go` (`WithoutInference`, `build`).
+- **Steps:**
+  1. Add `Setup::without_inference()`: type entries then contribute only their constructor bindings, so
+     the types can still be resolved and injected, but their methods aren't dispatched unless an
+     instance is registered (`Setup::instance`, `Context::add_handler`). Document it.
+  2. Port the Go cases above into `miruken/tests/inference.rs`. Where Go relies on covariance (a
+     `[]*Foo` provider answering `Counter`), use the Rust equivalent (`implements(dyn Counter)` or
+     several providers of one key) and say so in a comment. Keep Go's expected counts and explain each
+     in a comment as Go does.
+- **Tests:** the ported cases, plus `without_inference` leaving a type's commands unhandled while
+  `resolve::<T>()` still constructs it.
+- **README:** Guide (`without_inference`), Differences (Go's `WithoutInference`; `CanInfer` not ported),
+  the Tests table and a log entry.
 
 ---
 

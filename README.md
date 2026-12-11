@@ -958,6 +958,8 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `any` fields of a struct, written with their type through the mapper | `json::Any` and `Poly<T>` fields, registry-driven | serde impls get no context: nested values use the registry's serde encoding, without `#[maps]` overrides |
 | interface-typed fields decoded through reflection | `Poly<dyn Trait>`, with `Feature::implements(cast)` at registration and `AsAny` as a supertrait | Rust can't turn an `Arc<Circle>` into an `Arc<dyn Shape>` at runtime without being told how |
 | `Scheduler.New` | not ported | belongs with `http` |
+| `setup.Specs(..)` types dispatched through the inference handler (`infer.go`): bindings indexed by key, a match resolves every instance of the handler type and dispatches to each, once per type | `Setup::handler::<T>()`: the registry scans every binding and resolves the handler once per matching binding (`resolve::<T>()`) | being ported: TASKS.md I1–I3 |
+| `CanInfer()` lets semantic and option callbacks skip inference; `setup.WithoutInference()` | neither (`Setup::without_inference` is planned in TASKS.md I3) | the port has no semantic or option callbacks |
 | `Content`, `Part`, `PartContainer` interfaces with private implementations | `Content` trait; `Part` and `PartContainer` are structs implementing it | one implementation each, so trait objects add nothing |
 | `Content.Body() any` (nil when absent) | `body() -> Option<&Instance>` | |
 | builders panic on an invalid media type or empty key | `build()` returns `Err(Error::Content)` | errors over panics |
@@ -1034,6 +1036,13 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
   tokio runtime; `block_on` alone panics there.
 - Under the `login.pwd` module, a wrong password isn't an error (as in Go): check
   `subject.authenticated()` after `login`.
+- Handlers registered by type (`Setup::handler`, `discover`) aren't dispatched the way Go's inference handler
+  does it (TASKS.md I1–I3 port it):
+  - greedy calls (`command_all`, `publish`, `resolve_all` through a `#[provides]` method) reach only the
+    first instance a handler type resolves to, where Go dispatches to every instance (for example both an
+    explicit `Setup::instance` and the constructed one);
+  - a transient handler is constructed once per matching binding of one dispatch, where Go resolves it once;
+  - the registry scans every binding of every handler for each callback instead of looking them up by key.
 - Nested `json::Any`/`Poly` fields ignore `#[maps(key = "application/json")]` and `type:info` overrides
   (async handler calls can't run inside serde) and always write `@type`/`@values`. They work only through
   `Json` and the api codec, not plain `serde_json`. A top-level `Vec<json::Any>` decoded with
@@ -2311,6 +2320,25 @@ reader).
 - **Verification:** `cargo fmt --all --check`, `cargo clippy --workspace --all-features --all-targets -- -D
   warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features` and
   `cargo doc --no-deps -p miruken` (no warnings) all pass.
+
+### 37. Planning: Go's inference handler
+
+- **Request:** compare Go's inference handler (`infer.go`) with the port, then add tasks to port it and
+  update the README.
+- **Findings.** Go wraps all `Specs(..)` types in one `inferenceHandler` that indexes their bindings by
+  key and, on a match, sends a `Resolves` for the handler type: every instance the composer resolves for
+  that type then gets the callback (all when greedy), once per type per dispatch (`inferenceGuard`). The
+  port's `Registry` scans every binding and resolves the receiver with `resolve::<T>()` per matching
+  binding, so greedy calls reach only one instance and a transient may be built several times. Recorded
+  in Differences and Known limitations.
+- **Decisions.** Every generated binding except constructors already resolves the handler (`&self`-less
+  methods, `implements` bindings and free functions included), so inference can key on
+  `BindingKind::Constructor` with no new binding metadata. Go's `Explicit` constraint needs no port: Rust
+  never treats a handler as answering for a type it is merely assignable to. `CanInfer` has no consumer
+  in the port and is documented rather than added.
+- **Tasks:** TASKS.md I1 (index the registry's bindings), I2 (dispatch through resolved handler
+  instances) and I3 (port Go's inference tests, `Setup::without_inference`).
+- **Verification:** documentation only; no code changed.
 
 ### Possible next steps
 
