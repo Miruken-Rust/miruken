@@ -69,7 +69,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | `*promise.Promise[T]` dependency | `Lazy<T>` | ✅ | resolved on demand, not a promise | [`dependency.rs`](miruken/src/dependency.rs#L151) |
 | `miruken.Handler` / `*context.Context` dependency | `Composer` / `Context` | ✅ | | [`composer.rs`](miruken/src/composer.rs#L105)<br>[`context.rs`](miruken/src/context.rs#L186) |
 | `CallbackArg` (the callback as an argument) | `&T` attachment, `key: &Key` | ⚠️ | There's no general access to the callback object. | [`dependency.rs`](miruken/src/dependency.rs) |
-| `args.FromOptions` | none | ❌ | The options system isn't ported (see §6). | — |
+| `args.FromOptions` | `FromOptions<T>` parameter, `Option<FromOptions<T>>` when optional | ✅ | Unresolved (the binding doesn't apply) when no layer has a `T`. | [`options.rs`](miruken/src/options.rs#L100) |
 | `UnresolvedArgError` | `Error::Unresolved { dependency, reason }` | ✅ | | [`error.rs`](miruken/src/error.rs#L13) |
 | `Async` binding flag | `async fn` | ➖ | | — |
 | `BindingGroup`, `BindingReducer`, `BindingParser`, `HandlerInfoObserver`, `HandlerInfoFactory` | none (the macro builds descriptors) | ➖ | compile-time code generation replaces the runtime parsers | — |
@@ -90,22 +90,24 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | `Filter`, `FilterProvider`, `Next` | `Filter`, `FilterSpec`, `Next::pipe` | ✅ | | [`filter.rs`](miruken/src/filter.rs#L43)<br>[`filter.rs`](miruken/src/filter.rs#L154)<br>[`filter.rs`](miruken/src/filter.rs#L104) |
 | Handler, method and global filters; `Order`; `Required` | `#[handler(filters(..))]`, method `filters(..)`, `Setup::filter`, ordering, `required` | ✅ | | [`filter.rs`](miruken/src/filter.rs)<br>[`setup.rs`](miruken/src/setup.rs#L70) |
 | `SkipFilters` | `skip_filters` | ✅ | | [`filter.rs`](miruken/src/filter.rs) |
-| `ProvideFilters` / `AddFilters` / `UseFilters` / `RemoveFilters` / `RemoveAllFilters` applied per call through `BuildUp` | none | ❌ | Filters can't be added or removed per call, because there are no builders (see §6). | — |
+| `ProvideFilters` / `UseFilters` applied per call through `BuildUp` | `ctx.use_filters([spec, ..])` | ✅ | Added to every binding a call reaches, except `Provides`, which never runs filters. | [`filter.rs`](miruken/src/filter.rs#L252) |
+| `FilteredScope`: `AddFilters` / `RemoveFilters` / `RemoveAllFilters` | none | ❌ | Filter scopes are F1. | — |
 | `Pipe`, `PipeAwait`, `PipeComposer` (run any function through a filter pipeline) | none | ❌ | Filters only run around handler bindings. | — |
 | `Abort`, `Fail` helpers | return `Err(..)` / an `Outcome` from the filter | ✅ | | [`filter.rs`](miruken/src/filter.rs) |
-| `FilterOptions` | none | ❌ | It's part of the options system. | — |
+| `FilterOptions`, `DisableFilters`, `EnableFilters` | `FilterOptions` (an `Options` type), `ctx.skip_filters()`, `ctx.enable_filters()` | ✅ | An explicit setting overrides the binding's `skip_filters`, as in Go's `orderFilters`. | [`filter.rs`](miruken/src/filter.rs#L220)<br>[`binding.rs`](miruken/src/binding.rs#L532) |
 
 ## 6. Builders, options, semantics (`build.go`, `options.go`, `semantics.go`, `provider.go`)
 
 | Go | Rust | Status | Notes | Source |
 |---|---|---|---|---|
-| `Builder`, `BuilderFunc`, `BuildUp(h, builders...)`, `ComposeBuilders`, `PipeBuilders` | none | ❌ | The port has no handler decoration. Values are stored in the context (`ctx.store`) or stashed instead. | — |
-| `With(values...)` / `NewProvider` | `ctx.store(v)`, `ctx.stash().put(v)` | ⚠️ | These are per context or per stash, not per call. | [`context.rs`](miruken/src/context.rs#L211)<br>[`api/stash.rs`](miruken/src/api/stash.rs#L78) |
-| `Options`, `GetOptions`, `MergeOptions`, `FromOptions` | none | ❌ | The modules that used options use stored values instead: `HttpOptions`, `AuthorizeOptions`, and `ModuleOptions` via the stash. | — |
-| `CallbackSemantics`: `BestEffort`, `Broadcast`, `Notify` | `command_all` (greedy); publish is greedy and best-effort internally | ⚠️ | There's no general `BestEffort` or `Notify` call option. | [`composer.rs`](miruken/src/composer.rs#L228) |
-| `AddHandlers` / `AppendHandlers` / `InsertHandlers` / `RemoveHandlers` / `ResetHandlers` / `MutableHandlers` | `ctx.add_handler(h)` / `add_shared_handler(arc)` | ⚠️ | You can only add, one instance at a time, to a context. There's no removing, inserting before, or composite handler lists. | [`context.rs`](miruken/src/context.rs#L228) |
-| `Reentrant`, `SuppressDispatch` | none | ❌ | It's tied to builders. | — |
-| `CanInfer`, `CanBatch`, `CanFilter`, `CanDispatch` callback opt-outs | none (internal checks) | ➖ | There are no semantic or option callbacks to opt out. | — |
+| `Builder`, `BuilderFunc`, `BuildUp(h, builders...)`, `ComposeBuilders`, `PipeBuilders` | builder methods on `Composer` that each return a composer with one more layer: `ctx.with(v).best_effort().with_options(o)` | ✅ | Chaining is composing; a layer lives as long as its composer and the composers handed to handlers from it. | [`layer.rs`](miruken/src/layer.rs#L401)<br>[`composer.rs`](miruken/src/composer.rs#L253) |
+| `With(values...)` / `NewProvider` | `ctx.with(v)`, `with_shared(arc)` | ✅ | Matched by type (a trait object through `with_shared`), captive for a `single` like a stored value. | [`composer.rs`](miruken/src/composer.rs#L268) |
+| `Options`, `Option[T]`, `GetOptions`, `GetOptionsInto`, `MergeOptions` | `Options` trait with `#[derive(Options)]` (`Option<T>` fills, `Vec` appends, zero values fill), `ctx.with_options(o)`, `options::<T>()`, `options_into(&mut t)` | ✅ | Go's reflection errors (nil or non-struct options) are compile errors. `HttpOptions` and `AuthorizeOptions` are options; login module options are a `with` value, as in Go. | [`options.rs`](miruken/src/options.rs#L46)<br>[`macros`](miruken-macros/src/lib.rs#L1561) |
+| `CallbackSemantics`: `BestEffort`, `Broadcast`, `Notify`, `CallWith`, `GetSemantics` | `ctx.best_effort()`, `broadcast()`, `notify()`, `call_with(Semantics)`, `semantics()` | ✅ | They apply to the whole call wherever the layer is, and not to nested calls. A best-effort request with no answer fails with `NoResponse` (Go returns a zero value). `publish` uses `notify`. | [`layer.rs`](miruken/src/layer.rs#L241)<br>[`composer.rs`](miruken/src/composer.rs#L304) |
+| `AddHandlers` / `AppendHandlers` / `InsertHandlers` / `RemoveHandlers` / `ResetHandlers` / `MutableHandlers` | `ctx.with_handler(h)`, `with_handlers([..])`, `HandlerList` (`append`, `insert`, `remove::<T>`, `reset`, `clear`) as a layer (`with_handler_list`) or a context's own (`ctx.handlers()`, `insert_handler`, `remove_handler::<T>`) | ✅ | Removal matches the handler's type, not an instance. `HandlerInstance::raw` takes a hand-written `Handler`. | [`layer.rs`](miruken/src/layer.rs#L163)<br>[`context.rs`](miruken/src/context.rs#L248) |
+| `FilterFunc`, `ProceedFunc`, `Reentrant` | `Interceptor` trait, `Proceed`, `ctx.intercept(i)` / `ctx.reentrant(i)` | ✅ | A trait rather than a closure (a closure can't return a future borrowing its arguments). Nested calls skip a non-reentrant interceptor, as Go's `Composition` does. | [`layer.rs`](miruken/src/layer.rs#L336) |
+| `SuppressDispatch` | none | ➖ | Layers never dispatch to themselves as plain instances, so there is nothing to suppress. | — |
+| `CanInfer`, `CanBatch`, `CanFilter`, `CanDispatch` callback opt-outs | none (internal checks) | ➖ | Semantics and options are composer state, not callbacks, so inference, batching and filters never see them. | — |
 
 ## 7. Setup and features (`setup` package)
 
@@ -127,7 +129,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | `Bootstrap` (`Startup`/`Shutdown`, `Options{StartupTimeout, ShutdownTimeout}`), `ContextAsync()` | none | ❌ | There are no startup or shutdown hooks. Run them yourself after `build()`. | — |
 | `ExcludeSpecs(..)` | none | ❌ | Exclude a type by not registering it. | — |
 | `Parsers`, `Observers`, `Factory` | none | ➖ | The macro builds descriptors. | [`macros`](miruken-macros/src/lib.rs#L23) |
-| `With(..)`, `Options(..)`, `Builders(..)` on the builder | none | ❌ | See §6. | — |
+| `With(..)`, `Options(..)`, `Builders(..)` on the builder | `Setup::with(v)`, `with_shared(arc)`, `with_options(o)` | ✅ | Root layers of the built context, seen by its children. `Builders(..)` has no separate form: chain the composer's builder methods. | [`setup.rs`](miruken/src/setup.rs#L126) |
 
 ## 8. Inference (`infer.go`)
 
@@ -143,7 +145,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 |---|---|---|---|---|
 | `context.New`, `NewChild`, `Parent` | `Setup::build()`, `ctx.child()`, `ctx.parent()` | ✅ | | [`context.rs`](miruken/src/context.rs#L186)<br>[`context.rs`](miruken/src/context.rs#L196) |
 | `Store` | `ctx.store(v)`, `store_shared(arc)` | ✅ | | [`context.rs`](miruken/src/context.rs#L211) |
-| `AddHandlers` on a context | `add_handler`, `add_shared_handler` | ✅ | Visible to the context and its descendants. | [`context.rs`](miruken/src/context.rs#L228) |
+| `AddHandlers` on a context | `add_handler`, `add_shared_handler`, `insert_handler`, `remove_handler::<T>`, `handlers()` | ✅ | Visible to the context and its descendants. | [`context.rs`](miruken/src/context.rs#L228) |
 | `End(reason)`, `Dispose`, `State` | `ctx.end()`, `ctx.is_ended()` | ⚠️ | There's no end *reason* and no `State` enum. Ending cascades to children. | [`context.rs`](miruken/src/context.rs#L240) |
 | `Children`, `HasChildren`, `Root` | none (internally `Scope` keeps weak children and a crate-private `root()`) | ❌ | Not exposed. Nothing needed it. | [`context.rs`](miruken/src/context.rs#L20)<br>[`context.rs`](miruken/src/context.rs#L61) |
 | `Unwind`, `UnwindToRoot` | none | ❌ | | — |
@@ -259,7 +261,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | Go | Rust | Status | Notes | Source |
 |---|---|---|---|---|
 | `http.Router`, `Policy`, `PolicyFunc`, `Pipeline`, `Client`, `BasicAuth`, `Format` | client router for `http(s)` routes, `HttpPolicy`, `WithClient` | ✅ | | [`client.rs`](miruken-http/src/client.rs#L152)<br>[`client.rs`](miruken-http/src/client.rs#L277)<br>[`client.rs`](miruken-http/src/client.rs#L233) |
-| `http.Options` via `BuildUp` | `HttpOptions` stored in the context | ⚠️ | There's no options system. | [`client.rs`](miruken-http/src/client.rs#L94) |
+| `http.Options` via `BuildUp` | `HttpOptions` as `Options`: `ctx.with_options(..)`, `Setup::with_options(..)` | ✅ | Options stored in the context are still read, after the layers', for one release. | [`client.rs`](miruken-http/src/client.rs#L99) |
 | `httpsrv.PolyHandler` (`/process`, `/publish`) | `miruken_http::router(ctx)` (axum) | ✅ | `/publish` really publishes; Go treats it as process, which looks like a bug. | [`server.rs`](miruken-http/src/server.rs#L78) |
 | `StatusCodeMapper` per error type | one `#[maps(key = "http:status-code")]` on `&Error` | ✅ | | [`server.rs`](miruken-http/src/server.rs#L232) |
 | `httpsrv.H[..]`, `M[..]`, `Handler`, `Middleware`, `Use(..)` (resolve http handlers and middleware through miruken) | `request_scope(ctx)` layer + `RequestContext` extractor | ⚠️ | axum handlers are plain functions. Middleware comes from tower and axum, not miruken. | [`scope.rs`](miruken-http/src/scope.rs#L48)<br>[`scope.rs`](miruken-http/src/scope.rs#L113) |
@@ -278,10 +280,6 @@ port**), written as idiomatic Rust. Once a task lands, update its rows here.
 
 | Gap | Tasks |
 |---|---|
-| Builders: `BuildUp`, `With`, `AddHandlers` per call, `MutableHandlers` | B1, B6 |
-| Call semantics: `BestEffort`, `Broadcast`, `Notify` | B2 |
-| Options: `Options`, `GetOptions`, `MergeOptions`, `FromOptions`; moving the stand-ins onto it | B3, B4 |
-| Per-call filters, `FilterOptions`, `FilterFunc`/`Reentrant` | B5 |
 | `HandleContext` and `CallbackArg` in handlers; public callbacks; binding metadata | D1, D2, D3 |
 | General constraints (`Metadata`, `Qualifier`, custom), `provides.For`/`ForGraph`, authorization constraints | K1, K2, K3 |
 | Variance and implied resolution (declared once, since Rust can't discover assignability) | A1, A2 |
@@ -291,7 +289,7 @@ port**), written as idiomatic Rust. Once a task lands, update its rows here.
 | Graph traversal, axes, `HandleAxis`, `Axis(..)` | X3, X4 |
 | `Contextual`, deterministic disposal (`Disposable`) | X5, X6 |
 | Rooted and `Lazy` captive checks; custom lifestyles, `ErrScopeInactiveContext` | Y1, Y2 |
-| Filter stages, `FilteredScope`, `PipeComposer`, `Abort`/`Fail` | F1 |
+| Filter stages, `FilteredScope` (`AddFilters`/`RemoveFilters`), `PipeComposer`, `Abort`/`Fail` | F1 |
 | `effect.Async`/`Group`/`Ensure`; batch completion results, `RouteReply` | E1, E2 |
 | Fallible features, `FeatureFunc`, `FeatureSet`, `DependsOn`, `Tag`, `AfterInstall`, `Bootstrap`, `ExcludeSpecs`, observers | U1, U2, U3, U4 |
 | Keyed stash, `Timespan` | N1, N2 |
@@ -304,6 +302,6 @@ port**), written as idiomatic Rust. Once a task lands, update its rows here.
 Out of scope, because Rust can't express it or makes it moot (➖):
 - promises and `either` (native `async` and `Result`)
 - runtime reflection helpers (`runtime_test.go`, `internal/*`), `BindingParser`/`HandlerInfoFactory` (the macro parses bindings at compile time; U4 ports the observers)
-- `Trampoline`, `Composition`, the `Resolves` callback (plumbing; B1–B6 and the inference registry give the behaviour)
+- `Trampoline`, `Composition`, the `Resolves` callback (plumbing; the composer's layers and the inference registry give the behaviour)
 - `cmd/miruken` code generation (`discover`)
 - nil slices encoded as `null` (Rust has no nil `Vec`; use `Option<Vec<T>>`)

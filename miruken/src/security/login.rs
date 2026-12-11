@@ -431,11 +431,10 @@ impl Context {
     }
 }
 
-/// Creates the module `entry` names, giving the factory its options through a
-/// stash (Go: `creates.Key[Module](miruken.BuildUp(h, miruken.With(opts)), name)`).
+/// Creates the module `entry` names, giving the factory its options as a value layer
+/// (Go: `creates.Key[Module](miruken.BuildUp(h, miruken.With(opts)), name)`).
 async fn create_module(composer: &Composer, entry: ModuleEntry) -> Result<AnyModule, Error> {
-    let composer = composer.with_stash();
-    composer.stash().put(ModuleOptions(entry.options));
+    let composer = composer.with(ModuleOptions(entry.options));
     let module = composer
         .policy::<Creates>()
         .resolve_key::<AnyModule>(Key::name(entry.module.clone()))

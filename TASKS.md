@@ -136,12 +136,12 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] I3 | Inference: port Go's inference tests and `Setup::without_inference` | I2 |
 | [x] R1 | `HandleResult` with Go's handled/stop/error and combinators | — |
 | [x] R2 | Stop through handler methods, filters and every dispatch loop | R1 |
-| [ ] B1 | Composer layers: `with`, `with_handler`, `with_handlers` | — |
-| [ ] B2 | Call semantics: `best_effort`, `broadcast`, `notify` | B1 |
-| [ ] B3 | Options: `Options` trait, `#[derive(Options)]`, `with_options`, `FromOptions` | B1 |
-| [ ] B4 | Move the stand-ins onto options | B3 |
-| [ ] B5 | Per-call filters, filter options and `Reentrant` | B1, B3 |
-| [ ] B6 | Mutable handler lists | B1 |
+| [x] B1 | Composer layers: `with`, `with_handler`, `with_handlers` | — |
+| [x] B2 | Call semantics: `best_effort`, `broadcast`, `notify` | B1 |
+| [x] B3 | Options: `Options` trait, `#[derive(Options)]`, `with_options`, `FromOptions` | B1 |
+| [x] B4 | Move the stand-ins onto options | B3 |
+| [x] B5 | Per-call filters, filter options and `Reentrant` | B1, B3 |
+| [x] B6 | Mutable handler lists | B1 |
 | [ ] D1 | A `HandleContext` parameter | — |
 | [ ] D2 | Public callbacks and results | — |
 | [ ] D3 | Binding metadata | — |

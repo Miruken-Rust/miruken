@@ -212,6 +212,62 @@ impl FilterSpec {
     }
 }
 
+/// Filter settings for the calls through a composer (Go's `FilterOptions`):
+/// [`Composer::use_filters`], [`skip_filters`](Composer::skip_filters) and
+/// [`enable_filters`](Composer::enable_filters) add them as [`Options`](crate::Options).
+#[derive(Clone, Debug, Default, crate::Options)]
+#[non_exhaustive]
+pub struct FilterOptions {
+    /// Filters added to every binding a call reaches, except for
+    /// [`Provides`](crate::Provides), which never runs filters (Go's `Providers`).
+    pub providers: Vec<FilterSpec>,
+    /// `Some(true)` skips every filter that isn't required; `Some(false)` runs them
+    /// even on `skip_filters` bindings; `None` leaves it to the binding (Go's
+    /// `SkipFilters`).
+    pub skip_filters: Option<bool>,
+}
+
+impl FilterOptions {
+    /// Options adding `filters` (Go's `ProvideFilters`).
+    pub fn providers(filters: impl IntoIterator<Item = FilterSpec>) -> Self {
+        FilterOptions {
+            providers: filters.into_iter().collect(),
+            skip_filters: None,
+        }
+    }
+
+    /// Options skipping (`true`) or running (`false`) filters that aren't required.
+    pub fn skip(skip: bool) -> Self {
+        FilterOptions {
+            providers: Vec::new(),
+            skip_filters: Some(skip),
+        }
+    }
+}
+
+impl Composer {
+    /// A composer whose calls run `filters` on every binding they reach, after the
+    /// binding's own (Go's `UseFilters` / `ProvideFilters`).
+    #[must_use]
+    pub fn use_filters(&self, filters: impl IntoIterator<Item = FilterSpec>) -> Composer {
+        self.with_options(FilterOptions::providers(filters))
+    }
+
+    /// A composer whose calls skip every filter that isn't required (Go's
+    /// `DisableFilters`).
+    #[must_use]
+    pub fn skip_filters(&self) -> Composer {
+        self.with_options(FilterOptions::skip(true))
+    }
+
+    /// A composer whose calls run filters, even on `skip_filters` bindings, unless a
+    /// later layer skips them (Go's `EnableFilters`).
+    #[must_use]
+    pub fn enable_filters(&self) -> Composer {
+        self.with_options(FilterOptions::skip(false))
+    }
+}
+
 impl fmt::Debug for HandleContext<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HandleContext")

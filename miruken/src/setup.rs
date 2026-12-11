@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use crate::binding::{BindingKind, Source};
 use crate::composer::DynHandler;
+use crate::layer::Layer;
 use crate::{
     Binding, Callback, Composer, Context, Describe, Filter, FilterSpec, HandleResult, Handler,
-    HandlerDescriptor, Instance, Key, PolicyRef, Provides,
+    HandlerDescriptor, Instance, Key, Options, PolicyRef, Provides,
 };
 
 enum Entry {
@@ -29,6 +30,8 @@ pub struct Setup {
     types: HashSet<TypeId>,
     filters: Vec<FilterSpec>,
     without_inference: bool,
+    /// Root layers ([`with`](Setup::with), [`with_options`](Setup::with_options)).
+    layers: Vec<Layer>,
 }
 
 impl Setup {
@@ -104,11 +107,36 @@ impl Setup {
         self
     }
 
+    /// Makes `value` resolvable (as `T`) from every context built (Go's
+    /// `setup.With`): a root layer, as [`Composer::with`] adds per call.
+    pub fn with<T: Send + Sync + 'static>(self, value: T) -> Self {
+        self.with_shared(Arc::new(value))
+    }
+
+    /// Like [`with`](Self::with) for a value already in an `Arc`; `T` may be a trait
+    /// object.
+    pub fn with_shared<T: ?Sized + Send + Sync + 'static>(mut self, value: Arc<T>) -> Self {
+        self.layers
+            .push(Layer::Value(Key::of::<T>(), Instance::of(value)));
+        self
+    }
+
+    /// Options every call sees (Go's `setup.Options`): a root layer, as
+    /// [`Composer::with_options`] adds per call. Several merge, the last added first.
+    pub fn with_options<T: Options>(mut self, options: T) -> Self {
+        self.layers.push(Layer::Options(Arc::new(options)));
+        self
+    }
+
     /// The root [`Context`].
     pub fn build(self) -> Context {
         let filters: Arc<[FilterSpec]> = self.filters.into();
         let registry = Registry::new(self.entries, filters.clone(), !self.without_inference);
-        Context::from_composer(Composer::new(registry).with_filters(filters))
+        let mut composer = Composer::new(registry).with_filters(filters);
+        for layer in self.layers {
+            composer = composer.with_layer(layer);
+        }
+        Context::from_composer(composer)
     }
 }
 
@@ -381,6 +409,7 @@ impl fmt::Debug for Setup {
             .field("entries", &self.entries.len())
             .field("filters", &self.filters)
             .field("without_inference", &self.without_inference)
+            .field("layers", &self.layers.len())
             .finish_non_exhaustive()
     }
 }

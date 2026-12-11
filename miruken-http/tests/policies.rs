@@ -50,7 +50,7 @@ fn client(options: HttpOptions) -> miruken::Context {
     ctx
 }
 
-async fn echoed(ctx: &miruken::Context, url: String) -> Result<String, Error> {
+async fn echoed(ctx: &miruken::Composer, url: String) -> Result<String, Error> {
     let routed = Routed::new(
         GetQuote {
             symbol: "MSFT".into(),
@@ -101,6 +101,28 @@ async fn a_policy_adds_a_header() {
     let url = echo("x-tenant").await;
     let ctx = client(HttpOptions::new().policy(AddHeader("x-tenant", "acme")));
     assert_eq!(echoed(&ctx, url).await.unwrap(), "acme");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_added_per_call() {
+    let url = echo("x-tenant").await;
+    let ctx = miruken::Setup::new().install(common::feature()).build();
+    let tenant = ctx.with_options(HttpOptions::new().policy(AddHeader("x-tenant", "per-call")));
+    assert_eq!(echoed(&tenant, url.clone()).await.unwrap(), "per-call");
+    assert_eq!(echoed(&ctx, url).await.unwrap(), "<none>");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn per_call_policies_run_before_stored_ones() {
+    let url = echo("x-tenant").await;
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let ctx = client(HttpOptions::new().policy(Record("stored", log.clone())));
+    let composer = ctx.with_options(HttpOptions::new().policy(Record("call", log.clone())));
+    echoed(&composer, url).await.unwrap();
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["call before", "stored before", "stored after", "call after"]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

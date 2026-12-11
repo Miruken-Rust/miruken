@@ -6,18 +6,15 @@ use std::sync::Arc;
 
 use crate::api::stash::{Lookup, StashFrame};
 use crate::batch::BatchState;
-use crate::binding::Source;
 use crate::context::Scope;
+use crate::layer::{self, Layer, LayerNode};
 use std::marker::PhantomData;
 
 use crate::{
-    BoxFuture, Callback, Creates, Error, FilterSpec, HandleResult, HandlerDescriptor, Instance,
-    Key, Lifestyle, Maps, Policy, PolicyRef, Provides, Variance,
+    BoxFuture, Callback, Creates, Describe, Error, FilterSpec, HandleResult, HandlerInstance,
+    HandlerList, Instance, Interceptor, Key, Lifestyle, Maps, Policy, PolicyRef, Provides,
+    Semantics, Variance,
 };
-
-/// A handler instance with its descriptor, dispatched outside the registry: a batcher
-/// that is also a handler, or a handler added to a context.
-pub(crate) type HandlerInstance = (Arc<HandlerDescriptor>, Instance);
 
 /// Anything that can accept callbacks. Implement it directly for a hand-written
 /// handler (Go's `Handle(callback, greedy, composer)` method).
@@ -111,6 +108,12 @@ pub struct Composer {
     /// The registry's global filters ([`Setup::filter`](crate::Setup::filter)), also
     /// applied to batch handlers and handlers added to a context.
     filters: Arc<[FilterSpec]>,
+    /// Per-call layers ([`with`](Composer::with), [`broadcast`](Composer::broadcast),
+    /// ..), the most recently added first.
+    layers: Option<Arc<LayerNode>>,
+    /// The layers this composer inherited from the call that handed it to a handler
+    /// (Go's `Composition`): semantics and non-reentrant interceptors skip them.
+    boundary: Option<Arc<LayerNode>>,
 }
 
 impl Composer {
@@ -123,6 +126,8 @@ impl Composer {
             batch: None,
             stash: None,
             filters: Arc::from([]),
+            layers: None,
+            boundary: None,
         }
     }
 
@@ -131,19 +136,62 @@ impl Composer {
         Composer { filters, ..self }
     }
 
+    /// Offers `cb` to this composer's layers, then its context and the registered
+    /// handlers (Go's `Handler.Handle`). Greedy offers it to every handler.
     pub async fn handle(&self, cb: &mut Callback<'_>, greedy: bool) -> HandleResult {
         if self.scope.is_ended() {
             return HandleResult::NOT_HANDLED.with_error(Error::ContextEnded {
                 callback: format!("{cb:?}"),
             });
         }
+        if self.layers.is_none() {
+            return self.handle_context(cb, greedy).await;
+        }
+        let semantics = layer::semantics(self.layers.as_ref(), self.boundary.as_ref());
+        let greedy = semantics.broadcast.unwrap_or(greedy);
+        // Handlers get a composer whose layers all count as inherited.
+        let composed = Composer {
+            boundary: self.layers.clone(),
+            ..self.clone()
+        };
+        let result = layer::walk(
+            &composed,
+            self.layers.as_ref(),
+            self.boundary.as_ref(),
+            true,
+            cb,
+            greedy,
+        )
+        .await;
+        if semantics.is_best_effort() {
+            layer::best_effort(result)
+        } else {
+            result
+        }
+    }
+
+    /// `Error::Captive` if a `single` is being resolved: a value stored in a context
+    /// or a layer (or provided by a handler added to one) can't go into it.
+    pub(crate) fn captive_stored(&self, cb: &Callback<'_>) -> Option<HandleResult> {
+        self.single_ancestor().map(|single| {
+            HandleResult::NOT_HANDLED.with_error(Error::Captive {
+                dependency: cb.key().to_string(),
+                single: single.to_string(),
+                stored: true,
+            })
+        })
+    }
+
+    /// The part of [`handle`](Self::handle) below the layers: batch handlers, the
+    /// stash, the context and the registry.
+    pub(crate) async fn handle_context(&self, cb: &mut Callback<'_>, greedy: bool) -> HandleResult {
         let mut result = HandleResult::NOT_HANDLED;
         let provides = cb.policy().is::<Provides>();
         // Batchers that are also handlers see callbacks first (Go's `batchHandler.Handle`).
         if !provides {
             if let Some(handlers) = self.batch.as_ref().map(|b| b.handlers()) {
                 if !handlers.is_empty() {
-                    result = self.dispatch_instances(&handlers, cb, greedy).await;
+                    result = self.dispatch_instances(handlers.iter(), cb, greedy).await;
                     if result.is_stop() || (result.is_handled() && !greedy) {
                         return result;
                     }
@@ -160,12 +208,8 @@ impl Composer {
                 _ => self.scope.provide_stored(cb, greedy),
             };
             if result.is_handled() {
-                if let Some(single) = self.single_ancestor() {
-                    return HandleResult::NOT_HANDLED.with_error(Error::Captive {
-                        dependency: cb.key().to_string(),
-                        single: single.to_string(),
-                        stored: true,
-                    });
+                if let Some(captive) = self.captive_stored(cb) {
+                    return captive;
                 }
                 if !greedy {
                     return result;
@@ -175,14 +219,10 @@ impl Composer {
         // Handlers added to this context or an ancestor (Go's `context.AddHandlers`).
         let added = self.scope.handlers();
         if !added.is_empty() {
-            let r = self.dispatch_instances(&added, cb, greedy).await;
+            let r = self.dispatch_instances(added.iter(), cb, greedy).await;
             if provides && r.is_handled() {
-                if let Some(single) = self.single_ancestor() {
-                    return HandleResult::NOT_HANDLED.with_error(Error::Captive {
-                        dependency: cb.key().to_string(),
-                        single: single.to_string(),
-                        stored: true,
-                    });
+                if let Some(captive) = self.captive_stored(cb) {
+                    return captive;
                 }
             }
             result = result.or(r);
@@ -194,23 +234,116 @@ impl Composer {
     }
 
     /// Offers `cb` to handler instances in order, like the registry does.
-    async fn dispatch_instances(
+    pub(crate) async fn dispatch_instances(
         &self,
-        handlers: &[HandlerInstance],
+        handlers: impl Iterator<Item = &HandlerInstance>,
         cb: &mut Callback<'_>,
         greedy: bool,
     ) -> HandleResult {
         let mut result = HandleResult::NOT_HANDLED;
-        for (descriptor, instance) in handlers {
+        for handler in handlers {
             if result.is_stop() || (result.is_handled() && !greedy) {
                 break;
             }
-            let source = Source::Instance(instance.clone());
-            let r: BoxFuture<'_, HandleResult> =
-                Box::pin(descriptor.dispatch(&source, cb, greedy, self, &self.filters));
-            result = result.or(r.await);
+            result = result.or(handler.handle(cb, greedy, self, &self.filters).await);
         }
         result
+    }
+
+    pub(crate) fn with_layer(&self, layer: Layer) -> Composer {
+        Composer {
+            layers: Some(LayerNode::push(self.layers.clone(), layer)),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn layers(&self) -> Option<&Arc<LayerNode>> {
+        self.layers.as_ref()
+    }
+
+    /// A composer whose calls can resolve `value` as a `T` (Go's `With(value)`), ahead
+    /// of values stored in the context. Like a stored value, it can't be injected into
+    /// a `single` ([`Error::Captive`]).
+    #[must_use]
+    pub fn with<T: Send + Sync + 'static>(&self, value: T) -> Composer {
+        self.with_shared(Arc::new(value))
+    }
+
+    /// Like [`with`](Self::with) for a value already in an `Arc`; `T` may be a trait
+    /// object.
+    #[must_use]
+    pub fn with_shared<T: ?Sized + Send + Sync + 'static>(&self, value: Arc<T>) -> Composer {
+        self.with_layer(Layer::Value(Key::of::<T>(), Instance::of(value)))
+    }
+
+    /// A composer whose calls are offered to `handler` first (Go's `AddHandlers`):
+    /// before handlers added by earlier layers, the context and the registered
+    /// handlers. Values it provides can't be injected into a `single`.
+    #[must_use]
+    pub fn with_handler<T: Describe>(&self, handler: T) -> Composer {
+        self.with_handlers([HandlerInstance::new(handler)])
+    }
+
+    /// Like [`with_handler`](Self::with_handler) for several handlers, tried in order.
+    #[must_use]
+    pub fn with_handlers(&self, handlers: impl IntoIterator<Item = HandlerInstance>) -> Composer {
+        self.with_layer(Layer::Handlers(handlers.into_iter().collect()))
+    }
+
+    /// Like [`with_handlers`](Self::with_handlers) for a [`HandlerList`] that can
+    /// change between calls (Go's `MutableHandlers` as a builder).
+    #[must_use]
+    pub fn with_handler_list(&self, list: HandlerList) -> Composer {
+        self.with_layer(Layer::List(list))
+    }
+
+    /// A composer whose calls go to every handler, like
+    /// [`command_all`](Self::command_all) (Go's `Broadcast`). Nested calls made by
+    /// the handlers are not affected.
+    #[must_use]
+    pub fn broadcast(&self) -> Composer {
+        self.call_with(Semantics::BROADCAST)
+    }
+
+    /// A composer whose calls succeed when nothing handles them (Go's `BestEffort`).
+    /// A command then returns `Ok`; a request still fails, with
+    /// [`Error::NoResponse`], as it has no value to return. Other failures are kept.
+    #[must_use]
+    pub fn best_effort(&self) -> Composer {
+        self.call_with(Semantics::BEST_EFFORT)
+    }
+
+    /// [`broadcast`](Self::broadcast) and [`best_effort`](Self::best_effort) (Go's
+    /// `Notify`), as [`publish`](Self::publish) uses.
+    #[must_use]
+    pub fn notify(&self) -> Composer {
+        self.call_with(Semantics::NOTIFY)
+    }
+
+    /// A composer with these call semantics (Go's `CallWith`). A setting left `None`
+    /// comes from an earlier layer; the most recently added layer's setting wins.
+    #[must_use]
+    pub fn call_with(&self, semantics: Semantics) -> Composer {
+        self.with_layer(Layer::Semantics(semantics))
+    }
+
+    /// The semantics this composer's calls use (Go's `GetSemantics`).
+    pub fn semantics(&self) -> Semantics {
+        layer::semantics(self.layers.as_ref(), self.boundary.as_ref())
+    }
+
+    /// A composer whose calls go through `interceptor` first (Go's `FilterFunc` used as
+    /// a builder). Nested calls made while handling them skip it.
+    #[must_use]
+    pub fn intercept(&self, interceptor: impl Interceptor) -> Composer {
+        self.with_layer(Layer::Intercept(Arc::new(interceptor), false))
+    }
+
+    /// Like [`intercept`](Self::intercept), but nested calls go through
+    /// `interceptor` again (Go's `Reentrant`).
+    #[must_use]
+    pub fn reentrant(&self, interceptor: impl Interceptor) -> Composer {
+        self.with_layer(Layer::Intercept(Arc::new(interceptor), true))
     }
 
     /// Sends a command to the first handler that accepts it.
@@ -438,17 +571,13 @@ impl Composer {
 
     pub(crate) fn push(&self, key: Key, lifestyle: Lifestyle, open: Option<usize>) -> Composer {
         Composer {
-            handler: self.handler.clone(),
-            scope: self.scope.clone(),
-            batch: self.batch.clone(),
-            stash: self.stash.clone(),
-            filters: self.filters.clone(),
             stack: Some(Arc::new(Frame {
                 key,
                 lifestyle,
                 open,
                 parent: self.stack.clone(),
             })),
+            ..self.clone()
         }
     }
 
@@ -460,12 +589,9 @@ impl Composer {
 
     pub(crate) fn with_scope(&self, scope: Arc<Scope>) -> Composer {
         Composer {
-            handler: self.handler.clone(),
             scope,
             stack: None,
-            batch: self.batch.clone(),
-            stash: self.stash.clone(),
-            filters: self.filters.clone(),
+            ..self.clone()
         }
     }
 
@@ -655,6 +781,7 @@ impl fmt::Debug for Composer {
             .field("resolving", &self.stack.as_ref().map(|frame| &frame.key))
             .field("batching", &self.batch.is_some())
             .field("stash", &self.stash.is_some())
+            .field("layers", &self.layers.is_some())
             .finish_non_exhaustive()
     }
 }

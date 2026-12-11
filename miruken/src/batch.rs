@@ -10,7 +10,7 @@ use std::task::{Context, Poll};
 
 use futures::channel::oneshot;
 
-use crate::composer::HandlerInstance;
+use crate::HandlerInstance;
 use crate::{BoxFuture, Composer, Describe, Error, HandlerDescriptor, Instance};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -94,7 +94,10 @@ impl BatchState {
         if let Some(entry) = batchers.iter_mut().find(|e| e.type_id == TypeId::of::<B>()) {
             let batcher = entry.typed.clone().downcast::<B>().ok()?;
             if let (None, Some(describe)) = (&entry.handler, describe) {
-                entry.handler = Some((Arc::new(describe()), Instance::of(batcher.clone())));
+                entry.handler = Some(HandlerInstance::from_parts(
+                    Arc::new(describe()),
+                    Instance::of(batcher.clone()),
+                ));
             }
             return Some(batcher);
         }
@@ -103,7 +106,9 @@ impl BatchState {
             type_id: TypeId::of::<B>(),
             typed: batcher.clone(),
             batcher: batcher.clone(),
-            handler: describe.map(|describe| (Arc::new(describe()), Instance::of(batcher.clone()))),
+            handler: describe.map(|describe| {
+                HandlerInstance::from_parts(Arc::new(describe()), Instance::of(batcher.clone()))
+            }),
         });
         Some(batcher)
     }

@@ -1546,3 +1546,104 @@ fn expand(
         ::miruken::__register!(#self_ty);
     }
 }
+
+/// Implements `miruken::Options` for a struct, merging field by field like Go's
+/// `MergeOptions`:
+///
+/// - `Option<T>`: filled when `None`;
+/// - `Vec<T>`: appends the other's items;
+/// - `#[options(nested)]`: merged with the field type's own `Options` impl;
+/// - `#[options(skip)]`: left alone;
+/// - anything else: filled when it equals its `Default` (needs `PartialEq + Default`).
+///
+/// The struct itself must be `Clone + Default`.
+#[proc_macro_derive(Options, attributes(options))]
+pub fn derive_options(item: TokenStream) -> TokenStream {
+    match derive_options_impl(item.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+enum MergeRule {
+    Fill,
+    Append,
+    Nested,
+    Skip,
+    Default,
+}
+
+fn merge_rule(field: &syn::Field) -> syn::Result<MergeRule> {
+    let mut rule = None;
+    for attr in field.attrs.iter().filter(|a| a.path().is_ident("options")) {
+        attr.parse_nested_meta(|meta| {
+            let r = if meta.path.is_ident("nested") {
+                MergeRule::Nested
+            } else if meta.path.is_ident("skip") {
+                MergeRule::Skip
+            } else {
+                return Err(meta.error("expected `nested` or `skip`"));
+            };
+            if rule.replace(r).is_some() {
+                return Err(meta.error("only one of `nested` and `skip` is allowed"));
+            }
+            Ok(())
+        })?;
+    }
+    if let Some(rule) = rule {
+        return Ok(rule);
+    }
+    Ok(match last_segment(&field.ty).map(|s| s.ident.to_string()) {
+        Some(name) if name == "Option" => MergeRule::Fill,
+        Some(name) if name == "Vec" => MergeRule::Append,
+        _ => MergeRule::Default,
+    })
+}
+
+fn derive_options_impl(item: TokenStream2) -> syn::Result<TokenStream2> {
+    let input: syn::DeriveInput = syn::parse2(item)?;
+    let syn::Data::Struct(data) = &input.data else {
+        return Err(syn::Error::new(
+            input.ident.span(),
+            "#[derive(Options)] needs a struct",
+        ));
+    };
+    let mut merges = Vec::new();
+    for (i, field) in data.fields.iter().enumerate() {
+        let member = match &field.ident {
+            Some(ident) => syn::Member::Named(ident.clone()),
+            None => syn::Member::Unnamed(syn::Index::from(i)),
+        };
+        let ty = &field.ty;
+        merges.push(match merge_rule(field)? {
+            MergeRule::Fill => quote_spanned! {field.span()=>
+                if self.#member.is_none() {
+                    self.#member = ::core::clone::Clone::clone(&from.#member);
+                }
+            },
+            MergeRule::Append => quote_spanned! {field.span()=>
+                self.#member.extend(from.#member.iter().cloned());
+            },
+            MergeRule::Nested => quote_spanned! {field.span()=>
+                ::miruken::Options::merge(&mut self.#member, &from.#member);
+            },
+            MergeRule::Skip => quote! {},
+            MergeRule::Default => quote_spanned! {field.span()=>
+                if self.#member == <#ty as ::core::default::Default>::default() {
+                    self.#member = ::core::clone::Clone::clone(&from.#member);
+                }
+            },
+        });
+    }
+    let name = &input.ident;
+    let (impl_generics, ty_generics, where_clause) = input.generics.split_for_impl();
+    Ok(quote! {
+        #[automatically_derived]
+        impl #impl_generics ::miruken::Options for #name #ty_generics #where_clause {
+            #[allow(unused_variables, clippy::clone_on_copy)]
+            fn merge(&mut self, from: &Self) {
+                #(#merges)*
+            }
+        }
+    })
+}

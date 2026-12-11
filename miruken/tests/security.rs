@@ -237,6 +237,26 @@ fn authorize_requires_policy() {
 }
 
 #[test]
+fn authorize_requires_policy_per_call() {
+    let ctx = with_subject(&Setup::new().build(), Subject::new());
+    let action = TransferFunds { amount: 1000 };
+    let strict = ctx.with_options(AuthorizeOptions {
+        require_policy: true,
+    });
+    assert!(!block_on(strict.authorize(&action)).unwrap());
+    // Only for calls through that composer.
+    assert!(block_on(ctx.authorize(&action)).unwrap());
+    // Root options apply to every call.
+    let root = Setup::new()
+        .with_options(AuthorizeOptions {
+            require_policy: true,
+        })
+        .build();
+    let root = with_subject(&root, Subject::new());
+    assert!(!block_on(root.authorize(&action)).unwrap());
+}
+
+#[test]
 fn authorize_granted() {
     let ctx = with_subject(&setup(), Subject::new());
     assert!(block_on(ctx.authorize(&TransferFunds { amount: 1000 })).unwrap());
@@ -378,6 +398,15 @@ fn global_filter_requires_policy() {
     );
 
     let ctx = with_subject(&ctx, Subject::new());
+    assert_eq!(block_on(ctx.request::<&str>(&Ping)).unwrap(), "pong");
+    let strict = ctx.with_options(AuthorizeOptions {
+        require_policy: true,
+    });
+    let result = block_on(strict.request::<&str>(&Ping));
+    assert!(
+        matches!(result, Err(Error::AccessDenied { .. })),
+        "{result:?}"
+    );
     assert_eq!(block_on(ctx.request::<&str>(&Ping)).unwrap(), "pong");
     ctx.store(AuthorizeOptions {
         require_policy: true,

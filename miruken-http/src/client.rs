@@ -78,7 +78,7 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use miruken::api::json::Json;
 use miruken::api::{Routed, Routes};
-use miruken::{handler, Composer, Error, Filter, HandleContext, Instance, Next, Outcome};
+use miruken::{handler, Composer, Error, Filter, HandleContext, Instance, Next, Options, Outcome};
 use reqwest::header::CONTENT_TYPE;
 use reqwest::{Request, Response, StatusCode};
 use serde_json::Value;
@@ -86,9 +86,14 @@ use serde_json::Value;
 const APPLICATION_JSON: &str = "application/json";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Options for [`HttpRouter`] (Go's `http.Options`). Store them in the context to
-/// apply them: `ctx.store(HttpOptions::new().timeout(..))`.
-#[derive(Clone, Default)]
+/// Options for [`HttpRouter`] (Go's `http.Options`), merged like any
+/// [`Options`](miruken::Options): add them per call with
+/// `ctx.with_options(HttpOptions::new().timeout(..))`, or for every call with
+/// `Setup::with_options`.
+///
+/// Options stored in the context (`ctx.store(HttpOptions::new()..)`) are still read,
+/// after every layer's, for one release; prefer `with_options`.
+#[derive(Clone, Default, miruken::Options)]
 #[non_exhaustive]
 #[must_use]
 pub struct HttpOptions {
@@ -317,13 +322,23 @@ impl HttpRouter {
     #[skip_filters]
     #[filter(instance = Routes::schemes(["http", "https"]))]
     #[filter(instance = Publishes)]
-    async fn route(
-        routed: &Routed,
-        composer: Composer,
-        options: Option<Arc<HttpOptions>>,
-    ) -> Result<Instance, Error> {
-        post(routed, &composer, options.as_deref(), false).await
+    async fn route(routed: &Routed, composer: Composer) -> Result<Instance, Error> {
+        let options = http_options(&composer).await?;
+        post(routed, &composer, options.as_ref(), false).await
     }
+}
+
+/// The merged [`HttpOptions`] of `composer`'s layers, then those stored in the
+/// context (the fallback kept for one release).
+async fn http_options(composer: &Composer) -> Result<Option<HttpOptions>, Error> {
+    let mut options = composer.options::<HttpOptions>();
+    if let Some(stored) = composer.resolve::<HttpOptions>().await? {
+        match &mut options {
+            Some(options) => options.merge(&stored),
+            None => options = Some((*stored).clone()),
+        }
+    }
+    Ok(options)
 }
 
 /// Posts published (greedy) routed messages to the publish path; sent ones go on to
@@ -344,8 +359,8 @@ impl Filter for Publishes {
         let Some(routed) = ctx.callback.input::<Routed>().filter(|_| ctx.greedy) else {
             return next.pipe().await;
         };
-        let options = ctx.composer.resolve::<HttpOptions>().await?;
-        let response = post(routed, ctx.composer, options.as_deref(), true).await?;
+        let options = http_options(ctx.composer).await?;
+        let response = post(routed, ctx.composer, options.as_ref(), true).await?;
         Ok(Outcome::Value(response))
     }
 }

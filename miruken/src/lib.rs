@@ -192,8 +192,10 @@ mod error;
 mod filter;
 mod instance;
 mod key;
+mod layer;
 #[cfg(feature = "logs")]
 pub mod logs;
+mod options;
 mod policy;
 mod rt;
 #[cfg(feature = "security")]
@@ -209,14 +211,16 @@ pub use context::Context;
 pub use dependency::{DepSpec, Dependency, Lazy, Resolver};
 pub use effect::{Cascade, Effect, EffectList, Effects};
 pub use error::{Error, HandleResult};
-pub use filter::{Filter, FilterSpec, HandleContext, Next};
+pub use filter::{Filter, FilterOptions, FilterSpec, HandleContext, Next};
 pub use instance::Instance;
 pub use key::Key;
+pub use layer::{HandlerInstance, HandlerList, Interceptor, Proceed, Semantics};
+pub use options::{FromOptions, Options};
 pub use policy::{Creates, Handles, Maps, Policy, PolicyRef, Provides, Variance};
 pub use rt::{block_on, BoxFuture};
 pub use setup::{Feature, Setup};
 
-pub use miruken_macros::{creates, handler, handles, maps, policy, provides, validates};
+pub use miruken_macros::{creates, handler, handles, maps, policy, provides, validates, Options};
 
 // Compile-time guarantees: these travel across `.await` points and threads.
 const _: () = {

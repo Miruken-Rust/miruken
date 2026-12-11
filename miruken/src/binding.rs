@@ -8,8 +8,8 @@ use crate::composer::Reentry;
 use crate::filter::{HandleContext, Next};
 use crate::rt::InstanceCell;
 use crate::{
-    BoxFuture, Callback, Composer, Error, FilterSpec, HandleResult, Instance, Key, Outcome,
-    PolicyRef, Provides,
+    BoxFuture, Callback, Composer, Error, FilterOptions, FilterSpec, HandleResult, Instance, Key,
+    Outcome, PolicyRef, Provides,
 };
 
 /// Where a binding came from.
@@ -517,15 +517,22 @@ impl HandlerDescriptor {
         composer: &Composer,
         globals: &[FilterSpec],
     ) -> Result<Vec<Arc<dyn crate::filter::DynFilter>>, Error> {
+        let options = composer.options::<FilterOptions>().unwrap_or_default();
+        let provides = binding.policy.is::<Provides>();
         let mut specs: Vec<&FilterSpec> = Vec::new();
-        if !binding.policy.is::<Provides>() {
+        if !provides {
             specs.extend(globals);
             specs.extend(&self.filters);
         }
         specs.extend(&binding.filters);
+        if !provides {
+            specs.extend(&options.providers);
+        }
+        // Go's `orderFilters`: an explicit SkipFilters option overrides the binding's.
+        let skip = options.skip_filters.unwrap_or(binding.skip_filters);
         let mut created = Vec::with_capacity(specs.len());
         for spec in specs {
-            if binding.skip_filters && !spec.is_required() {
+            if skip && !spec.is_required() {
                 continue;
             }
             created.push(spec.create(composer).await?);

@@ -4,10 +4,10 @@ use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-use crate::composer::HandlerInstance;
 use crate::rt::InstanceCell;
 use crate::{
-    Callback, Composer, DepSpec, Dependency, Describe, Error, HandleResult, Instance, Key, Outcome,
+    Callback, Composer, DepSpec, Dependency, Describe, Error, HandleResult, HandlerInstance,
+    HandlerList, Instance, Key, Outcome,
 };
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -21,7 +21,7 @@ pub(crate) struct Scope {
     parent: Option<Arc<Scope>>,
     values: Mutex<Vec<(Key, Instance)>>,
     /// Handler instances added with [`Context::add_handler`].
-    handlers: Mutex<Vec<HandlerInstance>>,
+    handlers: HandlerList,
     /// Scoped binding caches, keyed by binding address (bindings live as long as the
     /// registry, which every scope keeps alive through its composer) and requested key
     /// (one binding answers many keys when it is an open provider).
@@ -35,7 +35,7 @@ impl Scope {
         Arc::new(Scope {
             parent: None,
             values: Mutex::new(Vec::new()),
-            handlers: Mutex::new(Vec::new()),
+            handlers: HandlerList::new(),
             cache: Mutex::new(HashMap::new()),
             children: Mutex::new(Vec::new()),
             ended: AtomicBool::new(false),
@@ -46,7 +46,7 @@ impl Scope {
         let child = Arc::new(Scope {
             parent: Some(self.clone()),
             values: Mutex::new(Vec::new()),
-            handlers: Mutex::new(Vec::new()),
+            handlers: HandlerList::new(),
             cache: Mutex::new(HashMap::new()),
             children: Mutex::new(Vec::new()),
             ended: AtomicBool::new(self.is_ended()),
@@ -111,7 +111,7 @@ impl Scope {
         let mut all = Vec::new();
         let mut scope = Some(self);
         while let Some(s) = scope {
-            all.extend(lock(&s.handlers).iter().cloned());
+            all.extend(s.handlers.handlers());
             scope = s.parent.as_deref();
         }
         all
@@ -153,7 +153,7 @@ impl Scope {
         }
         // Drop the instances outside the locks: their Drop impls may use the context.
         let values = std::mem::take(&mut *lock(&self.values));
-        let handlers = std::mem::take(&mut *lock(&self.handlers));
+        let handlers = self.handlers.take();
         let cache = std::mem::take(&mut *lock(&self.cache));
         drop(values);
         drop(handlers);
@@ -231,8 +231,29 @@ impl Context {
 
     /// Like [`add_handler`](Context::add_handler) for a handler already in an `Arc`.
     pub fn add_shared_handler<T: Describe>(&self, handler: Arc<T>) {
-        lock(&self.composer.scope().handlers)
-            .push((Arc::new(T::describe()), Instance::of(handler)));
+        self.composer
+            .scope()
+            .handlers
+            .append(HandlerInstance::shared(handler));
+    }
+
+    /// Adds a handler at `index` among this context's added handlers, `0` being
+    /// the first tried (Go's `InsertHandlers`); an index past the end appends.
+    pub fn insert_handler(&self, index: usize, handler: impl Into<HandlerInstance>) {
+        self.composer.scope().handlers.insert(index, handler);
+    }
+
+    /// Removes the handlers of type `T` added to this context; whether there was
+    /// one (Go's `RemoveHandlers`). Child contexts no longer see them either.
+    pub fn remove_handler<T: 'static>(&self) -> bool {
+        self.composer.scope().handlers.remove::<T>()
+    }
+
+    /// The handlers added to this context (not its ancestors), as a shared
+    /// [`HandlerList`]: changing it changes the context (Go's `Context` embedding
+    /// `MutableHandlers`).
+    pub fn handlers(&self) -> HandlerList {
+        self.composer.scope().handlers.clone()
     }
 
     /// Ends this context and its descendants: their scoped instances and stored

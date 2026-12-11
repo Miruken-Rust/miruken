@@ -170,12 +170,9 @@ impl Composer {
     }
 
     /// Sends a message to every handler that accepts it; none is fine (Go's
-    /// `api.Publish`).
+    /// `api.Publish`, which sends with [`notify`](Composer::notify) semantics).
     pub async fn publish<M: Any + Send + Sync>(&self, message: &M) -> Result<(), Error> {
-        match guarded("publish", self.with_stash().command_all(message)).await {
-            Err(Error::NotHandled { .. }) => Ok(()),
-            other => other,
-        }
+        guarded("publish", self.with_stash().notify().command(message)).await
     }
 
     /// Untyped [`post`](Composer::post).
@@ -193,10 +190,9 @@ impl Composer {
 
     /// Untyped [`publish`](Composer::publish).
     pub async fn publish_message(&self, message: &Message) -> Result<(), Error> {
-        match guarded("publish", dispatch(self, message, true)).await {
-            Err(Error::NotHandled { .. }) => Ok(()),
-            other => other.map(|_| ()),
-        }
+        guarded("publish", dispatch(&self.notify(), message, false))
+            .await
+            .map(|_| ())
     }
 }
 

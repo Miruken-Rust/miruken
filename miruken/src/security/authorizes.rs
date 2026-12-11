@@ -25,10 +25,14 @@ impl Policy for Authorizes {
 /// commands are rejected before they are validated, and inside logging.
 pub const FILTER_ORDER: i32 = 750;
 
-/// Controls [`Composer::authorize_with`] (Go's `authorizes.Options`). Store one in a
-/// context (`ctx.store(AuthorizeOptions { require_policy: true })`) to change what
-/// [`Composer::authorize`] and the [`Required`] filter do there.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Controls [`Composer::authorize_with`] (Go's `authorizes.Options`). Add it as
+/// [`Options`](crate::Options) (`ctx.with_options(AuthorizeOptions { require_policy:
+/// true })`, or `Setup::with_options`) to change what [`Composer::authorize`] and the
+/// [`Required`] filter do.
+///
+/// Options stored in a context (`ctx.store(..)`) are still read, after every layer's,
+/// for one release; prefer `with_options`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, crate::Options)]
 pub struct AuthorizeOptions {
     /// Deny actions no `#[policy(Authorizes)]` method answers. By default they are
     /// granted.
@@ -38,8 +42,8 @@ pub struct AuthorizeOptions {
 impl Composer {
     /// Whether the subject may perform `action` (Go's `authorizes.Access`): the
     /// answer of the first `#[policy(Authorizes)]` method for it. When none answers,
-    /// the action is granted unless the [`AuthorizeOptions`] stored in the context
-    /// require a policy.
+    /// the action is granted unless the composer's [`AuthorizeOptions`] require a
+    /// policy.
     pub async fn authorize<A: Any + Send + Sync>(&self, action: &A) -> Result<bool, Error> {
         let options = self.authorize_options().await?;
         self.authorize_any(Key::of::<A>(), action, options).await
@@ -85,13 +89,14 @@ impl Composer {
             })
     }
 
-    /// The [`AuthorizeOptions`] stored in this context, or the defaults.
+    /// The composer's [`AuthorizeOptions`], then those stored in the context (the
+    /// fallback kept for one release), or the defaults.
     async fn authorize_options(&self) -> Result<AuthorizeOptions, Error> {
-        Ok(self
-            .resolve::<AuthorizeOptions>()
-            .await?
-            .map(|o| *o)
-            .unwrap_or_default())
+        let mut options = self.options::<AuthorizeOptions>().unwrap_or_default();
+        if let Some(stored) = self.resolve::<AuthorizeOptions>().await? {
+            crate::Options::merge(&mut options, &stored);
+        }
+        Ok(options)
     }
 }
 

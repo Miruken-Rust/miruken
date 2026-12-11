@@ -52,6 +52,7 @@ assert_eq!(reply, "Hello World");
 | Filters (handler, method, global; ordering, `required`, `skip_filters`) | Done |
 | Async (runtime-agnostic, `async fn` everywhere) | Done |
 | Lifestyles: transient, `single`, `scoped`, `rooted`; child contexts, handlers added to a context | Done |
+| Per-call builders (Go's `BuildUp`): `with`, `with_handler(s)`, mutable handler lists, call semantics (`broadcast`, `best_effort`, `notify`), options (`#[derive(Options)]`, `with_options`, `FromOptions`), per-call filters and interceptors | Done |
 | Open providers (`#[provides(any)]`) | Done |
 | Custom policies; built-in `Maps` and `Creates` | Done |
 | Effects and cascades | Done |
@@ -69,7 +70,7 @@ assert_eq!(reply, "Hello World");
 | `security/jwt` and `security/jwt/jwks`: JWT login module, JWKS documents over http(s) | Done (`jwt`, `jwks` features) |
 | `api/http` (`miruken-http` crate): server `/process` and `/publish` with mapped error status codes; client router for `http(s)` routes with policies; request-scoped contexts; Basic/Bearer authentication and 401/403 for access denied; OpenAPI 3.1 document and Swagger UI | Done (`security`, `openapi` features) |
 
-There are 432 integration tests: 348 in `miruken` (218 with the default features; one of them runs the compile-fail cases) and 84 in `miruken-http` (51 without its `security` and `openapi` features). There are 33 doctests: 26 in `miruken` (10 with the default features; 2 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 479 integration tests: 393 in `miruken` (262 with the default features; one of them runs the compile-fail cases) and 86 in `miruken-http` (53 without its `security` and `openapi` features). There are 38 doctests: 31 in `miruken` (15 with the default features; 3 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -117,6 +118,8 @@ miruken-rs/
 │   │   │   ├── content.rs  Go's api/{mime,parts,multipart}.go (content feature): Content, Part, PartContainer, builders, parse/format_media_type, headers
 │   │   │   └── content/
 │   │   │       └── multipart.rs write_multipart, read_multipart
+│   │   ├── layer.rs        per-call layers (Go's BuildUp): HandlerInstance, HandlerList, Semantics, Interceptor, Proceed
+│   │   ├── options.rs      Options, Composer::with_options/options/options_into, FromOptions
 │   │   ├── error.rs        Error, HandleResult
 │   │   └── rt.rs           re-exports of futures' BoxFuture/block_on; the single/scoped/rooted instance cell
 │   └── tests/              one file per feature area (see "Tests")
@@ -359,6 +362,11 @@ impl Filter for LogFilter {
 - `#[skip_filters]` drops every filter that isn't `required`.
 - `return next.abort();` treats the call as not handled.
 - Filters apply to every policy except `Provides`.
+- **Per call** (Go's `UseFilters`, `DisableFilters`, `EnableFilters`): `ctx.use_filters([spec, ..])` adds
+  filters to every binding the calls through that composer reach; `ctx.skip_filters()` skips every filter
+  that isn't required, and `ctx.enable_filters()` runs them even on `#[skip_filters]` bindings. These are
+  `FilterOptions` layers, so the most recently added setting wins. See
+  [Per-call builders](#per-call-builders), which also covers interceptors (`ctx.intercept(..)`).
 
 ### Async
 
@@ -399,12 +407,71 @@ request.end();                                     // or drop it: releases scope
   `ctx.add_shared_handler(arc)` adds a `#[handler]` instance whose bindings answer callbacks sent through
   that context and its descendants, never its parent or siblings. They are tried after stashed and stored
   values and before the registered handlers, nearest context first, with the global filters applied. They
-  are released when the context ends.
+  are released when the context ends. `ctx.insert_handler(0, h)` puts one first, `ctx.remove_handler::<T>()`
+  removes those of type `T` (child contexts stop seeing them too), and `ctx.handlers()` is the context's
+  own `HandlerList`, shared, so changes through it apply to the context.
 - **Captive dependencies are rejected.** A `single` that depends on a scoped or rooted instance, a stored
   value or a value from a handler added to a context, even indirectly through a transient, fails with
   `Error::Captive` naming both types.
 - Ending a context ends its descendants, and later calls on them fail. A child created from an ended
   context starts ended.
+
+### Per-call builders
+
+Go decorates a handler for one call with `miruken.BuildUp(h, builders...)`. Here each builder is a method on
+`Composer` (and so on `Context`) that returns a new composer with one more **layer**; the context is
+untouched, and a layer lives as long as the composer holding it:
+
+```rust
+ctx.with(TenantId(7))                                // a value for this call (Go's With)
+    .with_handler(AuditHandler::default())           // tried before everything else (AddHandlers)
+    .best_effort()                                   // nothing handling it is fine (BestEffort)
+    .with_options(HttpOptions::new().timeout(t))     // options (Options)
+    .command(&cmd)
+    .await?;
+```
+
+- **Values and handlers.** `with(v)` / `with_shared(arc)` make a value resolvable as its type (a trait
+  object through `with_shared`), ahead of the stash and stored values. `with_handler(h)` and
+  `with_handlers([HandlerInstance::new(h), HandlerInstance::raw(raw), ..])` offer every callback to those
+  handlers first. The most recently added layer comes first. Like stored values, they can't be injected
+  into a `single` (`Error::Captive`). `Setup::with(v)` and `Setup::with_options(o)` add root layers that
+  every call of the built context and its children sees.
+- **Nested calls.** Handlers receive the composer the call came through, so the calls they make see the
+  same values, handlers and options.
+- **Handler lists.** A `HandlerList` (Go's `MutableHandlers`) is shared and mutable: `append`,
+  `insert(index, h)`, `remove::<T>()`, `reset([..])`, `clear()`. `ctx.with_handler_list(list)` uses one as
+  a layer, and changes show on the next call. A context's own added handlers are one too
+  (`ctx.handlers()`).
+- **Semantics** (Go's `CallWith`). `broadcast()` makes every call greedy, `best_effort()` makes a call
+  nothing handles succeed (other failures are kept; a request with no answer still fails with
+  `Error::NoResponse`, since there is no value to return), and `notify()` is both, which is what `publish`
+  uses. `call_with(Semantics::NONE.with_broadcast(false))` sets one explicitly; the most recently added
+  layer's setting wins, and `semantics()` reports the result. Semantics apply to the whole call wherever
+  the layer sits, and never to the nested calls its handlers make.
+- **Options** (Go's `options.go`). A type implementing `Options` merges: `#[derive(Options)]` fills an
+  `Option<T>` field that is `None`, appends a `Vec`, merges an `#[options(nested)]` field with its own
+  `Options`, leaves an `#[options(skip)]` field alone, and fills any other field that equals its `Default`
+  (Go fills zero values). `with_options(o)` adds a layer; `options::<T>()` merges every layer's `T`, the
+  most recently added first (`None` if there is none), and `options_into(&mut t)` merges into a value that
+  keeps what it sets. A `FromOptions<T>` parameter injects them (the binding doesn't apply without them;
+  `Option<FromOptions<T>>` is `None` then):
+
+  ```rust
+  #[derive(Clone, Default, Options)]
+  struct Retry { attempts: Option<u32>, codes: Vec<u16> }
+
+  #[handles]
+  async fn fetch(cmd: &Fetch, retry: FromOptions<Retry>) -> Result<Page, Error> { .. }
+
+  ctx.with_options(Retry { attempts: Some(3), ..Default::default() }).request::<Page>(&fetch).await?;
+  ```
+
+  `HttpOptions` (`miruken-http`), `security::AuthorizeOptions` and `FilterOptions` are options.
+- **Interceptors** (Go's `FilterFunc`). An `Interceptor` sees every callback sent through the composer,
+  `Provides` included, before any layer below it: call `proceed.proceed(cb).await` to go on, or return a
+  `HandleResult` to short-circuit. `ctx.intercept(i)` skips the nested calls made while handling (Go's
+  `Composition`); `ctx.reentrant(i)` sees them too (Go's `Reentrant`).
 
 ### Open providers
 
@@ -672,8 +739,9 @@ let balance: Money = request.request(&TransferFunds { amount: 20_000 }).await?;
 - **Authorization.** `Authorizes` is a contravariant policy. `ctx.authorize(&action)` returns the answer
   of the first `#[policy(Authorizes)]` method (sync or `async`) for the action's type. When none answers
   (including when the method can't resolve a subject) the action is granted, unless `AuthorizeOptions {
-  require_policy: true }` is passed to `authorize_with` or stored in the context. `authorize_any(key,
-  &dyn Any, options)` is the erased form.
+  require_policy: true }` is passed to `authorize_with` or added as options (`ctx.with_options(..)` for
+  one call, `Setup::with_options(..)` for all). An `AuthorizeOptions` stored in the context is still read,
+  after the layers', for one release. `authorize_any(key, &dyn Any, options)` is the erased form.
 - **The filter.** `security::Required` authorizes `#[handles]` callbacks at order 750
   (`security::FILTER_ORDER`, between logging and validation) and is `required`, so `skip_filters` keeps
   it. Without a resolvable subject the binding is not handled; a subject with the `System` principal skips
@@ -693,7 +761,7 @@ let balance: Money = request.request(&TransferFunds { amount: 20_000 }).await?;
   (displayed `login failed: <cause>`). `logout(&composer)` runs every module's logout in order and forgets
   the subject; without a login it fails with `Error::Login`. A module is a `#[creates(key = "name")]` factory
   returning an `AnyModule`; it receives the entry's options as an `Arc<ModuleOptions>` parameter
-  (`get_ignore_case("debug")`):
+  (`get_ignore_case("debug")`), a value layer added with `with` for the call that creates it, as Go does:
 
   ```rust
   #[handler]
@@ -886,8 +954,10 @@ let server = Setup::new().install(feature()).handler::<Quotes>().build();
 axum::serve(listener, miruken_http::router(server)).await?;
 
 // Client: Routed messages with an http(s) route
-let client = Setup::new().install(feature()).build();
-client.store(HttpOptions::new().timeout(Duration::from_secs(5)));   // optional
+let client = Setup::new()
+    .install(feature())
+    .with_options(HttpOptions::new().timeout(Duration::from_secs(5)))   // optional
+    .build();
 let routed = Routed::new(GetQuote { symbol: "MSFT".into() }, "http://quotes.example");
 let quote = client.send_routed(&routed).await?.await?;   // POST http://quotes.example/process
 client.publish(&routed).await?;                            // POST http://quotes.example/publish
@@ -913,8 +983,10 @@ client.publish(&routed).await?;                            // POST http://quotes
   registration order: to override a built-in code, register the application's mapper before installing
   the feature (or add it to the context).
 - **Client.** `HttpRouter` handles `Routed` messages whose scheme is `http` or `https`. A sent message is
-  posted to `<route>/process`, a published one to `<route>/publish`; `HttpOptions` (stored in the context)
-  changes the paths and the timeout (default 30 s). Inside `ctx.batch(..)` routed messages are grouped per
+  posted to `<route>/process`, a published one to `<route>/publish`; `HttpOptions` changes the paths and the
+  timeout (default 30 s). They are [options](#per-call-builders): `ctx.with_options(..)` per call,
+  `Setup::with_options(..)` for every call; their pipelines append, the most recently added first. Options
+  stored in the context are still read, after the layers', for one release. Inside `ctx.batch(..)` routed messages are grouped per
   route into one `ConcurrentBatch`, posted to `/process`, as for every route. Responses: 2xx decodes the
   payload (no payload is `()`); 415 is `Error::NotHandled`; other statuses decode the error payload into
   `Error::Validation` or `Error::Failed(RemoteError)`, or `Error::Failed(HttpError { status, body })` when
@@ -994,7 +1066,17 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `effect.Async`, `effect.Group` | not ported | effects already run in order and are awaited |
 | `SetValidationOutcome` on the source | outcome returned (or carried in `Error::Validation`) | sources are shared references |
 | govalidator / play-validator adapters | `validates::validator` and `validates::garde` adapters (features), registered per type | Rust's validation crates are `validator` and `garde`; traits can't be detected at runtime |
-| `context.AddHandlers(handlers...)` | `ctx.add_handler(h)` / `add_shared_handler(arc)`, one `#[handler]` instance at a time | |
+| `context.AddHandlers(handlers...)`, `InsertHandlers`, `RemoveHandlers` | `ctx.add_handler(h)` / `add_shared_handler(arc)`, `insert_handler(i, h)`, `remove_handler::<T>()`, `handlers()` | removal matches the type, not an instance |
+| `miruken.BuildUp(h, builders...)`, `ComposeBuilders`, `PipeBuilders` | builder methods on `Composer` that return a composer with one more layer: `ctx.with(v).best_effort()` | chaining composes; no handler decoration |
+| `With(values...)`, `AddHandlers(h, handlers...)` per call | `ctx.with(v)` / `with_shared(arc)`, `with_handler(h)` / `with_handlers([HandlerInstance, ..])` | |
+| `MutableHandlers` (`Append`/`Insert`/`Remove`/`ResetHandlers`) | `HandlerList`, shared, as a layer (`with_handler_list`) or a context's own | |
+| `CallWith(SemanticBroadcast ...)`, `GetSemantics` | `broadcast()`, `best_effort()`, `notify()`, `call_with(Semantics)`, `semantics()` | semantics apply to the whole call wherever the layer is (Go applies them where the decorator sits); the most recently added layer's explicit setting wins |
+| `BestEffort` on a request that nothing answers returns a zero value | `Error::NoResponse` | Rust has no zero value for every `R` |
+| `Options(o)` / `GetOptions[T]` / `GetOptionsInto(h, &t)` merged with mergo; `Option[T]` | `with_options(o)` / `options::<T>()` / `options_into(&mut t)`; `#[derive(Options)]`; `Option<T>` | a derive instead of reflection; nil or non-struct options are compile errors |
+| `args.FromOptions` | `FromOptions<T>` parameter | |
+| `FilterFunc(callback, greedy, composer, proceed)`, `Reentrant` | `Interceptor` trait with `Proceed`, `ctx.intercept(i)`, `ctx.reentrant(i)` | a closure can't return a future that borrows its arguments |
+| `UseFilters`, `ProvideFilters`, `DisableFilters`, `EnableFilters` | `use_filters([..])`, `skip_filters()`, `enable_filters()` (`FilterOptions`) | |
+| `SuppressDispatch` | not needed | layers never dispatch to themselves as plain instances |
 | Constraints in general | `named` (callback-required) and `group` (binding-required) | covers the tested uses |
 | `api.Send(h, msg)` returns a value *or* a promise | `ctx.send(&msg)` is async; routed sends return `Deferred<Instance>` | Rust has no transparent promises |
 | `api.Post/Send/Publish(handler, ..)`, `api.StashPut(handler, ..)` free functions | methods: `ctx.post(..)`, `ctx.stash().put(..)` | methods are discoverable on the type |
@@ -1011,7 +1093,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `Scheduler.New` | not ported | belongs with `http` |
 | `setup.Specs(..)` types dispatched through one `inferenceHandler` (`infer.go`) that sends a `Resolves` callback for the handler type | `Setup::handler::<T>()` entries of the registry, which resolve `T` (an explicit `Provides` callback) and dispatch to each instance (`Registry::infer`) | no composite handlers or `Resolves` callback in the port; the behaviour is the same |
 | `setup.WithoutInference()` | `Setup::without_inference()` | |
-| `CanInfer()` lets semantic and option callbacks skip inference | not ported | the port has no semantic or option callbacks |
+| `CanInfer()` lets semantic and option callbacks skip inference | not needed | semantics and options are composer state read directly, never callbacks, so inference, batching and filters never see them |
 | `provides.Explicit` constraint | internal only (`Callback::explicit`, used by inference) | nothing else needs it |
 | `Content`, `Part`, `PartContainer` interfaces with private implementations | `Content` trait; `Part` and `PartContainer` are structs implementing it | one implementation each, so trait objects add nothing |
 | `Content.Body() any` (nil when absent) | `body() -> Option<&Instance>` | |
@@ -1030,7 +1112,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `principal.All(subject, ps...)` / `principal.First[T]` | `subject.has_all(&[..])` / `subject.first::<T>()` | methods on the type |
 | Principals compared with `==` on string kinds | same concrete type and same `name()` | trait objects have no `==` |
 | `principal.Parse`, `InitWithTag` on principals | not ported | no struct tags |
-| `authorizes.Access(h, action)` returns `(bool, *Promise, error)`; options read from the handler | `ctx.authorize(&action)` is async; options from `authorize_with` or an `AuthorizeOptions` stored in the context | native async; no `BuildUp(Options)` |
+| `authorizes.Access(h, action)` returns `(bool, *Promise, error)`; options read from the handler | `ctx.authorize(&action)` is async; options from `authorize_with` or `AuthorizeOptions` options (a stored one is still read for one release) | native async |
 | `authorizes.Access(h, action, "fast")` (constraints) | not ported | add `named` when a use appears |
 | `authorizes.Required` reads principals from binding metadata | `Required::principals([..])` on the filter instance | no binding metadata in the port |
 | `AccessDeniedError{Action}` | `Error::AccessDenied { action: String }` (the action's type name) | `Error` is `Clone` and printable |
@@ -1042,7 +1124,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `ModuleEntry.Validate()` returning `errors.New(..)` | `validate()` returning `Error::Login(..)` | |
 | `login.NewFlow(flow)` panics on an invalid flow | `login::Context::new(flow)` returns `Err(Error::Login)` | errors over panics |
 | `Login`/`Logout` return promises | `async fn login` / `logout` | native async |
-| Module options passed to the constructor via `miruken.BuildUp(h, miruken.With(opts))` | stashed for the factory, read as an `Arc<ModuleOptions>` parameter | a `&T` attachment would be taken for a covariant method's input |
+| Module options passed to the constructor via `miruken.BuildUp(h, miruken.With(opts))` | `composer.with(ModuleOptions(..))`, read as an `Arc<ModuleOptions>` parameter | |
 | `Logout` keeps the subject cached | `logout` forgets it, so the next `login` starts over | logging in again after logout should work |
 | `login.Error{Cause}` | `Error::LoginFailed(Box<Error>)`; flow and module misconfiguration is `Error::Login` | |
 | `password.Map` compared with `bytes.Equal` | `password::Credentials`, constant time for equal lengths | |
@@ -1056,7 +1138,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | response format negotiated from `Accept`; `api.Content` payloads and multipart bodies | json only; `Content-Type` must be `application/json` | only json has a mapper so far |
 | a nil payload is `400 missing payload` | a body without `payload` is 400 (`JsonError::Malformed`); `"payload": null` decodes as `()` | |
 | `http.Router` decides process or publish by `HandleContext.Greedy` | a private filter on the router's binding sees `greedy` and posts published messages | handler methods can't see `greedy` |
-| `http.Options` from `miruken.BuildUp(h, http.Format(..))` | `HttpOptions` stored in the context (paths, timeout) | no `BuildUp(Options)` in the port |
+| `http.Options` from `miruken.BuildUp(h, http.Format(..))` | `HttpOptions` options (paths, timeout, pipeline) via `with_options`; a stored one is still read for one release | |
 | `openapi.Feature` builds OpenAPI 3.0 documents with kin-openapi from every exported handler binding, one per Go module, with an operation per message at `/process/<name>` | `ApiSchema` lists the messages explicitly (`register::<Req, Res>(id)`) and builds one OpenAPI 3.1 `serde_json::Value`; `/process` and `/publish` take a `oneOf` of the messages | Rust has no runtime reflection over handler bindings or types; schemas come from `schemars` |
 | `openapi.Handler` sets `servers` from the request's host and scheme; `ui.Handler` serves a bundled Swagger UI with OAuth (`openapi.Config`) | `docs_router(ctx)`: `/openapi.json` without `servers` (Swagger UI uses the page's origin) and `/docs` loading Swagger UI from a CDN; no OAuth settings | keeps the crate free of bundled assets |
 | `logs.Feature(logr.Logger)`: a `logr.Logger` provided per handler, named after its type, with `verbosity` | `logs::Feature` installs a filter that opens a `tracing` span per handled callback; handlers log with `tracing` macros and their events nest in the span; `.level(..)` sets the span level | `tracing` spans are the Rust idiom for contextual loggers |
@@ -1085,6 +1167,9 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
     (`single`, `scoped`, `implements`, handler-wide filters) need an `impl` block;
   - the role macros must be imported (`use miruken::handles;`), unlike inside an `impl`, where
     `#[handler]` strips them first.
+- Interceptors (`ctx.intercept`) see every callback, including the `Provides` resolutions that inference and
+  dependency injection make; a reentrant one that sends a nested call for every callback recurses forever.
+  Check the callback's input before acting.
 - Fetching JWKS documents (`jwks` feature) uses `reqwest`, so a login with `jwks.uri` must run inside a
   tokio runtime; `block_on` alone panics there.
 - Under the `login.pwd` module, a wrong password isn't an error (as in Go): check
@@ -1111,6 +1196,8 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | File | Covers |
 |---|---|
 | `tests/results.rs` (27) | port of Go's result test (every `Or`/`And` table, combined errors), the `then`/`otherwise` blocks; stopping dispatch: `HANDLED_AND_STOP` ends a greedy call, `NOT_HANDLED_AND_STOP` vetoes, through instances, filters, context handlers and batcher handlers; Go's "NotHandled With Error" and `SingletonErrorHandler` Error/Panic |
+| `tests/builders.rs` (31) | per-call layers: `with` (overrides a stored value without leaking, before providers, trait objects), `with_handler`/`with_handlers` (before registered handlers, most recent first, greedy, raw handlers), nested calls see the layers, captive values from layers and layer handlers, `Setup::with`, ended contexts; semantics (Go's `CallSemantics` Broadcast and BestEffort, not reaching nested calls, best-effort requests and failures, `notify`, merging, `publish`); per-call filters (once per binding, Go's `Skip Pipeline` Implicit/Explicit/Override, skipping per-call filters); interceptors (Go's `Intercept` Default and Reentrant, short-circuit, one added by a handler); `HandlerList` (append, insert, remove, reset, clear) and context handler insert/remove seen by children |
+| `tests/options.rs` (14) | port of Go's options test (Inline, Creates, MergesInline, MergesCreate, Combines, AppendsSlice, NoMatch, FromOptions); per-call `FromOptions`, optional `FromOptions`, per-call before root options, `nested`/`skip` fields, tuple structs |
 | `tests/handles.rs` (13) | commands, requests, `HandleResult`/`Option`/`Result`, greedy, `&dyn Any`, DI (required/optional/many/strict/keyed), custom resolver with metadata, composer injection, raw handlers |
 | `tests/provides.rs` (8) | providers, constructors, `#[init]`, lifestyles, fallible constructors, `implements(dyn Trait)`, named, cycle detection |
 | `tests/filters.rs` (6) | order, abort, `skip_filters` + `required`, `order = N`, unresolvable filters, handler and global filters |
@@ -1131,7 +1218,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `tests/logs.rs` (7) | `logs` feature: "handling"/"completed" inside a `miruken.handle` span with the handler and callback fields, "failed" with the error, handler events nested in the span, no span for `provides`, configurable span level, nothing without the feature installed |
 | `tests/config.rs` (18) | `config` feature, port of Go's koanf provider test over `ValueProvider`: load (resolve, constructor, method with a nested command, validation), partial (path, array index, flat, method with `Flat` and `Path` metadata), flattening, caching per type/path/flatness and across `Load` parameters, unknown paths and `Option`, no feature installed, `convert_slices` (Go's Nothing, Simple, Sparse, Nested, plus mixed keys) |
 | `tests/config_rs.rs` (4) | `config-rs` feature: an environment source with a `__` separator, Go's `Env` scenario with indexed arrays, a json file overridden by the environment with a `Load` provider and flat loading, missing paths |
-| `tests/security.rs` (32) | `security` feature: port of Go's subject test (principals and credentials added distinct, removed, the immutable system subject), `has_all`/`has_any`/`first`/`find`, port of Go's authorizes test (default, require policy, granted, denied without role, granted with role, async policy), the `Required` filter (no subject, granted, denied, role requirements, system subject, global filter, `require_policy`), login flow validation and json, name/password callbacks, a login module prompting through the composer |
+| `tests/security.rs` (33) | `security` feature: port of Go's subject test (principals and credentials added distinct, removed, the immutable system subject), `has_all`/`has_any`/`first`/`find`, port of Go's authorizes test (default, require policy (also per call and as root options), granted, denied without role, granted with role, async policy), the `Required` filter (no subject, granted, denied, role requirements, system subject, global filter, `require_policy`), login flow validation and json, name/password callbacks, a login module prompting through the composer |
 | `tests/login.rs` (17) | `security` feature, the login context (S5): rollback in reverse order, logout order, cached subject and modules, unknown module, factory errors, invalid flow; port of Go's login test (S6): succeed, fail, recover, no modules, logout, login required; with `config`: flows and configurations from a file and the environment, a configured flow, a missing flow, an empty path |
 | `tests/password.rs` (9) | `security` + `config` features, port of Go's password login test: json and environment configurations, success and failure (with logout), missing username and password, invalid `credentials` options, `Credentials` verification and redacted `Debug`, provided verifiers, the module on its own |
 | `tests/jwt.rs` (15) | `jwt` feature: principals and claims from a token, expired token, wrong audience, wrong issuer, wrong signature, key choice by `kid`, a `Token` credential with `login_with`, missing and empty tokens, a module over a `DecodingKey`, invalid options; with `jwks`, against a local http server: key by `kid` and caching, refetch for an unknown `kid`, refetch after the ttl, an unreachable url, login with `jwks.uri` |
@@ -1141,12 +1228,12 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `miruken-http/tests/feature.rs` (2) | the feature installs json (its own or a given `json::Feature`), the status mapper and the router |
 | `miruken-http/tests/server.rs` (18) | `/process` (response, `{}` for commands, `charset`, sub-paths, one handler), `/publish` (every handler, none), missing (400) and other (415) content types, 405; errors: unhandled (404), unknown type id (400), validation (422 with the outcome surrogate), malformed json, missing payload and a wrongly typed field (400), handler failure and panic (500), an application's own status mapper |
 | `miruken-http/tests/client.rs` (11) | against local axum servers: requests, commands, publish to `/publish`, custom paths, validation errors, remote errors, 415 as not handled, non-json failures as `HttpError`, timeouts, unreachable servers, other schemes, a batch sent as one `ConcurrentBatch` |
-| `miruken-http/tests/policies.rs` (6) | client policies: a header added, none, basic auth reaching the server, pipeline order, answering without sending, `WithClient` |
+| `miruken-http/tests/policies.rs` (8) | client policies: a header added (also per call with `with_options`), per-call policies before stored ones, none, basic auth reaching the server, pipeline order, answering without sending, `WithClient` |
 | `miruken-http/tests/scope.rs` (5) | request contexts: scoped instances per request, `Parts` (method, path, headers) in handlers, the context ended after the response, the extractor rejected without the layer, `router` sending through the request context |
 | `miruken-http/tests/auth.rs` (14, `security` feature) | port of Go's `middleware_test` (authorize, anonymous, deny), no credentials with and without `required`, unreadable Basic credentials, no request scope (500), Bearer login and logout with a test module, a failed login's challenge, flows tried in order; access denied as 401 (anonymous, no subject) and 403 (authenticated), granted, and a `BasicAuth` client end to end |
 | `miruken-http/tests/openapi.rs` (19, `openapi` feature) | the schema registry (message and response schemas with their fields, `()` responses, replacing an id, examples, an unregistered example panics, provided by the context); the document (`/process` and `/publish` with their status codes, the request `oneOf`, the response `oneOf` with arrays as `@values`, unregistered response ids, commands only, the error surrogates, examples with their `@type`, no `ApiSchema`); `/openapi.json` and `/docs` (content types, the Swagger UI page, 404 without a schema, merged with `router`, nested under a prefix) |
 | `miruken-http/tests/poly.rs` (9) | end to end (port of Go's `poly_test` `Route` cases): a client context routing to a server on `127.0.0.1:0` with validated `CreateTeam` handlers; send (and the published `TeamCreated` seen by `GetTeamNotifications`), publish, a routed `ConcurrentBatch` with one request, one failing request and a mix, the same through `ctx.batch`, validation errors (422 → `Error::Validation`), an unknown content type (415) |
-| `tests/ui.rs` (1) | `trybuild` compile-fail cases in `tests/ui/`: `#[init]` without a receiver, `&mut self` and `self` by value on `#[handles]`, conflicting lifestyles |
+| `tests/ui.rs` (1) | `trybuild` compile-fail cases in `tests/ui/`: `#[init]` without a receiver, `&mut self` and `self` by value on `#[handles]`, conflicting lifestyles, `#[derive(Options)]` on an enum or with an unknown option |
 
 ---
 
@@ -1231,12 +1318,21 @@ detail in the source before relying on it for something subtle.
 | add a feature module | `setup.rs` (`Feature`), `api/json.rs` (`Feature` + `JsonTypes`) as a model, `Cargo.toml` `[features]` |
 | change attributes or generated code | `miruken-macros/src/lib.rs` |
 | change how a role attribute works on a free function | `free_function` and `role_attribute!` in `miruken-macros/src/lib.rs` |
+| add a per-call builder | `layer.rs` (`Layer`, `walk`), `composer.rs` (`handle`, the builder methods); `options.rs` for an options type |
 | add messaging / transport pieces | `api.rs` (`Message`, `post`/`send`/`publish`, `Feature`), `api/route.rs`, `api/schedule.rs` |
 
 ### How a callback is handled
 
 1. **`Composer::handle(cb, greedy)`** (`composer.rs`):
    - fails with `Error::ContextEnded` if the context has ended;
+   - with **layers** (`layer.rs`, Go's `BuildUp`): reads the semantics of the layers added since the
+     composer was handed over (`broadcast` replaces `greedy`), then `layer::walk` offers the callback to the
+     layers, most recent first. A value layer answers a `Provides` for its key, a handler layer dispatches
+     to its instances, an interceptor runs with `Proceed` as the rest; options and semantics layers are
+     skipped. Each stops by the usual rule or goes on to the next, and the last goes on to
+     `handle_context`, which does what follows. Handlers get a copy of the composer whose `boundary` is
+     the current layers: for its calls they count as inherited (Go's `Composition`), so their semantics and
+     non-reentrant interceptors don't apply again. Best effort is applied to the final result;
    - for callbacks other than `Provides`, inside a batch, first offers the callback to **batchers that are
      handlers** (`Composer::batch_handler`), returning a handled result unless `greedy`;
    - for `Provides` callbacks only, tries the **stash** chain (`api/stash.rs`) and then the
@@ -1303,10 +1399,13 @@ A `Composer` is cheap to clone. It carries:
 | `batch` | the active batch, if any |
 | `stash` | per-call stash frames |
 | `filters` | the registry's global filters, for batch handlers and handlers added to a context |
+| `layers` | per-call layers (`with`, `with_handler`, `broadcast`, `with_options`, `intercept`, ..), most recent first, plus `Setup`'s root layers |
+| `boundary` | the layers inherited from the call that handed this composer to a handler |
 
 - `push` (a new frame) keeps everything.
 - `detached()` clears only the stack; it is used for `Lazy` and the `Context` dependency.
-- `with_scope` (child contexts), `with_batch` and `with_stash` replace one field.
+- `with_scope` (child contexts), `with_batch` and `with_stash` replace one field; `with_layer` adds a
+  layer. Every one of them keeps the layers.
 
 The batch and stash travel into nested calls automatically, because handlers receive the composer.
 
@@ -1453,6 +1552,8 @@ The macro is in `miruken-macros/src/lib.rs`:
 | `FilterProvider` + `Filter` | `Filter` + `FilterSpec` |
 | `setup.Feature` / `Installer` | `Feature` trait + `Setup::install` |
 | `context.AddHandlers` / `Store` | `Context::add_handler` / `Context::store` |
+| `miruken.BuildUp(h, miruken.With(v), miruken.BestEffort)` | `ctx.with(v).best_effort()` |
+| `miruken.GetOptions[T](h)` / `args.FromOptions` | `ctx.options::<T>()` / a `FromOptions<T>` parameter |
 | `api.Post/Send/Publish(h, m)` | `ctx.post/send/publish(&m)` |
 | `either.Monad[error, any]` | `Result<Instance, Error>` (`api::Response`) |
 
@@ -2484,6 +2585,64 @@ reader).
   warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features` and
   `cargo doc --no-deps -p miruken` (no warnings) all pass; 27 new tests in `tests/results.rs` and one more
   in each validation adapter test file.
+
+### 40. B1–B6: per-call builders, semantics, options, filters and handler lists
+
+- **Request:** TASKS.md B1 (composer layers: `with`, `with_handler`, `with_handlers`), B2 (call semantics:
+  `best_effort`, `broadcast`, `notify`), B3 (options: the `Options` trait, `#[derive(Options)]`,
+  `with_options`, `FromOptions`), B4 (move the stand-ins onto options), B5 (per-call filters, filter
+  options and `Reentrant`) and B6 (mutable handler lists).
+- **Layers (B1).** `Composer` carries a persistent list of layers (`layer.rs`, `Arc<LayerNode>`): values,
+  handler instances, handler lists, semantics, options and interceptors. Each builder method returns a
+  composer with one more layer. `handle` walks them most recent first (`layer::walk`), then
+  `handle_context` does what `handle` did before (batch handlers, stash, stored values, context handlers,
+  registry). `HandlerInstance` became a public type (a described `#[handler]` instance or a raw `Handler`)
+  replacing the crate's tuple alias; `Setup::with`/`with_options` add root layers.
+- **Go's `Composition` (B2, B5).** In Go a decorator sees calls made by the handlers it reached as
+  `Composition` callbacks: semantics ignore them, options and values unwrap them, non-reentrant
+  `FilterFunc`s skip them. The port records it as a `boundary` on the composer handed to handlers (the
+  layers at that point); a layer at or below it is inherited. So `broadcast()` never reaches nested
+  calls, while values and options do, and an interceptor added by a handler still runs.
+- **Semantics (B2).** Computed once per call from the layers above the boundary, the most recently added
+  explicit setting first (Go's `GetSemantics`/`MergeInto`), and applied to the whole call wherever the
+  layer sits, rather than where the decorator would be in Go's chain: with only enabling builders (Go's
+  `CallWith` can't express "off") the outcome is the same, and it is easier to reason about. Best effort
+  follows Go's `callSemantics.Handle`: no error, or a `NotHandled` one, is handled. A request then fails
+  with `NoResponse`, where Go returns a zero value. `publish`/`publish_message` now use `notify()`.
+  `CanInfer` needs no port: semantics and options are read from the composer, never sent as callbacks.
+- **Options (B3).** `Options: Clone + Default + Send + Sync + 'static` with `merge(&mut self, from)`. The
+  derive (`miruken-macros`) follows Go's mergo settings: `Option<T>` fills when `None` (Go's `Option[T]`),
+  `Vec` appends (`WithAppendSlice`), other fields fill when equal to their `Default` (zero values), plus
+  `#[options(nested)]` and `#[options(skip)]`. The generated `merge` allows `clippy::clone_on_copy`, since
+  it clones every field. `options_into(&mut t)` is `GetOptionsInto` (MergesInline, MergesCreate). Go's
+  "Nil Options" and "Not Struct Options" panics are compile errors (the trait bound; a derive on an enum,
+  covered by a UI case). The `FromOptions<T>` dependency fails as `Unresolved`, so the binding doesn't
+  apply, as Go's resolver error does.
+- **Stand-ins (B4).** `HttpOptions` and `AuthorizeOptions` derive `Options`; they are read with
+  `options::<T>()` and then merged with a stored value, kept as a fallback for one release. Login module
+  options are a value layer (`composer.with(ModuleOptions(..))`) rather than `with_options`, which the task
+  suggested: Go passes them with `miruken.With(opts)`, and the factories keep their `Arc<ModuleOptions>`
+  parameter. `Setup::with` and `Setup::with_options` are Go's builder `With`/`Options`; `Builders(..)`
+  needs no separate form.
+- **Filters and interceptors (B5).** `FilterOptions { providers, skip_filters }` is an options type, so
+  `use_filters`, `skip_filters` and `enable_filters` merge like Go's (the latest `SkipFilters` wins, and an
+  explicit one overrides the binding's, as in `orderFilters`). Per-call filters don't run for `Provides`,
+  like every other filter here. `FilterFunc` became the `Interceptor` trait with `Proceed`: an `async`
+  closure can't return a `Send` future borrowing the callback. Interceptors see every callback, `Provides`
+  included, as Go's do; the reentrant test had to look at the input before nesting, or inference's own
+  resolutions recursed.
+- **Handler lists (B6).** `HandlerList` is an `Arc<Mutex<Vec<HandlerInstance>>>` with `append`, `insert`
+  (an index past the end appends), `remove::<T>()`, `reset`, `clear`. A context keeps its added handlers in
+  one (`ctx.handlers()`, `insert_handler`, `remove_handler::<T>()`), so removal hides them from children.
+  Go's `RemoveHandlers` compares instances; the port removes by type. `SuppressDispatch` needs no port.
+- **Problems.** `descriptor.type_id()` on an `Arc<HandlerDescriptor>` resolved to `Any::type_id` of the
+  `Arc`, so `remove::<T>()` matched nothing; it now calls `HandlerDescriptor::type_id` explicitly. A UI case
+  for `with_options(1)` was dropped: rustc's "implemented for" list changes with the enabled features.
+- **Verification:** `cargo fmt --all --check`, `cargo clippy --workspace --all-features --all-targets -D
+  warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features` and
+  `cargo doc --no-deps -p miruken` (no warnings) all pass; 31 new tests in `tests/builders.rs`, 14 in
+  `tests/options.rs`, one in `tests/security.rs`, two in `miruken-http/tests/policies.rs`, two UI cases and
+  four doctests.
 
 ### Possible next steps
 

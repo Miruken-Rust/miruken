@@ -1,0 +1,5 @@
+error: #[derive(Options)] needs a struct
+ --> tests/ui/options_derive_enum.rs:2:6
+  |
+2 | enum Mode {
+  |      ^^^^
