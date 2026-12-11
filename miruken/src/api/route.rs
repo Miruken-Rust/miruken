@@ -97,14 +97,14 @@ impl Filter for Routes {
     }
 
     async fn next(&self, ctx: &HandleContext<'_>, next: Next<'_>) -> Result<Outcome, Error> {
-        let Some(routed) = ctx.callback.input::<Routed>() else {
+        let Some(routed) = ctx.callback().input::<Routed>() else {
             return next.pipe().await;
         };
         if !self.satisfies(routed) {
             return next.abort();
         }
-        if let Some(batch) = ctx.composer.batcher::<BatchRouter>() {
-            let pending = batch.add(routed, ctx.greedy);
+        if let Some(batch) = ctx.composer().batcher::<BatchRouter>() {
+            let pending = batch.add(routed, ctx.greedy());
             return Ok(Outcome::Value(Instance::new(pending)));
         }
         let response = match next.pipe().await?.into_parts().0 {

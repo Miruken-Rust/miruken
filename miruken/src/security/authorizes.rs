@@ -3,7 +3,7 @@
 use std::any::{type_name, Any};
 use std::sync::Arc;
 
-use super::{Principal, Subject, System};
+use super::{Principal, Role, Subject, System};
 use crate::{
     Callback, Composer, Error, Filter, FilterSpec, HandleContext, Handles, Key, Next, Outcome,
     Policy, PolicyRef, Variance,
@@ -105,7 +105,8 @@ impl Composer {
 /// For a `#[handles]` callback it resolves the `Arc<Subject>`:
 /// - without one the binding is not handled;
 /// - a subject with the [`System`] principal skips every check;
-/// - the subject must have every principal listed on the filter;
+/// - the subject must have every principal listed on the filter, and every one a
+///   [`Requires`] in the binding's metadata (`#[meta(Requires::roles([..]))]`) names;
 /// - then [`Composer::authorize`] must grant the command.
 ///
 /// Otherwise it fails with [`Error::AccessDenied`] and the handler is not called.
@@ -170,6 +171,64 @@ impl Required {
     }
 }
 
+/// Binding metadata naming principals a subject must have (Go's principal metadata
+/// on a binding, which `authorizes.Required` checks): the [`Required`] filter denies
+/// the command unless the subject has every principal of every `Requires` on the
+/// binding, as well as the filter's own.
+///
+/// ```
+/// use std::sync::Arc;
+/// use miruken::{block_on, handles, Error, Setup};
+/// use miruken::security::{self, Requires, Role, Subject};
+///
+/// struct Shutdown;
+///
+/// #[handles]
+/// #[meta(Requires::roles(["admin"]))]
+/// fn shutdown(_cmd: &Shutdown) {}
+///
+/// let ctx = Setup::new().handler::<shutdown>().filter_spec(security::filter()).build();
+/// ctx.store_shared(Arc::new(Subject::new()));
+/// assert!(matches!(block_on(ctx.command(&Shutdown)), Err(Error::AccessDenied { .. })));
+///
+/// let admin = ctx.child();
+/// admin.store_shared(Arc::new(Subject::new().with_principal(Role::new("admin"))));
+/// assert!(block_on(admin.command(&Shutdown)).is_ok());
+/// ```
+#[derive(Clone, Debug, Default)]
+#[must_use]
+pub struct Requires {
+    principals: Vec<Arc<dyn Principal>>,
+}
+
+impl Requires {
+    /// Requires `principals`.
+    pub fn principals<P: Principal>(principals: impl IntoIterator<Item = P>) -> Self {
+        Requires {
+            principals: principals
+                .into_iter()
+                .map(|p| Arc::new(p) as Arc<dyn Principal>)
+                .collect(),
+        }
+    }
+
+    /// Requires a [`Role`] for each of `roles`.
+    pub fn roles<R: Into<String>>(roles: impl IntoIterator<Item = R>) -> Self {
+        Requires::principals(roles.into_iter().map(Role::new))
+    }
+
+    /// Also requires `principal`.
+    pub fn principal(mut self, principal: impl Principal) -> Self {
+        self.principals.push(Arc::new(principal));
+        self
+    }
+
+    /// The required principals.
+    pub fn required(&self) -> &[Arc<dyn Principal>] {
+        &self.principals
+    }
+}
+
 /// The authorization filter for [`Setup::filter_spec`](crate::Setup::filter_spec):
 /// authorizes every `#[handles]` input. Every command then needs a subject.
 pub fn filter() -> FilterSpec {
@@ -186,11 +245,11 @@ impl Filter for Required {
     }
 
     async fn next(&self, ctx: &HandleContext<'_>, next: Next<'_>) -> Result<Outcome, Error> {
-        let cb = ctx.callback;
+        let cb = ctx.callback();
         let Some(input) = cb.input_any().filter(|_| cb.policy().is::<Handles>()) else {
             return next.pipe().await;
         };
-        let composer = ctx.composer;
+        let composer = ctx.composer();
         let Some(subject) = composer.resolve::<Subject>().await? else {
             return next.abort();
         };
@@ -200,7 +259,18 @@ impl Filter for Required {
         let denied = || Error::AccessDenied {
             action: cb.key().to_string(),
         };
-        let required: Vec<&dyn Principal> = self.principals.iter().map(|p| &**p).collect();
+        // The filter's principals, then those of the binding's `Requires` metadata
+        // (Go's `checkBindingPrincipals`).
+        let required: Vec<&dyn Principal> = self
+            .principals
+            .iter()
+            .chain(
+                ctx.binding()
+                    .metadata_all::<Requires>()
+                    .flat_map(|r| r.principals.iter()),
+            )
+            .map(|p| &**p)
+            .collect();
         if !subject.has_all(&required) {
             return Err(denied());
         }

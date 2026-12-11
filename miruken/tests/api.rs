@@ -156,8 +156,8 @@ impl CancelOrderFilter {}
 
 impl Filter for CancelOrderFilter {
     async fn next(&self, ctx: &HandleContext<'_>, next: Next<'_>) -> Result<Outcome, Error> {
-        let cancel = ctx.callback.input::<CancelOrder>().expect("CancelOrder");
-        ctx.composer.stash().put(Order::new(cancel.order_id));
+        let cancel = ctx.callback().input::<CancelOrder>().expect("CancelOrder");
+        ctx.composer().stash().put(Order::new(cancel.order_id));
         next.pipe().await
     }
 }

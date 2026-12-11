@@ -245,12 +245,12 @@ struct SendEmail {
 
 impl Effect for SendEmail {
     async fn apply(&self, ctx: &HandleContext<'_>) -> Result<(), Error> {
-        let outbox = ctx.composer.require::<Outbox>().await?;
+        let outbox = ctx.composer().require::<Outbox>().await?;
         outbox
             .0
             .lock()
             .unwrap()
-            .push(format!("{} (from {})", self.to, ctx.binding.name()));
+            .push(format!("{} (from {})", self.to, ctx.binding().name()));
         Ok(())
     }
 }

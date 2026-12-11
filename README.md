@@ -50,6 +50,7 @@ assert_eq!(reply, "Hello World");
 |---|---|
 | Handles / provides, dependency injection, constructors, `#[init]` | Done |
 | Filters (handler, method, global; ordering, `required`, `skip_filters`) | Done |
+| What a handler can see: `&HandleContext` parameters, public callbacks and results, binding metadata (`#[meta]`) | Done |
 | Async (runtime-agnostic, `async fn` everywhere) | Done |
 | Lifestyles: transient, `single`, `scoped`, `rooted`; child contexts, handlers added to a context | Done |
 | Per-call builders (Go's `BuildUp`): `with`, `with_handler(s)`, mutable handler lists, call semantics (`broadcast`, `best_effort`, `notify`), options (`#[derive(Options)]`, `with_options`, `FromOptions`), per-call filters and interceptors | Done |
@@ -70,7 +71,7 @@ assert_eq!(reply, "Hello World");
 | `security/jwt` and `security/jwt/jwks`: JWT login module, JWKS documents over http(s) | Done (`jwt`, `jwks` features) |
 | `api/http` (`miruken-http` crate): server `/process` and `/publish` with mapped error status codes; client router for `http(s)` routes with policies; request-scoped contexts; Basic/Bearer authentication and 401/403 for access denied; OpenAPI 3.1 document and Swagger UI | Done (`security`, `openapi` features) |
 
-There are 479 integration tests: 393 in `miruken` (262 with the default features; one of them runs the compile-fail cases) and 86 in `miruken-http` (53 without its `security` and `openapi` features). There are 38 doctests: 31 in `miruken` (15 with the default features; 3 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 511 integration tests: 425 in `miruken` (291 with the default features; one of them runs the compile-fail cases) and 86 in `miruken-http` (53 without its `security` and `openapi` features). There are 41 doctests: 34 in `miruken` (17 with the default features; 3 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -328,6 +329,22 @@ Any parameter after the input is injected. Its type decides how it is resolved:
 | `Composer` | for nested calls | `composer miruken.Handler` |
 | `Context` | the current context (e.g. to create a child) | context injection |
 | `&T` | the callback's attachment (e.g. `&Validation`) | the `*It` callback parameter |
+| `&HandleContext<'_>` | what the invocation can see: `callback()`, `key()`, `policy()`, `greedy()`, `binding()` (key, kind, metadata), `handler()`, `composer()` | `ctx miruken.HandleContext` |
+
+A `&HandleContext` parameter works on every binding a `#[handler]` generates (handles, provides, open
+providers, policies and constructors), in any position after the input:
+
+```rust
+#[handles]
+fn route(routed: &Routed, ctx: &HandleContext<'_>) -> Result<Instance, Error> {
+    post(routed, ctx.composer(), ctx.greedy())        // publish when greedy, as Go's router does
+}
+
+#[provides(any)]
+fn anything(key: &Key, ctx: &HandleContext<'_>) -> Option<Instance> {
+    ctx.binding().metadata::<Prefix>().map(..)        // the open provider's own binding
+}
+```
 
 Parameter attributes are `#[key("..")]`, `#[named("..")]`, `#[strict]`, `#[resolver(R)]` and `#[meta(expr)]`.
 A `Resolver<T>` is a custom per-parameter resolver. One resolver instance exists per binding, so it may
@@ -362,6 +379,20 @@ impl Filter for LogFilter {
 - `#[skip_filters]` drops every filter that isn't `required`.
 - `return next.abort();` treats the call as not handled.
 - Filters apply to every policy except `Provides`.
+- **Binding metadata** (Go's `Binding.Metadata()`, from struct tags). `#[meta(expr)]` under a role
+  attribute attaches a value to that binding (repeatable); `#[handler(meta(expr))]` attaches one to every
+  binding of the handler, constructor included, after each binding's own. Filters read it with
+  `ctx.binding().metadata::<M>()` (the first `M`, the method's before the handler's) or
+  `metadata_all::<M>()`; handler methods do the same through a `&HandleContext` parameter:
+
+  ```rust
+  #[handles]
+  #[meta(Audit("ship"))]
+  fn ship(cmd: &Ship) { .. }
+
+  // in a filter
+  if let Some(audit) = ctx.binding().metadata::<Audit>() { .. }
+  ```
 - **Per call** (Go's `UseFilters`, `DisableFilters`, `EnableFilters`): `ctx.use_filters([spec, ..])` adds
   filters to every binding the calls through that composer reach; `ctx.skip_filters()` skips every filter
   that isn't required, and `ctx.enable_filters()` runs them even on `#[skip_filters]` bindings. These are
@@ -721,6 +752,10 @@ impl Account {
     #[handles]
     #[filter(instance = Required::new())]              // or Required::principals([Role::new("teller")])
     fn transfer(&self, t: &TransferFunds) -> Money { .. }
+
+    #[handles]
+    #[meta(Requires::roles(["teller"]))]               // checked by a global security::filter()
+    fn close(&self, c: &CloseAccount) { .. }
 }
 
 let request = ctx.child();
@@ -745,8 +780,9 @@ let balance: Money = request.request(&TransferFunds { amount: 20_000 }).await?;
 - **The filter.** `security::Required` authorizes `#[handles]` callbacks at order 750
   (`security::FILTER_ORDER`, between logging and validation) and is `required`, so `skip_filters` keeps
   it. Without a resolvable subject the binding is not handled; a subject with the `System` principal skips
-  every check; otherwise the subject must have the filter's principals and the policy must grant the
-  command, or it fails with `Error::AccessDenied { action }` (displayed as `access denied: "<type>"`).
+  every check; otherwise the subject must have the filter's principals and those of every `Requires` in
+  the binding's metadata (`#[meta(Requires::roles(["admin"]))]`, `Requires::principals([..])`, Go's
+  principal metadata), and the policy must grant the command, or it fails with `Error::AccessDenied { action }` (displayed as `access denied: "<type>"`).
   `.require_policy()` denies commands no policy answers. `security::filter()` is the global form for
   `Setup::filter_spec`: then every command needs a subject.
 - **Login.** `security::login::Module` is an `async fn` trait (`login` / `logout` given the subject and the
@@ -1037,6 +1073,21 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 
 - `impl Handler for X` gives you full control over dispatch, like Go's `Handle(callback, greedy, composer)`.
   Register it with `Setup::raw(X)`.
+- **Sending any callback.** `Composer::handle(&mut cb, greedy)` is the low-level entry point the typed
+  methods are built on. Build the callback with `Callback::builder(PolicyRef::of::<P>(), key)` and
+  `.input(&v)` (or `.input_any`), `.many()`, `.named(..)`, `.group(..)`, `.attach(&a)`, then `.build()`;
+  the shorthands `Callback::handles(&v)`, `Callback::provides(key)` and `Callback::new(policy, key)` remain.
+  Read the answers with `result::<T>()` (the first, Go's `Result(false)`), `results_of::<T>()` (every `T`,
+  Go's `Result(true)`), `results()` and `result_count()`. A hand-written handler adds results with
+  `respond(instance)` (Go's `AddResult`) or `receive(outcome)` (Go's `ReceiveResult`: a `Many` outcome keeps
+  only its first value unless the callback is `many`; `Unit` counts as handled only for commands).
+
+  ```rust
+  let mut cb = Callback::builder(PolicyRef::of::<Handles>(), Key::of::<Add>()).input(&add).build();
+  if ctx.handle(&mut cb, false).await.is_handled() {
+      let sum = cb.result::<i32>();
+  }
+  ```
 - Its `HandleResult` is Go's: `is_handled()`, `is_stop()`, `error()`, the constants `HANDLED`,
   `HANDLED_AND_STOP`, `NOT_HANDLED`, `NOT_HANDLED_AND_STOP`, `with_error(e)` (which also stops) and
   `without_error()`. They combine like Go's: `or`/`and` (handled if either/both, stop if either; two errors
@@ -1114,7 +1165,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `principal.Parse`, `InitWithTag` on principals | not ported | no struct tags |
 | `authorizes.Access(h, action)` returns `(bool, *Promise, error)`; options read from the handler | `ctx.authorize(&action)` is async; options from `authorize_with` or `AuthorizeOptions` options (a stored one is still read for one release) | native async |
 | `authorizes.Access(h, action, "fast")` (constraints) | not ported | add `named` when a use appears |
-| `authorizes.Required` reads principals from binding metadata | `Required::principals([..])` on the filter instance | no binding metadata in the port |
+| `authorizes.Required` reads principals from binding metadata | `Requires` metadata (`#[meta(Requires::roles([..]))]`), plus `Required::principals([..])` on the filter instance | metadata is type-erased, so principals travel in a `Requires` value rather than as bare principals |
 | `AccessDeniedError{Action}` | `Error::AccessDenied { action: String }` (the action's type name) | `Error` is `Clone` and printable |
 | `http.Policy` with `Apply(req, composer, next)`; `http.Client(c)` ends the pipeline | `HttpPolicy::apply(request, next)` with `next.composer()`; `WithClient(c)` swaps the client and lets later policies run | async trait; a policy after it still applies |
 | `httpsrv.H[..]` / `httpsrv.M[..]` resolve http handlers and middleware through miruken | `request_scope(ctx)` layer and `RequestContext` extractor: a child context per request | axum handlers are plain functions; the context is the injection point |
@@ -1137,7 +1188,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `StatusCodeMapper` methods per Go error type (`*NotHandledError`, `*validates.Outcome`, `*json.SyntaxError`, ..) | one `#[maps(key = "http:status-code")]` method on `&Error` returning `Option<u16>`; unmapped is 500 | errors are values of one enum, not distinct types |
 | response format negotiated from `Accept`; `api.Content` payloads and multipart bodies | json only; `Content-Type` must be `application/json` | only json has a mapper so far |
 | a nil payload is `400 missing payload` | a body without `payload` is 400 (`JsonError::Malformed`); `"payload": null` decodes as `()` | |
-| `http.Router` decides process or publish by `HandleContext.Greedy` | a private filter on the router's binding sees `greedy` and posts published messages | handler methods can't see `greedy` |
+| `HandleContext` struct with public fields; `Callback` interface with `Result(many)` returning a promise | `&HandleContext<'_>` with accessor methods; `Callback` with `result::<T>()` / `results_of::<T>()` | results are finished values: async handlers are awaited during dispatch |
 | `http.Options` from `miruken.BuildUp(h, http.Format(..))` | `HttpOptions` options (paths, timeout, pipeline) via `with_options`; a stored one is still read for one release | |
 | `openapi.Feature` builds OpenAPI 3.0 documents with kin-openapi from every exported handler binding, one per Go module, with an operation per message at `/process/<name>` | `ApiSchema` lists the messages explicitly (`register::<Req, Res>(id)`) and builds one OpenAPI 3.1 `serde_json::Value`; `/process` and `/publish` take a `oneOf` of the messages | Rust has no runtime reflection over handler bindings or types; schemas come from `schemars` |
 | `openapi.Handler` sets `servers` from the request's host and scheme; `ui.Handler` serves a bundled Swagger UI with OAuth (`openapi.Config`) | `docs_router(ctx)`: `/openapi.json` without `servers` (Swagger UI uses the page's origin) and `/docs` loading Swagger UI from a CDN; no OAuth settings | keeps the crate free of bundled assets |
@@ -1200,6 +1251,9 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `tests/options.rs` (14) | port of Go's options test (Inline, Creates, MergesInline, MergesCreate, Combines, AppendsSlice, NoMatch, FromOptions); per-call `FromOptions`, optional `FromOptions`, per-call before root options, `nested`/`skip` fields, tuple structs |
 | `tests/handles.rs` (13) | commands, requests, `HandleResult`/`Option`/`Result`, greedy, `&dyn Any`, DI (required/optional/many/strict/keyed), custom resolver with metadata, composer injection, raw handlers |
 | `tests/provides.rs` (8) | providers, constructors, `#[init]`, lifestyles, fallible constructors, `implements(dyn Trait)`, named, cycle detection |
+| `tests/handle_context.rs` (7) | `&HandleContext` parameters: `greedy()` under `command`, `command_all` and `broadcast`; callback, key and policy; a provider reading the requested key (typed and string keys); an open provider reading its binding; a constructor; a free function |
+| `tests/callbacks.rs` (17) | port of Go's callback test (`#Result` single and multiple, async results, `#ReceiveResult`): typed results, `receive` with `many`, `Unit` and `Stop`; `Callback::builder` (input, erased input, named, many, groups, attachment); not handled without an error; a hand-written handler responding |
+| `tests/metadata.rs` (5) | binding metadata: `#[meta]` on a method and on the handler (every binding, constructor included), the method's first, a filter and a handler method reading it |
 | `tests/filters.rs` (6) | order, abort, `skip_filters` + `required`, `order = N`, unresolvable filters, handler and global filters |
 | `tests/async.rs` (7) | async methods everywhere, `Send` futures, async filters, `Lazy`, `single` across 8 threads, cancelled construction |
 | `tests/scoped.rs` (15) | per-context instances, stored values, per-request data, captive dependencies, `end()`/drop, `Context` injection, the `rooted` lifestyle (by hand and with the macro, release with the root, captive), handlers added to a context (visibility, providers, nearest first, captive, release) |
@@ -1218,7 +1272,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `tests/logs.rs` (7) | `logs` feature: "handling"/"completed" inside a `miruken.handle` span with the handler and callback fields, "failed" with the error, handler events nested in the span, no span for `provides`, configurable span level, nothing without the feature installed |
 | `tests/config.rs` (18) | `config` feature, port of Go's koanf provider test over `ValueProvider`: load (resolve, constructor, method with a nested command, validation), partial (path, array index, flat, method with `Flat` and `Path` metadata), flattening, caching per type/path/flatness and across `Load` parameters, unknown paths and `Option`, no feature installed, `convert_slices` (Go's Nothing, Simple, Sparse, Nested, plus mixed keys) |
 | `tests/config_rs.rs` (4) | `config-rs` feature: an environment source with a `__` separator, Go's `Env` scenario with indexed arrays, a json file overridden by the environment with a `Load` provider and flat loading, missing paths |
-| `tests/security.rs` (33) | `security` feature: port of Go's subject test (principals and credentials added distinct, removed, the immutable system subject), `has_all`/`has_any`/`first`/`find`, port of Go's authorizes test (default, require policy (also per call and as root options), granted, denied without role, granted with role, async policy), the `Required` filter (no subject, granted, denied, role requirements, system subject, global filter, `require_policy`), login flow validation and json, name/password callbacks, a login module prompting through the composer |
+| `tests/security.rs` (36) | `security` feature: port of Go's subject test (principals and credentials added distinct, removed, the immutable system subject), `has_all`/`has_any`/`first`/`find`, port of Go's authorizes test (default, require policy (also per call and as root options), granted, denied without role, granted with role, async policy), the `Required` filter (no subject, granted, denied, role requirements, system subject, global filter, `require_policy`; `Requires` metadata on methods and the handler, with the filter's own principals), login flow validation and json, name/password callbacks, a login module prompting through the composer |
 | `tests/login.rs` (17) | `security` feature, the login context (S5): rollback in reverse order, logout order, cached subject and modules, unknown module, factory errors, invalid flow; port of Go's login test (S6): succeed, fail, recover, no modules, logout, login required; with `config`: flows and configurations from a file and the environment, a configured flow, a missing flow, an empty path |
 | `tests/password.rs` (9) | `security` + `config` features, port of Go's password login test: json and environment configurations, success and failure (with logout), missing username and password, invalid `credentials` options, `Credentials` verification and redacted `Debug`, provided verifiers, the module on its own |
 | `tests/jwt.rs` (15) | `jwt` feature: principals and claims from a token, expired token, wrong audience, wrong issuer, wrong signature, key choice by `kid`, a `Token` credential with `login_with`, missing and empty tokens, a module over a `DecodingKey`, invalid options; with `jwks`, against a local http server: key by `kid` and caching, refetch for an unknown `kid`, refetch after the ttl, an unreachable url, login with `jwks.uri` |
@@ -1448,15 +1502,17 @@ The macro is in `miruken-macros/src/lib.rs`:
    - Bindings come from `gen_method_binding` (handles/provides), `gen_policy_binding` (`#[policy]`,
      `#[maps]`, `#[creates]`, `#[validates]`) and `gen_constructor`, with `#[init]` calls from
      `gen_inits`.
-   - `binding_modifiers` emits builder calls such as `.single()`, `.named(..)`, `.group(..)` and
-     `.filter(..)`.
+   - `binding_modifiers` emits builder calls such as `.single()`, `.named(..)`, `.group(..)`,
+     `.filter(..)` and `.meta(..)`; `#[handler(meta(..))]` becomes `HandlerDescriptor::meta`, which adds
+     the value to every binding.
    - `MethodInfo::has_receiver` records whether the method takes `&self`. `finish_method` always resolves
      the handler, then calls `__this.method(..)` or, with no receiver, `Self::method(..)`.
 3. **The binding closure.** `gen_binding` emits `Binding::new(policy, key, name, move |__inv| { ..
    __private::boxed(async move { body; conv }) })`.
    - Per-parameter state is created **once per `describe()`** and cloned into each call: an
      `Arc<DepSpec>`, plus the `#[resolver]` instance.
-   - `gen_dependencies` turns parameters into `<T as Dependency>::resolve(..).await?`. A `&T` parameter
+   - `gen_dependencies` turns parameters into `<T as Dependency>::resolve(..).await?`. A
+     `&HandleContext` parameter (`is_handle_context`) is `__inv.context()`; any other `&T` parameter
      after the input is read from the callback's **attachment** instead (`Callback::attach`).
 4. **Return values.** `convert` peels the return type **syntactically**: `Result`, `Option` (`None` means
    not handled), `Effects`, `HandleResult`, then `Arc`/`Vec` for providers. A type alias hides this
@@ -2643,6 +2699,39 @@ reader).
   `cargo doc --no-deps -p miruken` (no warnings) all pass; 31 new tests in `tests/builders.rs`, 14 in
   `tests/options.rs`, one in `tests/security.rs`, two in `miruken-http/tests/policies.rs`, two UI cases and
   four doctests.
+
+### 41. D1–D3: what a handler can see
+
+- **Request:** TASKS.md D1 (a `HandleContext` parameter), D2 (public callbacks and results) and D3
+  (binding metadata).
+- **`HandleContext` (D1).** The filters' `HandleContext` is now also a handler parameter. Its fields became
+  private with accessors (`callback()`, `key()`, `policy()`, `binding()`, `handler()`, `composer()`,
+  `greedy()`), so the same type reads the same way in filters, effects and handlers; the filters, effects
+  and tests in the workspace were updated. The macro recognizes `&HandleContext` (any path ending in
+  `HandleContext`, with or without a lifetime) in `gen_dependencies`, before the `&T` attachment rule, and
+  passes `&__inv.context()`; `gen_policy_binding` doesn't take it for the input. The http router's private
+  `Publishes` filter is gone: `HttpRouter::route` takes the context and posts to the publish path when
+  `greedy()`.
+- **Callbacks (D2).** `Callback::builder(policy, key)` returns a `CallbackBuilder` (`input`, `input_any`,
+  `many`, `named`, `group`, `attach`, `build`); a separate builder avoids clashing with the `input::<T>()`
+  getter. `result::<T>()`, `results_of::<T>()` and `result_count()` read results; `receive(outcome)` is
+  public as Go's `ReceiveResult`. Go's async results are promises that `Result` awaits; Rust handlers are
+  awaited during dispatch, so the async cases check results from `async fn` providers. Go's `#ReceiveResult`
+  case is empty; the port tests `receive` with `many`, `Unit`, `Stop` and an empty `Many`.
+- **Metadata (D3).** `Binding::meta(m)`, `metadata::<M>()` and `metadata_all::<M>()` hold type-erased
+  `Arc`s. `#[meta(expr)]` is a method attribute (also a parameter attribute, as before) and
+  `#[handler(meta(expr))]` a handler option; handler metadata follows each binding's own, so a method value
+  wins in `metadata::<M>()`. `#[meta]` on a constructor or `#[init]` is a compile error (UI case) pointing
+  to `#[handler(meta(..))]`. Go's `Required` checks every metadata value that is a `Principal`; erased
+  values can't be tested for a trait, so the port adds a `security::Requires` value (`roles`,
+  `principals`, `principal`). `Required` checks its own principals and every `Requires` on the binding,
+  after the `System` bypass, as Go's `checkBindingPrincipals` does.
+- **Problems.** None beyond updating two UI `.stderr` files for the new attribute and option lists.
+- **Verification:** `cargo fmt --all --check`, `cargo clippy --workspace --all-features --all-targets -D
+  warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features` and
+  `cargo doc --no-deps -p miruken` (no warnings) all pass; 7 new tests in `tests/handle_context.rs`, 17 in
+  `tests/callbacks.rs`, 5 in `tests/metadata.rs`, 3 in `tests/security.rs`, one UI case and three
+  doctests.
 
 ### Possible next steps
 

@@ -1,4 +1,4 @@
-error: #[filter] / #[skip_filters] require #[handles], #[provides] or a policy attribute on the same method
+error: #[filter] / #[skip_filters] / #[meta] require #[handles], #[provides] or a policy attribute on the same method
  --> tests/ui/filter_without_role.rs:8:5
   |
 8 |     #[skip_filters]

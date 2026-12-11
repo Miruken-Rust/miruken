@@ -138,6 +138,13 @@ impl Composer {
 
     /// Offers `cb` to this composer's layers, then its context and the registered
     /// handlers (Go's `Handler.Handle`). Greedy offers it to every handler.
+    ///
+    /// This is the low-level entry point every typed method (`command`, `request`,
+    /// `resolve`, `map`, ..) is built on: build any [`Callback`] (see
+    /// [`Callback::builder`]), offer it here, then read the
+    /// [`HandleResult`] (handled, stop, error) and the callback's
+    /// [`results`](Callback::results). Unlike the typed methods it doesn't turn "not
+    /// handled" into an error.
     pub async fn handle(&self, cb: &mut Callback<'_>, greedy: bool) -> HandleResult {
         if self.scope.is_ended() {
             return HandleResult::NOT_HANDLED.with_error(Error::ContextEnded {

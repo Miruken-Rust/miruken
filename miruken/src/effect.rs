@@ -23,7 +23,7 @@ use crate::{BoxFuture, Composer, Error, HandleContext};
 ///
 /// impl Effect for SendEmail {
 ///     async fn apply(&self, ctx: &HandleContext<'_>) -> Result<(), Error> {
-///         let outbox = ctx.composer.require::<Outbox>().await?;
+///         let outbox = ctx.composer().require::<Outbox>().await?;
 ///         outbox.0.lock().unwrap_or_else(PoisonError::into_inner).push(self.to.clone());
 ///         Ok(())
 ///     }
@@ -224,7 +224,7 @@ impl Cascade {
 
 impl Effect for Cascade {
     async fn apply(&self, ctx: &HandleContext<'_>) -> Result<(), Error> {
-        let composer = self.handler.as_ref().unwrap_or(ctx.composer);
+        let composer = self.handler.as_ref().unwrap_or(ctx.composer());
         for message in &self.messages {
             message.send(composer, self.greedy).await?;
         }

@@ -1,6 +1,7 @@
 use std::any::Any;
 use std::borrow::Cow;
 use std::fmt;
+use std::sync::Arc;
 
 use crate::{Handles, Instance, Key, PolicyRef, Provides, Variance};
 
@@ -44,7 +45,33 @@ impl Outcome {
     }
 }
 
-/// A message travelling through the handler graph.
+/// A message travelling through the handler graph (Go's `Callback`).
+///
+/// The typed methods on [`Composer`](crate::Composer) (`command`, `request`,
+/// `resolve`, ..) build and send callbacks for you. To send any callback yourself,
+/// build one with [`Callback::builder`] (or a shorthand such as
+/// [`Callback::handles`]), offer it with [`Composer::handle`](crate::Composer::handle)
+/// and read what handlers answered with [`result`](Callback::result) or
+/// [`results`](Callback::results):
+///
+/// ```
+/// use miruken::{block_on, handles, Callback, Handles, Key, PolicyRef, Setup};
+///
+/// struct Ping;
+///
+/// #[handles]
+/// fn ping(_ping: &Ping) -> &'static str {
+///     "pong"
+/// }
+///
+/// let ctx = Setup::new().handler::<ping>().build();
+/// let mut cb = Callback::builder(PolicyRef::of::<Handles>(), Key::of::<Ping>())
+///     .input(&Ping)
+///     .build();
+/// let result = block_on(ctx.handle(&mut cb, false));
+/// assert!(result.is_handled());
+/// assert_eq!(cb.result::<&str>().as_deref(), Some(&"pong"));
+/// ```
 pub struct Callback<'a> {
     policy: PolicyRef,
     key: Key,
@@ -88,6 +115,14 @@ impl<'a> Callback<'a> {
             attachment: None,
             explicit: false,
             results: Vec::new(),
+        }
+    }
+
+    /// A builder for a callback of any `policy` matched by `key`: add an input,
+    /// `many`, `named`, groups and an attachment, then [`build`](CallbackBuilder::build).
+    pub fn builder(policy: PolicyRef, key: Key) -> CallbackBuilder<'a> {
+        CallbackBuilder {
+            callback: Callback::new(policy, key),
         }
     }
 
@@ -181,6 +216,7 @@ impl<'a> Callback<'a> {
         self.input
     }
 
+    /// Every result received, in the order handlers answered.
     pub fn results(&self) -> &[Instance] {
         &self.results
     }
@@ -189,13 +225,39 @@ impl<'a> Callback<'a> {
         self.results
     }
 
-    /// Adds a result directly (for hand-written [`Handler`](crate::Handler)s).
+    /// How many results were received (Go's `ResultCount`).
+    pub fn result_count(&self) -> usize {
+        self.results.len()
+    }
+
+    /// The first result, if it is a `T` (Go's `Result(false)`). A result of another
+    /// type gives `None`.
+    pub fn result<T: ?Sized + Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.results.first().and_then(Instance::get::<T>)
+    }
+
+    /// Every result that is a `T`, in order (Go's `Result(true)`); results of other
+    /// types are skipped.
+    pub fn results_of<T: ?Sized + Send + Sync + 'static>(&self) -> Vec<Arc<T>> {
+        self.results.iter().filter_map(Instance::get::<T>).collect()
+    }
+
+    /// Adds a result directly (for hand-written [`Handler`](crate::Handler)s; Go's
+    /// `AddResult`). Unlike [`receive`](Callback::receive) it ignores `many`.
     pub fn respond(&mut self, result: Instance) {
         self.results.push(result);
     }
 
-    /// Records a binding's outcome; returns whether it counts as handled.
-    pub(crate) fn receive(&mut self, outcome: Outcome) -> bool {
+    /// Records a binding's outcome as dispatch does (Go's `ReceiveResult`) and
+    /// returns whether it counts as handled:
+    ///
+    /// - [`Outcome::Value`] adds the value;
+    /// - [`Outcome::Many`] adds every value when the callback is
+    ///   [`many`](Callback::many), otherwise only the first;
+    /// - [`Outcome::Unit`] adds nothing and counts as handled only for a
+    ///   contravariant policy (a command);
+    /// - [`Outcome::Stop`] records its inner outcome.
+    pub fn receive(&mut self, outcome: Outcome) -> bool {
         match outcome {
             Outcome::NotHandled => false,
             Outcome::Stop(inner) => self.receive(*inner),
@@ -216,6 +278,63 @@ impl<'a> Callback<'a> {
                 any
             }
         }
+    }
+}
+
+/// Builds a [`Callback`]: [`Callback::builder`].
+#[must_use]
+pub struct CallbackBuilder<'a> {
+    callback: Callback<'a>,
+}
+
+impl<'a> CallbackBuilder<'a> {
+    /// The input handlers receive (a command, a request, the value to map, ..).
+    /// Its type should be what the key describes.
+    pub fn input<C: Any + Send + Sync>(mut self, input: &'a C) -> Self {
+        self.callback.input = Some(input);
+        self
+    }
+
+    /// Like [`input`](CallbackBuilder::input) for an input whose type is erased.
+    pub fn input_any(mut self, input: &'a (dyn Any + Send + Sync + 'static)) -> Self {
+        self.callback.input = Some(input);
+        self
+    }
+
+    /// See [`Callback::many`].
+    pub fn many(mut self) -> Self {
+        self.callback.many = true;
+        self
+    }
+
+    /// See [`Callback::named`].
+    pub fn named(mut self, name: impl Into<Cow<'static, str>>) -> Self {
+        self.callback = self.callback.named(name);
+        self
+    }
+
+    /// See [`Callback::group`].
+    pub fn group(mut self, group: impl Into<Cow<'static, str>>) -> Self {
+        self.callback = self.callback.group(group);
+        self
+    }
+
+    /// See [`Callback::attach`].
+    pub fn attach<T: Any + Send + Sync>(mut self, attachment: &'a T) -> Self {
+        self.callback = self.callback.attach(attachment);
+        self
+    }
+
+    pub fn build(self) -> Callback<'a> {
+        self.callback
+    }
+}
+
+impl fmt::Debug for CallbackBuilder<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("CallbackBuilder")
+            .field(&self.callback)
+            .finish()
     }
 }
 

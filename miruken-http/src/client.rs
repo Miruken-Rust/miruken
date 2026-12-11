@@ -18,9 +18,9 @@
 //!
 //! **Process or publish.** A routed message that is *sent* (`send`, `send_routed`,
 //! `post`) goes to `<route>/process`; one that is *published* (`publish`) goes to
-//! `<route>/publish`, as in Go, which decides by `HandleContext.Greedy`. Handler
-//! methods can't see that flag, so the router's binding carries a private filter, after
-//! the [`Routes`] filter, that sees it and posts published messages itself. Inside a
+//! `<route>/publish`, as in Go, which decides by `HandleContext.Greedy`: the router's
+//! method takes a [`HandleContext`] parameter and reads
+//! [`greedy`](HandleContext::greedy). Inside a
 //! [batch](miruken::Composer::batch) the `Routes` filter groups messages into one
 //! `ConcurrentBatch` per route (sent to `/process`; published ones travel wrapped in
 //! `Published`), so the router only sends single messages.
@@ -78,7 +78,7 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use miruken::api::json::Json;
 use miruken::api::{Routed, Routes};
-use miruken::{handler, Composer, Error, Filter, HandleContext, Instance, Next, Options, Outcome};
+use miruken::{handler, Composer, Error, HandleContext, Instance, Options};
 use reqwest::header::CONTENT_TYPE;
 use reqwest::{Request, Response, StatusCode};
 use serde_json::Value;
@@ -318,13 +318,15 @@ pub struct HttpRouter;
 
 #[handler]
 impl HttpRouter {
+    /// Sent messages go to the process path, published (greedy) ones to the publish
+    /// path. Runs after `Routes`, so batched messages never reach it.
     #[handles]
     #[skip_filters]
     #[filter(instance = Routes::schemes(["http", "https"]))]
-    #[filter(instance = Publishes)]
-    async fn route(routed: &Routed, composer: Composer) -> Result<Instance, Error> {
-        let options = http_options(&composer).await?;
-        post(routed, &composer, options.as_ref(), false).await
+    async fn route(routed: &Routed, ctx: &HandleContext<'_>) -> Result<Instance, Error> {
+        let composer = ctx.composer();
+        let options = http_options(composer).await?;
+        post(routed, composer, options.as_ref(), ctx.greedy()).await
     }
 }
 
@@ -339,30 +341,6 @@ async fn http_options(composer: &Composer) -> Result<Option<HttpOptions>, Error>
         }
     }
     Ok(options)
-}
-
-/// Posts published (greedy) routed messages to the publish path; sent ones go on to
-/// [`HttpRouter::route`]. Runs after `Routes`, so batched messages never reach it.
-#[derive(Debug)]
-struct Publishes;
-
-impl Filter for Publishes {
-    fn order(&self) -> i32 {
-        1
-    }
-
-    fn required(&self) -> bool {
-        true
-    }
-
-    async fn next(&self, ctx: &HandleContext<'_>, next: Next<'_>) -> Result<Outcome, Error> {
-        let Some(routed) = ctx.callback.input::<Routed>().filter(|_| ctx.greedy) else {
-            return next.pipe().await;
-        };
-        let options = http_options(ctx.composer).await?;
-        let response = post(routed, ctx.composer, options.as_ref(), true).await?;
-        Ok(Outcome::Value(response))
-    }
 }
 
 fn client() -> &'static reqwest::Client {

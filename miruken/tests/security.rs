@@ -8,9 +8,10 @@ use miruken::security::login::{
     PasswordHandler,
 };
 use miruken::security::{
-    self, AuthorizeOptions, Authorizes, Group, Principal, Required, Role, Subject, System, User,
+    self, AuthorizeOptions, Authorizes, Group, Principal, Required, Requires, Role, Subject,
+    System, User,
 };
-use miruken::{block_on, handler, Composer, Context, Error, Setup};
+use miruken::{block_on, handler, Composer, Context, Error, FilterSpec, Setup};
 
 // --- Subject (Go's security/test/subject_test.go) ---------------------------------
 
@@ -569,4 +570,112 @@ fn module_fails_on_bad_input() {
     let err = block_on(module.login(&subject, &wrong)).unwrap_err();
     assert_eq!(err.to_string(), "login: incorrect password");
     assert!(!subject.authenticated());
+}
+
+// --- `Required` driven by binding metadata (task D3) ---------------------------------
+
+struct MetaShutdown;
+struct MetaRestart;
+struct MetaStatus;
+
+#[derive(Default)]
+struct MetaAdmin;
+
+#[handler(meta(Requires::principals([User::new("root")])))]
+impl MetaAdmin {
+    #[handles]
+    #[meta(Requires::roles(["admin"]))]
+    fn shutdown(_cmd: &MetaShutdown) {}
+
+    #[handles]
+    #[meta(Requires::roles(["admin", "ops"]))]
+    fn restart(_cmd: &MetaRestart) {}
+
+    #[handles]
+    fn status(_cmd: &MetaStatus) {}
+}
+
+fn secured(subject: Subject) -> miruken::Context {
+    let ctx = Setup::new()
+        .handler::<MetaAdmin>()
+        .filter_spec(miruken::security::filter())
+        .build();
+    ctx.store_shared(Arc::new(subject));
+    ctx
+}
+
+fn denied<T>(r: Result<T, Error>) -> bool {
+    matches!(r, Err(Error::AccessDenied { .. }))
+}
+
+#[test]
+fn required_reads_principals_from_metadata() {
+    block_on(async {
+        // Missing the handler's `User("root")`.
+        let ctx = secured(Subject::new().with_principal(Role::new("admin")));
+        assert!(denied(ctx.command(&MetaShutdown).await));
+        assert!(denied(ctx.command(&MetaStatus).await));
+
+        let root = || Subject::new().with_principal(User::new("root"));
+        let ctx = secured(root());
+        assert!(denied(ctx.command(&MetaShutdown).await));
+        ctx.command(&MetaStatus).await.unwrap();
+
+        let ctx = secured(root().with_principal(Role::new("admin")));
+        ctx.command(&MetaShutdown).await.unwrap();
+        // Every principal of the `Requires` is needed.
+        assert!(denied(ctx.command(&MetaRestart).await));
+
+        let ctx = secured(
+            root()
+                .with_principal(Role::new("admin"))
+                .with_principal(Role::new("ops")),
+        );
+        ctx.command(&MetaRestart).await.unwrap();
+    })
+}
+
+#[test]
+fn system_subject_skips_metadata_checks() {
+    block_on(async {
+        let ctx = Setup::new()
+            .handler::<MetaAdmin>()
+            .filter_spec(miruken::security::filter())
+            .build();
+        ctx.store_shared(Subject::system());
+        ctx.command(&MetaRestart).await.unwrap();
+    })
+}
+
+#[test]
+fn filter_principals_and_metadata_both_apply() {
+    block_on(async {
+        // `Required::principals` on the filter adds to the metadata.
+        let ctx = Setup::new()
+            .handler::<MetaAdmin>()
+            .filter_spec(FilterSpec::instance(Required::principals([Role::new(
+                "auditor",
+            )])))
+            .build();
+        ctx.store_shared(Arc::new(
+            Subject::new()
+                .with_principal(User::new("root"))
+                .with_principal(Role::new("admin")),
+        ));
+        assert!(denied(ctx.command(&MetaShutdown).await));
+
+        let ctx = Setup::new()
+            .handler::<MetaAdmin>()
+            .filter_spec(FilterSpec::instance(Required::principals([Role::new(
+                "auditor",
+            )])))
+            .build();
+        ctx.store_shared(Arc::new(
+            Subject::new()
+                .with_principal(User::new("root"))
+                .with_principal(Role::new("admin"))
+                .with_principal(Role::new("auditor")),
+        ));
+        ctx.command(&MetaShutdown).await.unwrap();
+    })
 }

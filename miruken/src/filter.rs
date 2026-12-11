@@ -2,7 +2,7 @@ use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 
-use crate::{Binding, BoxFuture, Callback, Composer, Error, Outcome};
+use crate::{Binding, BoxFuture, Callback, Composer, Error, Key, Outcome, PolicyRef};
 
 /// Middleware wrapped around a binding invocation (Go's `miruken.Filter`).
 ///
@@ -17,7 +17,7 @@ use crate::{Binding, BoxFuture, Callback, Composer, Error, Outcome};
 ///
 /// impl Filter for LogFilter {
 ///     async fn next(&self, ctx: &HandleContext<'_>, next: Next<'_>) -> Result<Outcome, Error> {
-///         println!("before {}", ctx.binding.name());
+///         println!("before {}", ctx.binding().name());
 ///         let out = next.pipe().await;
 ///         println!("after");
 ///         out
@@ -86,15 +86,92 @@ impl<F: Filter> DynFilter for F {
     }
 }
 
-/// What a filter can see about the invocation it wraps.
+/// What a filter, an effect or a handler method can see about the invocation it
+/// belongs to (Go's `HandleContext`): the callback, the binding, the handler type,
+/// the composer and whether the call is greedy.
+///
+/// Filters receive it in [`Filter::next`]. A `#[handler]` method or a constructor
+/// receives it by declaring a `ctx: &HandleContext<'_>` parameter (anywhere after the
+/// input, like a [`Composer`]):
+///
+/// ```
+/// use miruken::{block_on, handles, HandleContext, Setup};
+///
+/// struct Ping;
+///
+/// #[handles]
+/// fn ping(_ping: &Ping, ctx: &HandleContext<'_>) -> String {
+///     format!("{} greedy={}", ctx.binding().name(), ctx.greedy())
+/// }
+///
+/// let ctx = Setup::new().handler::<ping>().build();
+/// let reply: String = block_on(ctx.request(&Ping))?;
+/// assert_eq!(reply, "ping greedy=false");
+/// # Ok::<(), miruken::Error>(())
+/// ```
 pub struct HandleContext<'a> {
-    pub callback: &'a Callback<'a>,
-    pub binding: &'a Binding,
+    callback: &'a Callback<'a>,
+    binding: &'a Binding,
+    handler: &'static str,
+    composer: &'a Composer,
+    greedy: bool,
+}
+
+impl<'a> HandleContext<'a> {
+    pub(crate) fn new(
+        callback: &'a Callback<'a>,
+        binding: &'a Binding,
+        handler: &'static str,
+        composer: &'a Composer,
+        greedy: bool,
+    ) -> Self {
+        HandleContext {
+            callback,
+            binding,
+            handler,
+            composer,
+            greedy,
+        }
+    }
+
+    /// The callback being handled, read-only: its input, key, policy, `many`,
+    /// `named` and groups.
+    pub fn callback(&self) -> &'a Callback<'a> {
+        self.callback
+    }
+
+    /// The key the callback asks for: the requested type for a provider (also for an
+    /// open provider), the input's type for a command.
+    pub fn key(&self) -> &'a Key {
+        self.callback.key()
+    }
+
+    /// The callback's policy.
+    pub fn policy(&self) -> PolicyRef {
+        self.callback.policy()
+    }
+
+    /// The binding being invoked: its key, kind, lifestyle and
+    /// [metadata](Binding::metadata).
+    pub fn binding(&self) -> &'a Binding {
+        self.binding
+    }
+
     /// Type name of the handler owning the binding.
-    pub handler: &'static str,
-    pub composer: &'a Composer,
-    /// Whether the callback is offered to every handler (`command_all`, publish).
-    pub greedy: bool,
+    pub fn handler(&self) -> &'static str {
+        self.handler
+    }
+
+    /// The composer for further calls (the same one a `Composer` parameter gets).
+    pub fn composer(&self) -> &'a Composer {
+        self.composer
+    }
+
+    /// Whether the callback is offered to every handler (`command_all`, publish,
+    /// `broadcast`).
+    pub fn greedy(&self) -> bool {
+        self.greedy
+    }
 }
 
 type Terminal<'a> = Box<dyn FnOnce() -> BoxFuture<'a, Result<Outcome, Error>> + Send + 'a>;

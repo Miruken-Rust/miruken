@@ -74,6 +74,8 @@ struct HandlerOpts {
     no_constructor: bool,
     implements: Vec<Type>,
     filters: Vec<FilterArg>,
+    /// `meta(expr)` (repeatable): metadata on every binding.
+    meta: Vec<Expr>,
 }
 
 impl HandlerOpts {
@@ -91,6 +93,7 @@ impl HandlerOpts {
                 HandlerOpt::NoConstructor => opts.no_constructor = true,
                 HandlerOpt::Implements(tys) => opts.implements.extend(tys),
                 HandlerOpt::Filter(f) => opts.filters.push(*f),
+                HandlerOpt::Meta(m) => opts.meta.push(*m),
             }
         }
         Ok(opts)
@@ -123,6 +126,7 @@ enum HandlerOpt {
     NoConstructor,
     Implements(Vec<Type>),
     Filter(Box<FilterArg>),
+    Meta(Box<Expr>),
 }
 
 impl Parse for HandlerOpt {
@@ -145,9 +149,14 @@ impl Parse for HandlerOpt {
                 parenthesized!(content in input);
                 Ok(HandlerOpt::Filter(Box::new(content.parse()?)))
             }
+            "meta" => {
+                let content;
+                parenthesized!(content in input);
+                Ok(HandlerOpt::Meta(Box::new(content.parse()?)))
+            }
             _ => Err(syn::Error::new(
                 ident.span(),
-                "expected `single`, `scoped`, `rooted`, `no_constructor`, `implements(..)` or `filter(..)`",
+                "expected `single`, `scoped`, `rooted`, `no_constructor`, `implements(..)`, `filter(..)` or `meta(..)`",
             )),
         }
     }
@@ -353,6 +362,8 @@ struct MethodInfo {
     policy: Option<Type>,
     opts: BindingOpts,
     filters: Vec<FilterArg>,
+    /// `#[meta(expr)]` (repeatable): metadata on the binding.
+    meta: Vec<Expr>,
     params: Vec<ParamInfo>,
     output: ReturnType,
     is_async: bool,
@@ -491,6 +502,7 @@ const METHOD_ATTRS: &[&str] = &[
     "init",
     "filter",
     "skip_filters",
+    "meta",
 ];
 const PARAM_ATTRS: &[&str] = &["key", "named", "strict", "resolver", "meta"];
 
@@ -526,6 +538,7 @@ fn collect_method(f: &mut ImplItemFn) -> syn::Result<Option<MethodInfo>> {
     let mut role: Option<(Role, Span)> = None;
     let mut opts = BindingOpts::default();
     let mut filters = Vec::new();
+    let mut meta = Vec::new();
     let mut skip_filters = false;
     let mut policy: Option<Type> = None;
     let mut errors = Errors::default();
@@ -601,6 +614,7 @@ fn collect_method(f: &mut ImplItemFn) -> syn::Result<Option<MethodInfo>> {
                 }),
             "init" => set_role(Role::Init),
             "filter" => attr.parse_args::<FilterArg>().map(|fa| filters.push(fa)),
+            "meta" => attr.parse_args::<Expr>().map(|m| meta.push(m)),
             "skip_filters" => {
                 skip_filters = true;
                 Ok(())
@@ -619,7 +633,7 @@ fn collect_method(f: &mut ImplItemFn) -> syn::Result<Option<MethodInfo>> {
     let Some((role, _)) = role else {
         return Err(errors.finish_with(syn::Error::new(
             ours[0].span(),
-            "#[filter] / #[skip_filters] require #[handles], #[provides] or a policy attribute on the same method",
+            "#[filter] / #[skip_filters] / #[meta] require #[handles], #[provides] or a policy attribute on the same method",
         )));
     };
     if (role == Role::Constructor || role == Role::Init)
@@ -628,6 +642,12 @@ fn collect_method(f: &mut ImplItemFn) -> syn::Result<Option<MethodInfo>> {
         errors.push(syn::Error::new(
             f.sig.ident.span(),
             "filters apply only to #[handles] and #[provides] methods",
+        ));
+    }
+    if (role == Role::Constructor || role == Role::Init) && !meta.is_empty() {
+        errors.push(syn::Error::new(
+            f.sig.ident.span(),
+            "#[meta] applies only to #[handles], #[provides] and policy methods; use #[handler(meta(..))] for the constructor",
         ));
     }
 
@@ -733,6 +753,7 @@ fn collect_method(f: &mut ImplItemFn) -> syn::Result<Option<MethodInfo>> {
         policy,
         opts,
         filters,
+        meta,
         params,
         output: sig.output.clone(),
         is_async: sig.asyncness.is_some(),
@@ -761,6 +782,14 @@ fn gen_dependencies(params: &[ParamInfo], prefix: &str, args: &mut Args) {
         let spec = format_ident!("__{}_spec{}", prefix, i);
         let arg = format_ident!("__{}_arg{}", prefix, i);
         let ty = &p.ty;
+        if p.resolver.is_none() && is_handle_context(&p.ty) {
+            // `&HandleContext`: what the invocation can see (Go's `HandleContext`).
+            args.resolve.push(quote_spanned! {ty.span()=>
+                let #arg = __inv.context();
+            });
+            args.call.push(quote!(&#arg));
+            continue;
+        }
         let name = &p.name;
         let key = p.key.as_ref().map(|k| quote!(.key(#k)));
         let named = p.named.as_ref().map(|n| quote!(.named(#n)));
@@ -798,6 +827,18 @@ fn gen_dependencies(params: &[ParamInfo], prefix: &str, args: &mut Args) {
             }),
         }
         args.call.push(quote!(#arg));
+    }
+}
+
+/// `&HandleContext` or `&HandleContext<'_>` (any path ending in `HandleContext`).
+fn is_handle_context(ty: &Type) -> bool {
+    match ty {
+        Type::Reference(r) if r.mutability.is_none() => {
+            last_segment(&r.elem).is_some_and(|s| s.ident == "HandleContext")
+        }
+        Type::Paren(p) => is_handle_context(&p.elem),
+        Type::Group(g) => is_handle_context(&g.elem),
+        _ => false,
     }
 }
 
@@ -1085,6 +1126,9 @@ fn binding_modifiers(m: &MethodInfo) -> TokenStream2 {
         let spec = f.spec();
         mods.push(quote!(.filter(#spec)));
     }
+    for m in &m.meta {
+        mods.push(quote_spanned!(m.span()=> .meta(#m)));
+    }
     quote!(#(#mods)*)
 }
 
@@ -1200,6 +1244,7 @@ fn gen_policy_binding(m: &MethodInfo) -> syn::Result<TokenStream2> {
     };
     let mut args = Args::default();
     let first_ref = m.params.first().and_then(|p| match &p.ty {
+        _ if is_handle_context(&p.ty) => None,
         Type::Reference(r) if r.mutability.is_none() => Some(&*r.elem),
         _ => None,
     });
@@ -1535,11 +1580,17 @@ fn expand(
         quote!(.filter(#spec))
     });
 
+    let meta = opts
+        .meta
+        .iter()
+        .map(|m| quote_spanned!(m.span()=> .meta(#m)));
+
     quote! {
         impl ::miruken::Describe for #self_ty {
             fn describe() -> ::miruken::HandlerDescriptor {
                 ::miruken::HandlerDescriptor::new::<Self>()
                     #(#filters)*
+                    #(#meta)*
                     #(.binding(#bindings))*
             }
         }

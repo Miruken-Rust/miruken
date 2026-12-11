@@ -77,7 +77,7 @@ impl Filter for ExceptionFilter {
     async fn next(&self, ctx: &HandleContext<'_>, next: Next<'_>) -> Result<Outcome, Error> {
         self.trace.push("exception");
         let out = next.pipe().await?;
-        if ctx.callback.input::<Boo>().is_some() {
+        if ctx.callback().input::<Boo>().is_some() {
             return Err(Error::Invalid("system shutdown".into()));
         }
         Ok(out)
@@ -96,7 +96,7 @@ impl Filter for AbortFilter {
         0
     }
     async fn next(&self, ctx: &HandleContext<'_>, next: Next<'_>) -> Result<Outcome, Error> {
-        match ctx.callback.input::<Bar>() {
+        match ctx.callback().input::<Bar>() {
             Some(bar) if bar.count() > 99 => next.abort(),
             _ => next.pipe().await,
         }

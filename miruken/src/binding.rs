@@ -57,6 +57,8 @@ pub struct Binding {
     named: Option<Cow<'static, str>>,
     groups: Vec<Cow<'static, str>>,
     filters: Vec<FilterSpec>,
+    /// `#[meta(..)]` values: the method's first, then the handler's.
+    metadata: Vec<Arc<dyn Any + Send + Sync>>,
     invoke: Invoker,
     /// `single` instances by requested key (one entry unless this is an open provider).
     cache: Mutex<HashMap<Key, InstanceCell>>,
@@ -83,6 +85,7 @@ impl Binding {
             named: None,
             groups: Vec::new(),
             filters: Vec::new(),
+            metadata: Vec::new(),
             invoke: Box::new(invoke),
             cache: Mutex::new(HashMap::new()),
         }
@@ -143,6 +146,26 @@ impl Binding {
     pub fn filter(mut self, spec: FilterSpec) -> Self {
         self.filters.push(spec);
         self
+    }
+
+    /// Attaches a metadata value (Go's binding `Metadata`, from struct tags):
+    /// `#[meta(expr)]` on a method or `#[handler(meta(expr))]` adds one. Filters and
+    /// handler methods read it through [`HandleContext::binding`](crate::HandleContext::binding).
+    pub fn meta<M: Any + Send + Sync>(mut self, metadata: M) -> Self {
+        self.metadata.push(Arc::new(metadata));
+        self
+    }
+
+    /// The first metadata value of type `M`: the method's before the handler's.
+    pub fn metadata<M: Any>(&self) -> Option<&M> {
+        self.metadata.iter().find_map(|m| (**m).downcast_ref::<M>())
+    }
+
+    /// Every metadata value of type `M`, the method's before the handler's.
+    pub fn metadata_all<M: Any>(&self) -> impl Iterator<Item = &M> {
+        self.metadata
+            .iter()
+            .filter_map(|m| (**m).downcast_ref::<M>())
     }
 
     pub fn policy(&self) -> PolicyRef {
@@ -231,13 +254,13 @@ impl<'a> Invocation<'a> {
 
     /// The context filters and effects see for this invocation.
     pub fn context(&self) -> HandleContext<'a> {
-        HandleContext {
-            callback: self.callback,
-            binding: self.binding,
-            handler: self.handler,
-            composer: self.composer,
-            greedy: self.greedy,
-        }
+        HandleContext::new(
+            self.callback,
+            self.binding,
+            self.handler,
+            self.composer,
+            self.greedy,
+        )
     }
 
     /// The receiver for a method binding: the registered instance, or, when the
@@ -291,6 +314,7 @@ pub struct HandlerDescriptor {
     type_id: TypeId,
     bindings: Vec<Binding>,
     filters: Vec<FilterSpec>,
+    metadata: Vec<Arc<dyn Any + Send + Sync>>,
 }
 
 impl HandlerDescriptor {
@@ -300,11 +324,25 @@ impl HandlerDescriptor {
             type_id: TypeId::of::<T>(),
             bindings: Vec::new(),
             filters: Vec::new(),
+            metadata: Vec::new(),
         }
     }
 
-    pub fn binding(mut self, binding: Binding) -> Self {
+    /// Adds `binding`, followed by the handler's metadata.
+    pub fn binding(mut self, mut binding: Binding) -> Self {
+        binding.metadata.extend(self.metadata.iter().cloned());
         self.bindings.push(binding);
+        self
+    }
+
+    /// Metadata for every binding of this handler, after each binding's own
+    /// (`#[handler(meta(expr))]`).
+    pub fn meta<M: Any + Send + Sync>(mut self, metadata: M) -> Self {
+        let metadata: Arc<dyn Any + Send + Sync> = Arc::new(metadata);
+        for binding in &mut self.bindings {
+            binding.metadata.push(metadata.clone());
+        }
+        self.metadata.push(metadata);
         self
     }
 
@@ -583,6 +621,7 @@ impl fmt::Debug for Binding {
             .field("named", &self.named)
             .field("groups", &self.groups)
             .field("filters", &self.filters)
+            .field("metadata", &self.metadata.len())
             .finish_non_exhaustive()
     }
 }

@@ -205,7 +205,7 @@ pub mod validates;
 
 pub use batch::{Batcher, Deferred, Fulfill, Settled};
 pub use binding::{Binding, BindingKind, Describe, HandlerDescriptor, Invocation, Lifestyle};
-pub use callback::{Callback, Outcome};
+pub use callback::{Callback, CallbackBuilder, Outcome};
 pub use composer::{Composer, Handler, PolicyCall};
 pub use context::Context;
 pub use dependency::{DepSpec, Dependency, Lazy, Resolver};

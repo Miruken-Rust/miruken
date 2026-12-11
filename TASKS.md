@@ -142,9 +142,9 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] B4 | Move the stand-ins onto options | B3 |
 | [x] B5 | Per-call filters, filter options and `Reentrant` | B1, B3 |
 | [x] B6 | Mutable handler lists | B1 |
-| [ ] D1 | A `HandleContext` parameter | — |
-| [ ] D2 | Public callbacks and results | — |
-| [ ] D3 | Binding metadata | — |
+| [x] D1 | A `HandleContext` parameter | — |
+| [x] D2 | Public callbacks and results | — |
+| [x] D3 | Binding metadata | — |
 | [ ] K1 | The `Constraint` trait, metadata constraints and qualifiers | B1 |
 | [ ] K2 | Contextual providers: `provides.For` and `ForGraph` | K1 |
 | [ ] K3 | Constraints on authorization | K1 |

@@ -373,16 +373,16 @@ impl Filter for Required {
     }
 
     async fn next(&self, ctx: &HandleContext<'_>, next: Next<'_>) -> Result<BindingOutcome, Error> {
-        let cb = ctx.callback;
+        let cb = ctx.callback();
         let Some(input) = cb.input_any().filter(|_| cb.policy().is::<Handles>()) else {
             return next.pipe().await;
         };
-        check(run(ctx.composer, cb.key().clone(), input, Vec::new()).await?)?;
+        check(run(ctx.composer(), cb.key().clone(), input, Vec::new()).await?)?;
         let out = next.pipe().await?;
         if self.output {
             if let BindingOutcome::Value(result) = &out {
                 if let Some(value) = result.value_any() {
-                    check(run(ctx.composer, result.key(), value, Vec::new()).await?)?;
+                    check(run(ctx.composer(), result.key(), value, Vec::new()).await?)?;
                 }
             }
         }

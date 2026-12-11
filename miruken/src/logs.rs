@@ -61,8 +61,8 @@ impl Emit {
     }
 
     fn span(&self, ctx: &HandleContext<'_>) -> Span {
-        let handler = ctx.handler;
-        let callback = ctx.callback.key();
+        let handler = ctx.handler();
+        let callback = ctx.callback().key();
         // `span!` needs a constant level.
         match self.level {
             Level::TRACE => {
@@ -96,7 +96,7 @@ impl Filter for Emit {
     }
 
     async fn next(&self, ctx: &HandleContext<'_>, next: Next<'_>) -> Result<Outcome, Error> {
-        if !ctx.callback.policy().is::<Handles>() {
+        if !ctx.callback().policy().is::<Handles>() {
             return next.pipe().await;
         }
         let span = self.span(ctx);

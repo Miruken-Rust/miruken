@@ -161,19 +161,19 @@ impl TimingFilter {}
 
 impl Filter for TimingFilter {
     async fn next(&self, ctx: &HandleContext<'_>, next: Next<'_>) -> Result<Outcome, Error> {
-        let timing = ctx.composer.require::<Timing>().await?;
+        let timing = ctx.composer().require::<Timing>().await?;
         timing
             .0
             .lock()
             .unwrap()
-            .push(format!("enter {}", ctx.binding.name()));
+            .push(format!("enter {}", ctx.binding().name()));
         yield_now().await;
         let out = next.pipe().await;
         timing
             .0
             .lock()
             .unwrap()
-            .push(format!("exit {}", ctx.binding.name()));
+            .push(format!("exit {}", ctx.binding().name()));
         out
     }
 }

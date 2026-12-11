@@ -38,7 +38,7 @@ pub mod jwt;
 pub mod login;
 pub mod password;
 
-pub use authorizes::{filter, AuthorizeOptions, Authorizes, Required, FILTER_ORDER};
+pub use authorizes::{filter, AuthorizeOptions, Authorizes, Required, Requires, FILTER_ORDER};
 
 use std::any::Any;
 use std::fmt;

@@ -19,12 +19,12 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | Go | Rust | Status | Notes | Source |
 |---|---|---|---|---|
 | `Handler` interface, `ToHandler` | `Handler` trait (raw), `#[handler]` types (`Describe`) | ✅ | | [`composer.rs`](miruken/src/composer.rs#L50)<br>[`binding.rs`](miruken/src/binding.rs#L562) |
-| `HandleContext` (a handler sees the callback, greedy, composer) | `Composer` parameter; a `&T` attachment; `key: &Key` for open providers | ⚠️ | Handler methods can't see `greedy` or the callback object itself. A private filter is used where this is needed (the http router). | [`composer.rs`](miruken/src/composer.rs#L105)<br>[`key.rs`](miruken/src/key.rs#L13) |
+| `HandleContext` (a handler sees the callback, greedy, composer) | `&HandleContext<'_>` parameter (`callback()`, `key()`, `policy()`, `greedy()`, `binding()`, `handler()`, `composer()`), the same type filters get | ✅ | Accessor methods instead of public fields. The http router reads `greedy()` from it. | [`filter.rs`](miruken/src/filter.rs#L112)<br>[`binding.rs`](miruken/src/binding.rs#L256)<br>[`macros`](miruken-macros/src/lib.rs#L834) |
 | `NotHandledError`, `RejectedError`, `CanceledError` | `Error::NotHandled`, `Error::Unresolved`, `Error::ContextEnded`, .. (one `Error` enum) | ✅ | errors are values of one enum, not separate types | [`error.rs`](miruken/src/error.rs#L8) |
 | `HandleResult` (`Handled`, `NotHandled`, `Stop`, `And`/`Or`/`Then`/`Otherwise` combinators) | `HandleResult` (`HANDLED`, `HANDLED_AND_STOP`, `NOT_HANDLED`, `NOT_HANDLED_AND_STOP`, `or`/`and`/`then`/`otherwise`..), `Outcome::Stop`, `Error::Multiple` | ✅ | Constants instead of package variables, closures for `HandleResultBlock`. Every dispatch loop stops on `is_stop() \|\| (is_handled() && !greedy)`. | [`error.rs`](miruken/src/error.rs#L218)<br>[`callback.rs`](miruken/src/callback.rs#L9) |
 | `Policy`, `PolicyDispatch`, `DispatchPolicy` | `Policy` trait, `#[policy(..)]`, `PolicyRef` | ✅ | | [`policy.rs`](miruken/src/policy.rs#L53)<br>[`macros`](miruken-macros/src/lib.rs#L576) |
 | `CovariantPolicy`, `ContravariantPolicy`, `BivariantPolicy` | `Variance::{Covariant, Contravariant, Bivariant}` | ⚠️ | Variance only chooses which part of the key to match. Matching is exact (TypeId or name). Go's assignability, interface contravariance and covariance, and implied resolution aren't ported, because Rust can't test assignability at runtime. Workarounds: `implements(dyn Trait)`, `Arc<dyn Trait>`, `&dyn Any`, open providers. | [`policy.rs`](miruken/src/policy.rs#L9) |
-| `Callback`, `CallbackBase`, `CallbackBuilder`, results (`ReceiveResult`, `SetResult`, `AcceptResult`) | `Callback` (crate-internal builder), `Composer::handle(cb)` | ⚠️ | You can't write your own callback types. Custom *policies* cover the use cases. | [`callback.rs`](miruken/src/callback.rs#L24)<br>[`composer.rs`](miruken/src/composer.rs#L134) |
+| `Callback`, `CallbackBase`, `CallbackBuilder`, results (`ReceiveResult`, `SetResult`, `AcceptResult`) | `Callback::builder(policy, key)` → `CallbackBuilder` (`input`, `many`, `named`, `group`, `attach`), `result::<T>()`, `results_of::<T>()`, `result_count()`, `respond`, `receive`; `Composer::handle(&mut cb, greedy)` | ✅ | One `Callback` type keyed by policy: custom policies stand in for custom callback types. Results are finished values, since async handlers are awaited during dispatch. | [`callback.rs`](miruken/src/callback.rs#L123)<br>[`callback.rs`](miruken/src/callback.rs#L235)<br>[`composer.rs`](miruken/src/composer.rs#L148) |
 | `CallbackGuard` (reentry) | the composer's frame stack (cycle detection, `Error::Cycle`) | ✅ | | [`composer.rs`](miruken/src/composer.rs#L89) |
 | `Trampoline` | none | ➖ | internal Go plumbing | — |
 | `Composition`, `CompositionScope` | none | ➖ | no composite handlers; the context chain replaces them | — |
@@ -66,9 +66,10 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | `args.Key` | `#[key("..")]` | ✅ | | [`macros`](miruken-macros/src/lib.rs#L686) |
 | Named constraint | `#[named("..")]`, `#[provides(named = "..")]`, `resolve_named` | ✅ | | [`composer.rs`](miruken/src/composer.rs#L321) |
 | `DependencyResolver` + struct-tag metadata | `#[resolver(R)]` + `#[meta(expr)]`, `DepSpec::metadata::<M>()` | ✅ | | [`dependency.rs`](miruken/src/dependency.rs#L216)<br>[`dependency.rs`](miruken/src/dependency.rs#L13) |
+| `Binding.Metadata()` (struct tags on a binding) | `#[meta(expr)]` on a method, `#[handler(meta(expr))]`; `Binding::metadata::<M>()`, `metadata_all::<M>()` | ✅ | Handler metadata follows each binding's own. | [`binding.rs`](miruken/src/binding.rs#L154)<br>[`binding.rs`](miruken/src/binding.rs#L340) |
 | `*promise.Promise[T]` dependency | `Lazy<T>` | ✅ | resolved on demand, not a promise | [`dependency.rs`](miruken/src/dependency.rs#L151) |
 | `miruken.Handler` / `*context.Context` dependency | `Composer` / `Context` | ✅ | | [`composer.rs`](miruken/src/composer.rs#L105)<br>[`context.rs`](miruken/src/context.rs#L186) |
-| `CallbackArg` (the callback as an argument) | `&T` attachment, `key: &Key` | ⚠️ | There's no general access to the callback object. | [`dependency.rs`](miruken/src/dependency.rs) |
+| `CallbackArg` (the callback as an argument) | `&HandleContext` (`callback()`), `&T` attachment, `key: &Key` | ✅ | | [`filter.rs`](miruken/src/filter.rs#L112) |
 | `args.FromOptions` | `FromOptions<T>` parameter, `Option<FromOptions<T>>` when optional | ✅ | Unresolved (the binding doesn't apply) when no layer has a `T`. | [`options.rs`](miruken/src/options.rs#L100) |
 | `UnresolvedArgError` | `Error::Unresolved { dependency, reason }` | ✅ | | [`error.rs`](miruken/src/error.rs#L13) |
 | `Async` binding flag | `async fn` | ➖ | | — |
@@ -248,7 +249,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | `principal.All/Any/First/Find` | `has_all`, `has_any`, `first::<T>()`, `find` | ✅ | | [`security.rs`](miruken/src/security.rs#L352) |
 | `principal.Parse`, `InitWithTag` | none | ❌ | There are no struct tags. | — |
 | `authorizes.It`, `Access`, `Required` filter, `AccessDeniedError` | `#[policy(Authorizes)]`, `ctx.authorize(&action)`, `Required::principals([..])`, `Error::AccessDenied` | ✅ | | [`security/authorizes.rs`](miruken/src/security/authorizes.rs#L17)<br>[`security/authorizes.rs`](miruken/src/security/authorizes.rs#L43) |
-| `authorizes.Required` reading principals from binding metadata | principals on the filter instance | ⚠️ | There's no binding metadata. | [`security/authorizes.rs`](miruken/src/security/authorizes.rs#L132) |
+| `authorizes.Required` reading principals from binding metadata | `Requires` metadata (`#[meta(Requires::roles([..]))]`) checked with the filter's own principals | ✅ | Metadata is type-erased, so principals travel in a `Requires` value rather than one value per principal. | [`security/authorizes.rs`](miruken/src/security/authorizes.rs#L200) |
 | Authorization constraints | none | ❌ | See §4. | — |
 | `login.Context`, `NewFlow`, `Module`, `ModuleEntry`, `Login`/`Logout` | `login::Context::new(flow)` (returns `Result`), `Module` trait, `async login/logout` | ✅ | | [`security/login.rs`](miruken/src/security/login.rs#L311)<br>[`security/login.rs`](miruken/src/security/login.rs#L76) |
 | `login/callback` `Name`/`Password` handlers | `NameCallback`/`PasswordCallback` commands, `NameHandler`/`PasswordHandler` | ✅ | | [`security/login.rs`](miruken/src/security/login.rs#L462)<br>[`security/login.rs`](miruken/src/security/login.rs#L565) |
@@ -280,7 +281,6 @@ port**), written as idiomatic Rust. Once a task lands, update its rows here.
 
 | Gap | Tasks |
 |---|---|
-| `HandleContext` and `CallbackArg` in handlers; public callbacks; binding metadata | D1, D2, D3 |
 | General constraints (`Metadata`, `Qualifier`, custom), `provides.For`/`ForGraph`, authorization constraints | K1, K2, K3 |
 | Variance and implied resolution (declared once, since Rust can't discover assignability) | A1, A2 |
 | `RequestAll`, `maps.All`, map formats (direction, params, rules), `maps.Into` | Q1, Q2, Q3, Q4 |

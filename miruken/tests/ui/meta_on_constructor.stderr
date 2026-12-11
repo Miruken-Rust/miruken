@@ -1,0 +1,5 @@
+error: #[meta] applies only to #[handles], #[provides] and policy methods; use #[handler(meta(..))] for the constructor
+ --> tests/ui/meta_on_constructor.rs:9:8
+  |
+9 |     fn new() -> Self {
+  |        ^^^
