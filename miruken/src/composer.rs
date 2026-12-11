@@ -9,6 +9,7 @@ use crate::batch::BatchState;
 use crate::constraint::Constraint;
 use crate::context::Scope;
 use crate::layer::{self, Layer, LayerNode};
+use crate::upcast::Upcasts;
 use std::marker::PhantomData;
 
 use crate::{
@@ -124,6 +125,8 @@ pub struct Composer {
     /// The layers this composer inherited from the call that handed it to a handler
     /// (Go's `Composition`): semantics and non-reentrant interceptors skip them.
     boundary: Option<Arc<LayerNode>>,
+    /// Declared assignability ([`Upcast`](crate::Upcast)) from the `Setup`.
+    upcasts: Arc<Upcasts>,
 }
 
 impl Composer {
@@ -138,7 +141,17 @@ impl Composer {
             filters: Arc::from([]),
             layers: None,
             boundary: None,
+            upcasts: Arc::default(),
         }
+    }
+
+    /// This composer with the `Setup`'s declared upcasts.
+    pub(crate) fn with_upcasts(self, upcasts: Arc<Upcasts>) -> Composer {
+        Composer { upcasts, ..self }
+    }
+
+    pub(crate) fn upcasts(&self) -> &Upcasts {
+        &self.upcasts
     }
 
     /// This composer with the registry's global filters.
@@ -232,7 +245,7 @@ impl Composer {
                     HandleResult::from(cb.receive(crate::Outcome::Value(instance)))
                 }
                 Lookup::Hidden => HandleResult::NOT_HANDLED,
-                _ => self.scope.provide_stored(cb, greedy),
+                _ => self.scope.provide_stored(cb, greedy, &self.upcasts),
             };
             if result.is_handled() {
                 if let Some(captive) = self.captive_stored(cb) {

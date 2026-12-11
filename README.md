@@ -52,6 +52,7 @@ assert_eq!(reply, "Hello World");
 | Filters (handler, method, global; ordering, `required`, `skip_filters`) | Done |
 | What a handler can see: `&HandleContext` parameters, public callbacks and results, binding metadata (`#[meta]`) | Done |
 | Constraints: `Named`, `Metadata`, `Qualifier<Q>`, custom `Constraint`s on bindings and calls; contextual providers (`for_type`, `for_graph`); constraints on authorization | Done |
+| Variance (Go's assignability), declared once: `&dyn Trait` handlers receive declared messages, providers and stored or layered values answer for declared traits | Done |
 | Async (runtime-agnostic, `async fn` everywhere) | Done |
 | Lifestyles: transient, `single`, `scoped`, `rooted`; child contexts, handlers added to a context | Done |
 | Per-call builders (Go's `BuildUp`): `with`, `with_handler(s)`, mutable handler lists, call semantics (`broadcast`, `best_effort`, `notify`), options (`#[derive(Options)]`, `with_options`, `FromOptions`), per-call filters and interceptors | Done |
@@ -72,7 +73,7 @@ assert_eq!(reply, "Hello World");
 | `security/jwt` and `security/jwt/jwks`: JWT login module, JWKS documents over http(s) | Done (`jwt`, `jwks` features) |
 | `api/http` (`miruken-http` crate): server `/process` and `/publish` with mapped error status codes; client router for `http(s)` routes with policies; request-scoped contexts; Basic/Bearer authentication and 401/403 for access denied; OpenAPI 3.1 document and Swagger UI | Done (`security`, `openapi` features) |
 
-There are 539 integration tests: 453 in `miruken` (317 with the default features; one of them runs the compile-fail cases) and 86 in `miruken-http` (53 without its `security` and `openapi` features). There are 43 doctests: 36 in `miruken` (19 with the default features; 3 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 561 integration tests: 475 in `miruken` (339 with the default features; one of them runs the compile-fail cases) and 86 in `miruken-http` (53 without its `security` and `openapi` features). There are 46 doctests: 39 in `miruken` (22 with the default features; 3 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -185,7 +186,7 @@ annotated methods become bindings.
 
 | Attribute | Go equivalent | Method shape |
 |---|---|---|
-| `#[handles]` | `_ *handles.It, cmd Cmd` | first parameter `&Msg` (or `&dyn Any` to handle everything); `&self` optional; also on a free function |
+| `#[handles]` | `_ *handles.It, cmd Cmd` | first parameter `&Msg` (or `&dyn Any` to handle everything, or `&dyn Trait` for the [declared](#variance-declared-assignability) implementors); `&self` optional; also on a free function |
 | `#[provides]` | `_ *provides.It` | returns the provided value; key = return type; `&self` optional |
 | `#[maps]`, `#[maps(key = "fmt")]` | `_ *maps.It` / `maps.Format` | `&Src` → target value |
 | `#[creates]`, `#[creates(key = "..")]` | `_ *creates.It` / `creates.It `key:".."`` | returns a new instance; with `key`, registered under `Key::name(..)` |
@@ -250,8 +251,9 @@ receiver, because it runs on a built instance.
 
 - If there is no `#[constructor]`, the handler is built with `Default`. `no_constructor` means the handler
   can only be registered as an instance.
-- `implements(dyn Logging)` makes the handler resolvable as `Arc<dyn Logging>`. This stands in for Go's
-  implicit interface matching.
+- `implements(dyn Logging)` makes the handler resolvable as `Arc<dyn Logging>`: its constructor, and
+  every instance inference finds, answers for the trait. This stands in for Go's implicit interface
+  matching; for plain values see [Variance](#variance-declared-assignability).
 
 **Registering a type or an instance.** `Setup::instance(h)` (and `shared`, `Context::add_handler`) offers
 callbacks to that one instance. `Setup::handler::<T>()` (and `discover`) registers the *type*, dispatched
@@ -358,6 +360,48 @@ cache, and it can read `#[meta]` values. This is the equivalent of Go's tag-driv
 An unresolvable dependency is a *soft* error, as with Go's `UnresolvedArgError`: that binding doesn't match
 and dispatch tries the next one. Dependency **cycles** are detected through a resolution stack carried by
 the `Composer`. That stack travels across `.await` points and uses no thread-locals.
+
+### Variance: declared assignability
+
+Go matches keys by assignability (`covar.go`, `contravar.go`): a handler of an interface receives every
+message implementing it, a request for an interface finds every provider of an implementing type, and a
+value answers for its interfaces. Rust can't ask at runtime whether a type implements a trait, so the
+relationship is **declared once**, as an `Upcast` from a concrete type to a trait object, and registered
+with the `Setup`:
+
+```rust
+#[derive(Implements)]
+#[implements(dyn Event, dyn Audited)]          // each needs `impl Event for Created`, ..
+struct Created { .. }
+
+#[handles]
+fn audit(event: &dyn Event) -> String { .. }   // receives every declared Event
+
+let ctx = Setup::new()
+    .implements::<Created>()                   // or Setup::discover()
+    .assignable(upcast!(Foo => dyn Counter))   // for a type you don't own
+    .handler::<audit>()
+    .build();
+
+ctx.request::<String>(&Created { .. }).await?; // audit gets it as a &dyn Event
+ctx.store(Created { .. });
+ctx.resolve::<dyn Event>().await?;             // the stored value, as Arc<dyn Event>
+```
+
+- **Contravariance.** A `&dyn Trait` first parameter of `#[handles]` (or of a `#[policy(P)]` with a
+  contravariant `P`) is keyed by the trait object and matches every callback whose type declares it; the
+  input is cast through the declared `Upcast`. Concrete and trait handlers are offered the message in
+  registration order, like any others.
+- **Covariance.** A provider method (`#[provides]`, `#[creates]`, a covariant `#[policy(P)]`) of a declared
+  type answers requests for the trait, its values upcast to `Arc<dyn Trait>`. A `single` provider keeps
+  one instance for both keys. Constructors answer for traits only through `#[handler(implements(..))]`.
+- **Implied resolution.** Values stored in a context (`store`), put in a layer (`with`, `Setup::with`)
+  and handler instances (`implements`) answer `resolve::<dyn Trait>()` for their declared traits. Like a
+  stored value they are captive for a `single`.
+- `Upcast::new::<C, dyn T>(|c| c, |c| c)` takes both casts Rust needs (`&C → &dyn T` for inputs,
+  `Arc<C> → Arc<dyn T>` for values); `upcast!(C => dyn T)` writes it. The trait object type must be the
+  one handlers and requests name: `dyn Event` and `dyn Event + Send` are different keys.
+- Declarations are per `Setup`; a declaration is not transitive, and `maps` pairs still match exactly.
 
 ### Constraints
 
@@ -1189,7 +1233,8 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | Go | Rust port | Why |
 |---|---|---|
 | Reflection over method signatures and struct tags | `#[handler]` attributes, checked at compile time | Rust has no runtime reflection |
-| Implicit interface satisfaction | Declare it: `implements(dyn Trait)` | Rust can't test trait impls at runtime |
+| Implicit interface satisfaction | Declare it once: `#[derive(Implements)] #[implements(dyn Trait)]` + `Setup::implements::<T>()`, `Setup::assignable(upcast!(T => dyn Trait))`, or `#[handler(implements(dyn Trait))]` for handlers | Rust can't test trait impls at runtime |
+| Assignability decides variance (`AssignableTo` in `MatchesKey`): interface handlers, interface requests, implied resolution | the same three, through declared `Upcast`s: `&dyn Trait` handlers, providers of declared types answering `dyn Trait`, stored/layered values answering their traits | declarations are per `Setup` and not transitive; `maps` pairs match exactly; constructors answer for traits through `implements` |
 | `OpenValidator` finding `ValidateMe` at runtime | A one-line validator per self-validating type | same |
 | Multiple return values `(T, *cascade.Messages)` | `Effects<T>` wrapper | tuples are already ordinary results |
 | `promise.Promise[T]` | `async fn` / `Future`; `Deferred<T>` for batching | native async |
@@ -1229,7 +1274,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `setup.Specs(..)` types dispatched through one `inferenceHandler` (`infer.go`) that sends a `Resolves` callback for the handler type | `Setup::handler::<T>()` entries of the registry, which resolve `T` (an explicit `Provides` callback) and dispatch to each instance (`Registry::infer`) | no composite handlers or `Resolves` callback in the port; the behaviour is the same |
 | `setup.WithoutInference()` | `Setup::without_inference()` | |
 | `CanInfer()` lets semantic and option callbacks skip inference | not needed | semantics and options are composer state read directly, never callbacks, so inference, batching and filters never see them |
-| `provides.Explicit` constraint | internal only (`Callback::explicit`, used by inference) | nothing else needs it |
+| `provides.Explicit` constraint | internal only (`Callback::explicit`, used by inference): registered instances then don't answer for their own type; stored and layered values still answer for their declared traits | nothing else needs it |
 | `Content`, `Part`, `PartContainer` interfaces with private implementations | `Content` trait; `Part` and `PartContainer` are structs implementing it | one implementation each, so trait objects add nothing |
 | `Content.Body() any` (nil when absent) | `body() -> Option<&Instance>` | |
 | builders panic on an invalid media type or empty key | `build()` returns `Err(Error::Content)` | errors over panics |
@@ -1291,6 +1336,10 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 - Transient open providers registered by type may be constructed just to answer "not mine". Register them
   as instances or as `single`.
 - Open providers and custom-policy values are type-checked at runtime, not at compile time.
+- Variance needs a declared `Upcast` per concrete type and trait (no transitivity, no blanket "every
+  `T: Event`"), and `maps` pairs don't use it. A handler type that is both `#[handler(implements(dyn T))]`
+  and `#[derive(Implements)]` for the same `dyn T` answers twice when stored: once as a stored value,
+  once through inference.
 - The macro recognizes return shapes (`Option`, `Result`, `Effects`, ..) from how the type is written, so a
   type alias over one of them is treated as a plain value. A trait-based approach would need
   specialization, which stable Rust does not have. Spell the wrapper out.
@@ -1336,6 +1385,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `tests/handles.rs` (13) | commands, requests, `HandleResult`/`Option`/`Result`, greedy, `&dyn Any`, DI (required/optional/many/strict/keyed), custom resolver with metadata, composer injection, raw handlers |
 | `tests/constraints.rs` (17) | port of Go's constraint test (No Constraints Resolve/ResolveAll/Context, Named Resolve/ResolveAll/Inject, Metadata Resolve/ResolveAll/Inject, Qualifier); metadata must match every pair, qualifiers by type, constraints not reaching nested calls, stored and `with` values ignoring constrained calls, layered constraints combining; custom, required and implied constraints on commands; callback and binding constraint accessors |
 | `tests/provides_for.rs` (9) | port of Go's `provides.For` test (Default, Constructor, Method, Interface, Hierarchy); direct requests get the default; `for_type` on the immediate parent only and `for_graph` on any ancestor; `for_type` naming a trait the parent implements |
+| `tests/variance.rs` (22) | declared assignability: a `&dyn Trait` handler receiving two declared message types, undeclared types and setups not matching, several traits per type, `command_all` across concrete and trait handlers in registration order, a custom contravariant policy, layers and context handlers; covariant providers (`resolve`, `resolve_all`, a `single` shared with the exact key, `#[creates]`); `implements` on handlers; implied resolution of stored, layered and root values, injection, captive checks, registered instances, inference still explicit; discovery of derived upcasts; ports of Go's Contravariant, Contravariant Explicit, Covariant, ResolveAll Covariant and Build Covariant cases |
 | `tests/provides.rs` (8) | providers, constructors, `#[init]`, lifestyles, fallible constructors, `implements(dyn Trait)`, named, cycle detection |
 | `tests/handle_context.rs` (7) | `&HandleContext` parameters: `greedy()` under `command`, `command_all` and `broadcast`; callback, key and policy; a provider reading the requested key (typed and string keys); an open provider reading its binding; a constructor; a free function |
 | `tests/callbacks.rs` (17) | port of Go's callback test (`#Result` single and multiple, async results, `#ReceiveResult`): typed results, `receive` with `many`, `Unit` and `Stop`; `Callback::builder` (input, erased input, named, many, groups, attachment); not handled without an error; a hand-written handler responding |
@@ -1458,6 +1508,7 @@ detail in the source before relying on it for something subtle.
 | add a feature module | `setup.rs` (`Feature`), `api/json.rs` (`Feature` + `JsonTypes`) as a model, `Cargo.toml` `[features]` |
 | change attributes or generated code | `miruken-macros/src/lib.rs` |
 | change how a role attribute works on a free function | `free_function` and `role_attribute!` in `miruken-macros/src/lib.rs` |
+| change variance (assignability) | `upcast.rs` (`Upcast`, `Upcasts`), `Binding::is_variant` and `dispatch_bindings` (`binding.rs`), `Registry::candidates` (`setup.rs`), `Scope::provide_stored` (`context.rs`), `layer::walk` |
 | add a per-call builder | `layer.rs` (`Layer`, `walk`), `composer.rs` (`handle`, the builder methods); `options.rs` for an options type |
 | add messaging / transport pieces | `api.rs` (`Message`, `post`/`send`/`publish`, `Feature`), `api/route.rs`, `api/schedule.rs` |
 
@@ -1490,8 +1541,9 @@ detail in the source before relying on it for something subtle.
    - **The index.** `Setup::build` indexes every binding by policy and key (`PolicyIndex`): `exact` maps a
      key to its `(entry, binding)` slots, and `wild` lists the bindings whose key holds `Key::Any` (`any`,
      open providers, `maps` pairs with an `Any` part). `Registry::candidates` merges the callback key's
-     exact slots, the policy's wild ones and every raw handler, sorted by position, so the order is the
-     same as walking everything. Slots are grouped by entry and passed to `dispatch_bindings`.
+     exact slots, the exact slots of the keys related to it by a declared upcast (`Upcasts::related`),
+     the policy's wild ones and every raw handler, sorted by position, so the order is the same as walking
+     everything. Slots are grouped by entry and passed to `dispatch_bindings`.
    - **Inference** (Go's `infer.go`, `Registry::dispatch_type`). For a type entry, a matching
      `Constructor` binding runs directly (`Source::Construct`). The first other matching binding triggers
      `Registry::infer`, once per entry and dispatch (Go's `inferenceGuard`); the rest are skipped. For
@@ -1505,12 +1557,16 @@ detail in the source before relying on it for something subtle.
      out of the index.
 3. **`HandlerDescriptor::dispatch_bindings`** (`binding.rs`) tries the given bindings (all of them for
    `dispatch`) **in declaration order**.
-   - `Binding::matches` checks the same policy and `key.accepts(cb.key())`, then the constraints
+   - `Binding::matches` checks the same policy and `key.accepts(cb.key())` (or, for a method binding, a
+     declared `Upcast` relating the keys by the policy's variance: `Upcasts::variant`), then the constraints
      (`constraint::check`, Go's `constraintFilter`) against a `HandleContext` over the caller's composer, so
      an implied constraint such as `For<P>` sees the frame of the binding that asked for the dependency.
      `Registry::dispatch_type` uses the same check.
    - Each match is invoked. A **soft** error (`NotHandled`, `Unresolved`) means "this binding doesn't
      apply" and is swallowed; any other error fails the callback.
+   - A covariant match through an upcast has its values cast to the requested trait object
+     (`Upcasts::cast_outcome`); `invoke` caches a `single`/`scoped` under the binding's own key then, so
+     both keys share the instance. A contravariant one gets its input through `Invocation::input_dyn`.
    - `Outcome`s are collected with `Callback::receive`. An `Outcome::Stop(inner)` (a handler method
      returned a stopping `HandleResult`; filters pass it through) is received as `inner` and makes the
      result stop.
@@ -1543,6 +1599,7 @@ A `Composer` is cheap to clone. It carries:
 | `filters` | the registry's global filters, for batch handlers and handlers added to a context |
 | `layers` | per-call layers (`with`, `with_handler`, `broadcast`, `with_options`, `with_constraint`, `intercept`, ..), most recent first, plus `Setup`'s root layers |
 | `boundary` | the layers inherited from the call that handed this composer to a handler |
+| `upcasts` | the `Setup`'s declared assignability (`upcast.rs`): matching, the index, stored and layered values |
 
 - `push` (a new frame) keeps everything.
 - `detached()` clears only the stack; it is used for `Lazy` and the `Context` dependency.
@@ -1696,6 +1753,7 @@ The macro is in `miruken-macros/src/lib.rs`:
 | `FilterProvider` + `Filter` | `Filter` + `FilterSpec` |
 | `setup.Feature` / `Installer` | `Feature` trait + `Setup::install` |
 | `context.AddHandlers` / `Store` | `Context::add_handler` / `Context::store` |
+| a handler of an interface, `Resolve[Interface]` | `fn f(e: &dyn Event)` / `resolve::<dyn Event>()`, with the implementors declared (`#[derive(Implements)]`, `upcast!`) |
 | `miruken.BuildUp(h, miruken.With(v), miruken.BestEffort)` | `ctx.with(v).best_effort()` |
 | `miruken.GetOptions[T](h)` / `args.FromOptions` | `ctx.options::<T>()` / a `FromOptions<T>` parameter |
 | `api.Post/Send/Publish(h, m)` | `ctx.post/send/publish(&m)` |
@@ -2867,6 +2925,45 @@ reader).
   warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features` and
   `cargo doc --no-deps -p miruken` (no warnings) all pass; 17 new tests in `tests/constraints.rs`, 9 in
   `tests/provides_for.rs`, 2 in `tests/security.rs` and two doctests.
+
+### 43. A1–A2: declared assignability and implied resolution
+
+- **Request:** TASKS.md A1 (declared assignability: contravariance, covariance) and A2 (implied resolution
+  for declared traits).
+- **The declaration.** `Upcast` (new `upcast.rs`) holds both casts Rust needs: `&C → &dyn T` for handler
+  inputs and `Arc<C> → Arc<dyn T>` for values. A single `Arc` cast, as the task sketched, can't turn the
+  borrowed callback input into a `&dyn T` without unsafe pointer surgery, so `Upcast::new` takes two
+  `fn` pointers and `upcast!(C => dyn T)` writes the identity pair (`|c| c` coerces). Declarations live
+  per `Setup` (`assignable(upcast)`, `implements::<C>()`) and travel on the `Composer` (`upcasts`); there is
+  no global registry, so tests and contexts don't leak declarations into each other.
+- **The derive.** `#[derive(Implements)] #[implements(dyn Event, ..)]` implements the new `Implements` trait
+  (`fn upcasts() -> Vec<Upcast>`) and, with `discover`, submits an `UpcastRegistration` so
+  `Setup::discover()` registers it. The task suggested `#[derive(Message)] #[message(implements(..))]`;
+  `api::Message` is already the untyped envelope and variance is core (not `api`), so the derive is named
+  after what it declares.
+- **Contravariance.** The macro keys a `&dyn Trait` input (anything but `dyn Any`) by the trait object and
+  reads it with `Invocation::input_dyn::<dyn Trait>()`, which finds the upcast for the input's concrete
+  `TypeId`. Before this a `&dyn Trait` parameter didn't compile, so nothing changes for existing handlers.
+- **Matching.** `Binding::matches` accepts a method binding whose key is related to the callback's through
+  an upcast (`Upcasts::variant`: callback → binding for contravariant policies, binding → callback for
+  covariant ones; bivariant `maps` pairs stay exact). `Registry::candidates` adds the exact slots of the
+  related keys, so the order is still registration order. Constructors are left out: a handler answers for
+  a trait through its `implements` bindings, and letting the constructor also match would answer twice.
+- **Covariant values.** `dispatch_bindings` casts a variant match's outcome to the requested trait object;
+  `invoke` caches `single`/`scoped`/`rooted` outcomes under the binding's own key for a variant match, so
+  `resolve::<Created>()` and `resolve::<dyn Event>()` share the singleton.
+- **Implied resolution (A2).** `Scope::provide_stored` and `Layer::Value` (so `with`, `Setup::with`) also
+  answer with values whose type declares the requested trait, upcast; captive checks are unchanged.
+  Registered handler instances already answered through `implements`; inference still resolves with
+  `explicit`.
+- **Problems.** A first version had `#[handler(implements(dyn T))]` also register an upcast for the handler
+  type. A stored handler then answered twice for `dyn T` (as a stored value, and through inference and the
+  `implements` binding), so `implements` stays about the handler's own answers and values are declared
+  separately (noted in Known limitations).
+- **Verification:** `cargo fmt --all --check`, `cargo clippy --workspace --all-features --all-targets -D
+  warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features` and
+  `cargo doc --no-deps -p miruken` (no warnings) all pass; 22 new tests in `tests/variance.rs` and three
+  doctests.
 
 ### Possible next steps
 

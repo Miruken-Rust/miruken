@@ -148,8 +148,8 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] K1 | The `Constraint` trait, metadata constraints and qualifiers | B1 |
 | [x] K2 | Contextual providers: `provides.For` and `ForGraph` | K1 |
 | [x] K3 | Constraints on authorization | K1 |
-| [ ] A1 | Declared assignability (contravariance, covariance) | — |
-| [ ] A2 | Implied resolution for declared traits | A1 |
+| [x] A1 | Declared assignability (contravariance, covariance) | — |
+| [x] A2 | Implied resolution for declared traits | A1 |
 | [ ] Q1 | Greedy requests: `request_all`, `map_all` | — |
 | [ ] Q2 | Map formats: direction, params and rules | — |
 | [ ] Q3 | Map into an existing target | — |

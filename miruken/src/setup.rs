@@ -6,9 +6,10 @@ use std::sync::Arc;
 use crate::binding::{BindingKind, Source};
 use crate::composer::DynHandler;
 use crate::layer::Layer;
+use crate::upcast::Upcasts;
 use crate::{
     Binding, Callback, Composer, Context, Describe, Filter, FilterSpec, HandleResult, Handler,
-    HandlerDescriptor, Instance, Key, Options, PolicyRef, Provides,
+    HandlerDescriptor, Implements, Instance, Key, Options, PolicyRef, Provides, Upcast,
 };
 
 enum Entry {
@@ -32,6 +33,9 @@ pub struct Setup {
     without_inference: bool,
     /// Root layers ([`with`](Setup::with), [`with_options`](Setup::with_options)).
     layers: Vec<Layer>,
+    /// Declared assignability: [`assignable`](Setup::assignable) and
+    /// [`implements`](Setup::implements).
+    upcasts: Upcasts,
 }
 
 impl Setup {
@@ -46,6 +50,34 @@ impl Setup {
             self.entries.push(Entry::Type {
                 descriptor: T::describe(),
             });
+        }
+        self
+    }
+
+    /// Declares that values of one type can be used as another, usually a trait
+    /// object (Go's assignability): see [`Upcast`]. Handlers of the trait object then
+    /// receive the type's messages, and requests for the trait object find its
+    /// providers and stored values.
+    ///
+    /// ```
+    /// use miruken::{upcast, Setup};
+    ///
+    /// trait Event: Send + Sync {}
+    /// struct Created;
+    /// impl Event for Created {}
+    ///
+    /// let setup = Setup::new().assignable(upcast!(Created => dyn Event));
+    /// ```
+    pub fn assignable(mut self, upcast: Upcast) -> Self {
+        self.upcasts.add(upcast);
+        self
+    }
+
+    /// Declares the trait objects `C` implements: the [`Upcast`]s of
+    /// `#[derive(Implements)]`.
+    pub fn implements<C: Implements>(mut self) -> Self {
+        for upcast in C::upcasts() {
+            self.upcasts.add(upcast);
         }
         self
     }
@@ -84,7 +116,8 @@ impl Setup {
         feature.install(self)
     }
 
-    /// Registers every `#[handler]` type linked into the binary.
+    /// Registers every `#[handler]` type linked into the binary, and the upcasts of
+    /// every `#[derive(Implements)]` type.
     #[cfg(feature = "discover")]
     pub fn discover(mut self) -> Self {
         for registration in inventory::iter::<crate::__private::Registration> {
@@ -92,6 +125,11 @@ impl Setup {
                 self.entries.push(Entry::Type {
                     descriptor: (registration.describe)(),
                 });
+            }
+        }
+        for registration in inventory::iter::<crate::__private::UpcastRegistration> {
+            for upcast in (registration.upcasts)() {
+                self.upcasts.add(upcast);
             }
         }
         self
@@ -132,7 +170,9 @@ impl Setup {
     pub fn build(self) -> Context {
         let filters: Arc<[FilterSpec]> = self.filters.into();
         let registry = Registry::new(self.entries, filters.clone(), !self.without_inference);
-        let mut composer = Composer::new(registry).with_filters(filters);
+        let mut composer = Composer::new(registry)
+            .with_filters(filters)
+            .with_upcasts(Arc::new(self.upcasts));
         for layer in self.layers {
             composer = composer.with_layer(layer);
         }
@@ -212,12 +252,21 @@ impl Registry {
         }
     }
 
-    /// The slots that may match `cb`, in registration order.
-    fn candidates(&self, cb: &Callback<'_>) -> Vec<Slot> {
+    /// The slots that may match `cb`, in registration order: those of its key and
+    /// of the keys related to it by a declared upcast.
+    fn candidates(&self, cb: &Callback<'_>, composer: &Composer) -> Vec<Slot> {
         let mut slots = self.raw.clone();
         if let Some(policy) = self.index.get(&cb.policy()) {
             if let Some(exact) = policy.exact.get(cb.key()) {
                 slots.extend_from_slice(exact);
+            }
+            let upcasts = composer.upcasts();
+            if !upcasts.is_empty() {
+                for key in upcasts.related(cb.policy().variance(), cb.key()) {
+                    if let Some(exact) = policy.exact.get(&key) {
+                        slots.extend_from_slice(exact);
+                    }
+                }
             }
             slots.extend_from_slice(&policy.wild);
         }
@@ -362,7 +411,7 @@ impl Handler for Registry {
         greedy: bool,
         composer: &Composer,
     ) -> HandleResult {
-        let slots = self.candidates(cb);
+        let slots = self.candidates(cb, composer);
         let mut result = HandleResult::NOT_HANDLED;
         let mut rest = slots.as_slice();
         while let Some(&(e, _)) = rest.first() {
@@ -410,6 +459,7 @@ impl fmt::Debug for Setup {
             .field("filters", &self.filters)
             .field("without_inference", &self.without_inference)
             .field("layers", &self.layers.len())
+            .field("upcasts", &self.upcasts)
             .finish_non_exhaustive()
     }
 }

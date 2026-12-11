@@ -23,7 +23,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | `NotHandledError`, `RejectedError`, `CanceledError` | `Error::NotHandled`, `Error::Unresolved`, `Error::ContextEnded`, .. (one `Error` enum) | ✅ | errors are values of one enum, not separate types | [`error.rs`](miruken/src/error.rs#L8) |
 | `HandleResult` (`Handled`, `NotHandled`, `Stop`, `And`/`Or`/`Then`/`Otherwise` combinators) | `HandleResult` (`HANDLED`, `HANDLED_AND_STOP`, `NOT_HANDLED`, `NOT_HANDLED_AND_STOP`, `or`/`and`/`then`/`otherwise`..), `Outcome::Stop`, `Error::Multiple` | ✅ | Constants instead of package variables, closures for `HandleResultBlock`. Every dispatch loop stops on `is_stop() \|\| (is_handled() && !greedy)`. | [`error.rs`](miruken/src/error.rs#L218)<br>[`callback.rs`](miruken/src/callback.rs#L9) |
 | `Policy`, `PolicyDispatch`, `DispatchPolicy` | `Policy` trait, `#[policy(..)]`, `PolicyRef` | ✅ | | [`policy.rs`](miruken/src/policy.rs#L53)<br>[`macros`](miruken-macros/src/lib.rs#L576) |
-| `CovariantPolicy`, `ContravariantPolicy`, `BivariantPolicy` | `Variance::{Covariant, Contravariant, Bivariant}` | ⚠️ | Variance only chooses which part of the key to match. Matching is exact (TypeId or name). Go's assignability, interface contravariance and covariance, and implied resolution aren't ported, because Rust can't test assignability at runtime. Workarounds: `implements(dyn Trait)`, `Arc<dyn Trait>`, `&dyn Any`, open providers. | [`policy.rs`](miruken/src/policy.rs#L9) |
+| `CovariantPolicy`, `ContravariantPolicy`, `BivariantPolicy` (`MatchesKey` by assignability) | `Variance::{Covariant, Contravariant, Bivariant}`; assignability through declared `Upcast`s (`#[derive(Implements)]`, `Setup::implements`, `Setup::assignable(upcast!(..))`) | ✅ | Rust can't test assignability at runtime, so each concrete type → trait object is declared once per `Setup`. `&dyn Trait` handlers receive declared messages; providers of declared types answer the trait. Not transitive; bivariant `maps` pairs match exactly. | [`upcast.rs`](miruken/src/upcast.rs)<br>[`binding.rs`](miruken/src/binding.rs) |
 | `Callback`, `CallbackBase`, `CallbackBuilder`, results (`ReceiveResult`, `SetResult`, `AcceptResult`) | `Callback::builder(policy, key)` → `CallbackBuilder` (`input`, `many`, `named`, `group`, `attach`), `result::<T>()`, `results_of::<T>()`, `result_count()`, `respond`, `receive`; `Composer::handle(&mut cb, greedy)` | ✅ | One `Callback` type keyed by policy: custom policies stand in for custom callback types. Results are finished values, since async handlers are awaited during dispatch. | [`callback.rs`](miruken/src/callback.rs#L123)<br>[`callback.rs`](miruken/src/callback.rs#L235)<br>[`composer.rs`](miruken/src/composer.rs#L148) |
 | `CallbackGuard` (reentry) | the composer's frame stack (cycle detection, `Error::Cycle`) | ✅ | | [`composer.rs`](miruken/src/composer.rs#L89) |
 | `Trampoline` | none | ➖ | internal Go plumbing | — |
@@ -42,8 +42,8 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | `handles.RequestAll[T]` | none | ❌ | A greedy request that collects every handler's result has no API. You can use `command_all` with effects, or a custom policy. | — |
 | `provides.It`, `provides.Type/Key/All` | `#[provides]`, `resolve`, `require`, `resolve_key`, `resolve_all` | ✅ | | [`composer.rs`](miruken/src/composer.rs#L284)<br>[`composer.rs`](miruken/src/composer.rs#L302) |
 | `provides.Single`, `context.Scoped`, `context.Rooted` | `#[handler(single \| scoped \| rooted)]`, `#[provides(single)]` | ✅ | | [`binding.rs`](miruken/src/binding.rs#L30) |
-| `provides.Explicit` | `Callback::explicit` (internal) | ⚠️ | Only inference uses it. | [`callback.rs`](miruken/src/callback.rs#L98) |
-| Implied resolution (an instance answering for its own type and its interfaces) | its own type only | ⚠️ | See variance. | [`key.rs`](miruken/src/key.rs#L52) |
+| `provides.Explicit` | `Callback::explicit` (internal) | ✅ | Only inference uses it, as in Go; stored and layered values still answer for their declared traits. | [`callback.rs`](miruken/src/callback.rs#L98) |
+| Implied resolution (an instance answering for its own type and its interfaces) | registered instances through `implements`; stored (`Context::store`) and layered (`with`, `Setup::with`) values through declared upcasts | ✅ | Interfaces are declared (see variance). | [`context.rs`](miruken/src/context.rs)<br>[`layer.rs`](miruken/src/layer.rs) |
 | `creates.It`, `creates.New/Key/All` | `#[creates]`, `composer.create::<T>()`, `policy::<Creates>().resolve_all/resolve_key` | ✅ | | [`policy.rs`](miruken/src/policy.rs#L91)<br>[`composer.rs`](miruken/src/composer.rs#L274) |
 | `maps.It`, `maps.Out[T]` | `#[maps]`, `composer.map::<R>(&v)` | ✅ | | [`policy.rs`](miruken/src/policy.rs#L82)<br>[`composer.rs`](miruken/src/composer.rs#L254) |
 | `maps.To(format, params)` | `composer.map_to::<R>(&v, "format")` | ⚠️ | No `params` map on a format. | [`composer.rs`](miruken/src/composer.rs#L263) |
@@ -289,7 +289,7 @@ port**), written as idiomatic Rust. Once a task lands, update its rows here.
 
 | Gap | Tasks |
 |---|---|
-| Variance and implied resolution (declared once, since Rust can't discover assignability) | A1, A2 |
+| Variance and implied resolution (declared once, since Rust can't discover assignability) | A1, A2 (done) |
 | `RequestAll`, `maps.All`, map formats (direction, params, rules), `maps.Into` | Q1, Q2, Q3, Q4 |
 | `creates` by string key, `GoPolymorphism` type names, `Scheduler.New` | Q5 |
 | Context state, reasons, `Unwind`, `Children`/`Root`, observers | X1, X2 |

@@ -138,7 +138,8 @@
 //! On methods:
 //! Any of these methods may be `async fn`.
 //!
-//! - `#[handles]` — first parameter `&T` is the message (`&dyn Any` handles everything)
+//! - `#[handles]` — first parameter `&T` is the message (`&dyn Any` handles everything;
+//!   `&dyn Trait` handles every type declared with an [`Upcast`])
 //! - `#[provides(key = "..", named = "..", single | scoped | rooted, strict)]`
 //! - `#[provides(any, ..)]` — an open provider: first parameter `key: &Key`, returns
 //!   [`Instance`] or `Vec<Instance>` (optionally in `Option` / `Result`) and is offered
@@ -207,6 +208,7 @@ mod rt;
 #[cfg(feature = "security")]
 pub mod security;
 mod setup;
+mod upcast;
 pub mod validates;
 
 pub use batch::{Batcher, Deferred, Fulfill, Settled};
@@ -226,8 +228,11 @@ pub use options::{FromOptions, Options};
 pub use policy::{Creates, Handles, Maps, Policy, PolicyRef, Provides, Variance};
 pub use rt::{block_on, BoxFuture};
 pub use setup::{Feature, Setup};
+pub use upcast::{Implements, Upcast};
 
-pub use miruken_macros::{creates, handler, handles, maps, policy, provides, validates, Options};
+pub use miruken_macros::{
+    creates, handler, handles, maps, policy, provides, validates, Implements, Options,
+};
 
 // Compile-time guarantees: these travel across `.await` points and threads.
 const _: () = {
@@ -260,6 +265,20 @@ pub mod __private {
             Registration {
                 type_id: type_id_of::<T>,
                 describe: T::describe,
+            }
+        }
+    }
+
+    /// The upcasts of a `#[derive(Implements)]` type, for `Setup::discover`.
+    #[derive(Debug)]
+    pub struct UpcastRegistration {
+        pub upcasts: fn() -> Vec<crate::Upcast>,
+    }
+
+    impl UpcastRegistration {
+        pub const fn new<T: crate::Implements>() -> Self {
+            UpcastRegistration {
+                upcasts: T::upcasts,
             }
         }
     }
@@ -298,6 +317,8 @@ pub mod __private {
 
     #[cfg(feature = "discover")]
     inventory::collect!(Registration);
+    #[cfg(feature = "discover")]
+    inventory::collect!(UpcastRegistration);
 }
 
 #[cfg(feature = "discover")]
@@ -315,5 +336,23 @@ macro_rules! __register {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __register {
+    ($ty:ty) => {};
+}
+
+#[cfg(feature = "discover")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __register_upcasts {
+    ($ty:ty) => {
+        $crate::__private::inventory::submit! {
+            $crate::__private::UpcastRegistration::new::<$ty>()
+        }
+    };
+}
+
+#[cfg(not(feature = "discover"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __register_upcasts {
     ($ty:ty) => {};
 }

@@ -522,14 +522,25 @@ pub(crate) fn walk<'a>(
         let next = node.parent.as_ref();
         let result = match &node.layer {
             Layer::Value(key, instance) => {
-                if !cb.policy().is::<Provides>() || key != cb.key() || !cb.constraints().is_empty()
-                {
+                if !cb.policy().is::<Provides>() || !cb.constraints().is_empty() {
                     return walk(composer, next, boundary, fresh, cb, greedy).await;
                 }
+                // The value, or the value upcast to a trait its type declares (Go's
+                // implied resolution).
+                let value = if key == cb.key() {
+                    Some(instance.clone())
+                } else if composer.upcasts().is_assignable(key, cb.key()) {
+                    composer.upcasts().cast_instance(instance, cb.key())
+                } else {
+                    None
+                };
+                let Some(value) = value else {
+                    return walk(composer, next, boundary, fresh, cb, greedy).await;
+                };
                 if let Some(captive) = composer.captive_stored(cb) {
                     return captive;
                 }
-                HandleResult::from(cb.receive(Outcome::Value(instance.clone())))
+                HandleResult::from(cb.receive(Outcome::Value(value)))
             }
             Layer::Handlers(handlers) => {
                 let result = composer

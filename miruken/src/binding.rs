@@ -10,7 +10,7 @@ use crate::filter::{HandleContext, Next};
 use crate::rt::InstanceCell;
 use crate::{
     BoxFuture, Callback, Composer, Error, FilterOptions, FilterSpec, HandleResult, Instance, Key,
-    Outcome, PolicyRef, Provides,
+    Outcome, PolicyRef, Provides, Variance,
 };
 
 /// Where a binding came from.
@@ -228,6 +228,17 @@ impl Binding {
         self.policy.is::<Provides>() && self.key == Key::Any
     }
 
+    /// Whether the binding answers `cb` only through a declared upcast: a method
+    /// binding whose key is assignable to the callback's (covariant) or the other way
+    /// round (contravariant). Constructors answer for traits through `implements`.
+    fn is_variant(&self, cb: &Callback<'_>, composer: &Composer) -> bool {
+        self.kind == BindingKind::Method
+            && !self.key.accepts(cb.key())
+            && composer
+                .upcasts()
+                .variant(cb.policy().variance(), &self.key, cb.key())
+    }
+
     fn single_cell(&self, key: &Key) -> InstanceCell {
         self.cache
             .lock()
@@ -237,8 +248,9 @@ impl Binding {
             .clone()
     }
 
-    /// Whether the binding can answer `cb`: same policy, an accepting key and
-    /// satisfied constraints (checked against a [`HandleContext`] over `composer`).
+    /// Whether the binding can answer `cb`: same policy, an accepting key (or, for a
+    /// method, one related by a declared [`Upcast`](crate::Upcast)) and satisfied constraints
+    /// (checked against a [`HandleContext`] over `composer`).
     pub(crate) fn matches(
         &self,
         cb: &Callback<'_>,
@@ -246,7 +258,10 @@ impl Binding {
         handler: &'static str,
         greedy: bool,
     ) -> bool {
-        if self.policy != cb.policy() || !self.key.accepts(cb.key()) {
+        if self.policy != cb.policy() {
+            return false;
+        }
+        if !self.key.accepts(cb.key()) && !self.is_variant(cb, composer) {
             return false;
         }
         if self.constraints.is_empty() && cb.constraints().is_empty() {
@@ -314,6 +329,20 @@ impl<'a> Invocation<'a> {
                 "a constructor binding has no receiver",
             )),
         }
+    }
+
+    /// The input as a trait object `T` (a `&dyn Trait` message parameter): the
+    /// callback's input, cast through the [`Upcast`](crate::Upcast) its type declares.
+    pub fn input_dyn<T: ?Sized + 'static>(&self) -> Result<&'a T, Error> {
+        let input = self.input_any()?;
+        self.composer
+            .upcasts()
+            .cast_ref::<T>(input)
+            .ok_or_else(|| Error::TypeMismatch {
+                context: "callback input".into(),
+                expected: type_name::<T>().into(),
+                found: format!("{}", self.callback.key()),
+            })
     }
 
     pub fn input<T: Any>(&self) -> Result<&'a T, Error> {
@@ -455,10 +484,27 @@ impl HandlerDescriptor {
             if !binding.matches(cb, composer, self.type_name, greedy) {
                 continue;
             }
-            match self
+            let mut invoked = self
                 .invoke(binding, source, cb, greedy, composer, globals)
-                .await
-            {
+                .await;
+            // A covariant match through an upcast: the values become the requested type.
+            if let Ok(outcome) = invoked {
+                invoked = if cb.policy().variance() == Variance::Covariant
+                    && binding.is_variant(cb, composer)
+                {
+                    composer
+                        .upcasts()
+                        .cast_outcome(outcome, cb.key())
+                        .map_err(|wrong| Error::TypeMismatch {
+                            context: format!("upcast of {}::{}", self.type_name, binding.name),
+                            expected: cb.key().to_string(),
+                            found: wrong.type_name().into(),
+                        })
+                } else {
+                    Ok(outcome)
+                };
+            }
+            match invoked {
                 Ok(outcome) => {
                     let (outcome, stop) = outcome.into_parts();
                     result = result.or(HandleResult::from(cb.receive(outcome)));
@@ -524,10 +570,17 @@ impl HandlerDescriptor {
         // Single and scoped lifestyles: one caller at a time builds the instance while
         // concurrent callers wait (asynchronously) for it. Re-entrance on the same
         // binding from the same resolution chain is a cycle, caught above.
+        // Cached by the requested key (open providers answer many), except that a match
+        // through an upcast shares the instance of the binding's own key.
+        let cell_key = if binding.key.accepts(cb.key()) {
+            cb.key()
+        } else {
+            &binding.key
+        };
         let cell = match binding.lifestyle {
-            Lifestyle::Single => Some(binding.single_cell(cb.key())),
-            Lifestyle::Scoped => Some(composer.scope().cell(addr, cb.key())),
-            Lifestyle::Rooted => Some(composer.scope().root().cell(addr, cb.key())),
+            Lifestyle::Single => Some(binding.single_cell(cell_key)),
+            Lifestyle::Scoped => Some(composer.scope().cell(addr, cell_key)),
+            Lifestyle::Rooted => Some(composer.scope().root().cell(addr, cell_key)),
             Lifestyle::Transient => None,
         };
         let mut slot = match cell.as_deref() {

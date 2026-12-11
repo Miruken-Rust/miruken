@@ -1002,6 +1002,16 @@ fn is_unit(ty: &Type) -> bool {
     matches!(ty, Type::Tuple(t) if t.elems.is_empty())
 }
 
+/// A trait object other than `dyn Any` (`&dyn Event` message parameters): its input
+/// is cast through a declared `Upcast`.
+fn is_trait_object(ty: &Type) -> bool {
+    match ty {
+        Type::TraitObject(_) => !is_dyn_any(ty),
+        Type::Paren(p) => is_trait_object(&p.elem),
+        _ => false,
+    }
+}
+
 fn is_dyn_any(ty: &Type) -> bool {
     match ty {
         Type::TraitObject(t) => t.bounds.iter().any(|b| match b {
@@ -1279,6 +1289,9 @@ fn gen_method_binding(m: &MethodInfo) -> syn::Result<TokenStream2> {
             if is_dyn_any(elem) {
                 key = quote!(::miruken::Key::Any);
                 input = quote!(let __input = __inv.input_any()?;);
+            } else if is_trait_object(elem) {
+                key = quote_spanned!(elem.span()=> ::miruken::Key::of::<#elem>());
+                input = quote!(let __input = __inv.input_dyn::<#elem>()?;);
             } else {
                 key = quote_spanned!(elem.span()=> ::miruken::Key::of::<#elem>());
                 input = quote!(let __input = __inv.input::<#elem>()?;);
@@ -1380,6 +1393,10 @@ fn gen_policy_binding(m: &MethodInfo) -> syn::Result<TokenStream2> {
         Some(elem) if is_dyn_any(elem) => (
             quote!(::core::option::Option::Some(::miruken::Key::Any)),
             quote!(let __input = __inv.input_any()?;),
+        ),
+        Some(elem) if is_trait_object(elem) => (
+            quote_spanned!(elem.span()=> ::core::option::Option::Some(::miruken::Key::of::<#elem>())),
+            quote!(let __input = __inv.input_dyn::<#elem>()?;),
         ),
         Some(elem) => (
             quote_spanned!(elem.span()=> ::core::option::Option::Some(::miruken::Key::of::<#elem>())),
@@ -1746,6 +1763,55 @@ fn expand(
 /// - anything else: filled when it equals its `Default` (needs `PartialEq + Default`).
 ///
 /// The struct itself must be `Clone + Default`.
+/// Implements `miruken::Implements` for a type: `#[implements(dyn Trait, ..)]` lists
+/// the trait objects it can be used as, each an `Upcast`. Register them with
+/// `Setup::implements::<T>()` (or `Setup::discover()`).
+#[proc_macro_derive(Implements, attributes(implements))]
+pub fn derive_implements(item: TokenStream) -> TokenStream {
+    match derive_implements_impl(item.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+fn derive_implements_impl(item: TokenStream2) -> syn::Result<TokenStream2> {
+    let input: syn::DeriveInput = syn::parse2(item)?;
+    if !input.generics.params.is_empty() {
+        return Err(syn::Error::new(
+            input.generics.span(),
+            "#[derive(Implements)] types cannot be generic",
+        ));
+    }
+    let mut targets: Vec<Type> = Vec::new();
+    for attr in input
+        .attrs
+        .iter()
+        .filter(|a| a.path().is_ident("implements"))
+    {
+        let tys = attr.parse_args_with(Punctuated::<Type, Token![,]>::parse_terminated)?;
+        targets.extend(tys);
+    }
+    if targets.is_empty() {
+        return Err(syn::Error::new(
+            input.ident.span(),
+            "#[derive(Implements)] needs `#[implements(dyn Trait, ..)]`",
+        ));
+    }
+    let ident = &input.ident;
+    let upcasts = targets
+        .iter()
+        .map(|ty| quote_spanned!(ty.span()=> ::miruken::Upcast::new::<Self, #ty>(|c| c, |c| c)));
+    Ok(quote! {
+        #[automatically_derived]
+        impl ::miruken::Implements for #ident {
+            fn upcasts() -> ::std::vec::Vec<::miruken::Upcast> {
+                ::std::vec![#(#upcasts),*]
+            }
+        }
+        ::miruken::__register_upcasts!(#ident);
+    })
+}
+
 #[proc_macro_derive(Options, attributes(options))]
 pub fn derive_options(item: TokenStream) -> TokenStream {
     match derive_options_impl(item.into()) {

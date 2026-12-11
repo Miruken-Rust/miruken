@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use crate::rt::InstanceCell;
+use crate::upcast::Upcasts;
 use crate::{
     Callback, Composer, DepSpec, Dependency, Describe, Error, HandleResult, HandlerInstance,
     HandlerList, Instance, Key, Outcome,
@@ -117,8 +118,15 @@ impl Scope {
         all
     }
 
-    /// Offers values stored in this scope and its ancestors (nearest first).
-    pub(crate) fn provide_stored(&self, cb: &mut Callback<'_>, greedy: bool) -> HandleResult {
+    /// Offers values stored in this scope and its ancestors (nearest first): those
+    /// stored under the callback's key, and those whose type declares an
+    /// [`Upcast`](crate::Upcast) to it (Go's implied resolution), upcast.
+    pub(crate) fn provide_stored(
+        &self,
+        cb: &mut Callback<'_>,
+        greedy: bool,
+        upcasts: &Upcasts,
+    ) -> HandleResult {
         let mut result = HandleResult::NOT_HANDLED;
         if !cb.constraints().is_empty() {
             return result;
@@ -127,8 +135,15 @@ impl Scope {
         while let Some(s) = scope {
             let matches: Vec<Instance> = lock(&s.values)
                 .iter()
-                .filter(|(key, _)| key == cb.key())
-                .map(|(_, i)| i.clone())
+                .filter_map(|(key, i)| {
+                    if key == cb.key() {
+                        Some(i.clone())
+                    } else if upcasts.is_assignable(key, cb.key()) {
+                        upcasts.cast_instance(i, cb.key())
+                    } else {
+                        None
+                    }
+                })
                 .collect();
             for instance in matches {
                 if result.is_handled() && !greedy {
