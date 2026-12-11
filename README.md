@@ -1137,6 +1137,8 @@ Fix formatting with `cargo fmt --all`. `git commit --no-verify` skips the hook.
 
 ### Conventions
 
+- **No co-author trailers in commits.** Commit messages don't carry a `Co-Authored-By:` line (or any
+  other AI attribution trailer), even when a tool adds one by default. Leave it out.
 - **Formatting follows rustfmt.** All code, including tests and the proc-macro, is formatted with
   `cargo fmt --all` using rustfmt's default style; there is no `rustfmt.toml`. Don't hand-format around
   it or add `#[rustfmt::skip]` without a stated reason. CI runs `cargo fmt --all --check`, and the
