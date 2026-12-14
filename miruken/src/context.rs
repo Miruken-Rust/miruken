@@ -2,7 +2,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use crate::rt::InstanceCell;
@@ -104,6 +104,144 @@ impl PartialEq for EndReason {
     }
 }
 
+/// Receives the lifecycle events of a [`Context`] (Go's `EndingObserver`,
+/// `EndedObserver`, `ChildEndingObserver` and `ChildEndedObserver`); register one with
+/// [`Context::observe`]. Every method does nothing by default: implement the ones you
+/// need.
+///
+/// The methods run synchronously, inside [`Context::end_with`], with no lock held:
+/// they may use the context (an ending context still handles callbacks; an ended one
+/// fails them) and may end other contexts. For a single event, a closure is shorter:
+/// [`Context::on_ending`], [`on_ended`](Context::on_ended),
+/// [`on_child_ending`](Context::on_child_ending) and
+/// [`on_child_ended`](Context::on_child_ended).
+pub trait ContextObserver: Send + Sync + 'static {
+    /// `ctx` is [ending](ContextState::Ending): its children have not ended yet.
+    fn ending(&self, ctx: &Context, reason: &EndReason) {
+        let _ = (ctx, reason);
+    }
+
+    /// `ctx` has [ended](ContextState::Ended): its children have ended; its scoped
+    /// instances, stored values and added handlers are released next.
+    fn ended(&self, ctx: &Context, reason: &EndReason) {
+        let _ = (ctx, reason);
+    }
+
+    /// `child`, a child of the observed context, is ending.
+    fn child_ending(&self, child: &Context, reason: &EndReason) {
+        let _ = (child, reason);
+    }
+
+    /// `child`, a child of the observed context, has ended and left its
+    /// [`children`](Context::children).
+    fn child_ended(&self, child: &Context, reason: &EndReason) {
+        let _ = (child, reason);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Event {
+    Ending,
+    Ended,
+    ChildEnding,
+    ChildEnded,
+}
+
+type EventFn = dyn Fn(&Context, &EndReason) + Send + Sync;
+
+/// A closure observing one [`Event`].
+struct FnObserver {
+    event: Event,
+    f: Box<EventFn>,
+}
+
+impl ContextObserver for FnObserver {
+    fn ending(&self, ctx: &Context, reason: &EndReason) {
+        if let Event::Ending = self.event {
+            (self.f)(ctx, reason);
+        }
+    }
+
+    fn ended(&self, ctx: &Context, reason: &EndReason) {
+        if let Event::Ended = self.event {
+            (self.f)(ctx, reason);
+        }
+    }
+
+    fn child_ending(&self, child: &Context, reason: &EndReason) {
+        if let Event::ChildEnding = self.event {
+            (self.f)(child, reason);
+        }
+    }
+
+    fn child_ended(&self, child: &Context, reason: &EndReason) {
+        if let Event::ChildEnded = self.event {
+            (self.f)(child, reason);
+        }
+    }
+}
+
+impl Event {
+    fn send(self, observer: &dyn ContextObserver, ctx: &Context, reason: &EndReason) {
+        match self {
+            Event::Ending => observer.ending(ctx, reason),
+            Event::Ended => observer.ended(ctx, reason),
+            Event::ChildEnding => observer.child_ending(ctx, reason),
+            Event::ChildEnded => observer.child_ended(ctx, reason),
+        }
+    }
+}
+
+type Observers = Vec<(u64, Arc<dyn ContextObserver>)>;
+
+/// Keeps an observer registered with [`Context::observe`]: dropping it (or calling
+/// [`unsubscribe`](Subscription::unsubscribe)) removes the observer (Go returns a
+/// `Disposable`). [`detach`](Subscription::detach) keeps the observer for the life
+/// of the context instead.
+#[must_use = "dropping a Subscription unsubscribes the observer; call detach() to keep it"]
+pub struct Subscription {
+    scope: Option<Weak<Scope>>,
+    id: u64,
+}
+
+impl Subscription {
+    fn inert() -> Self {
+        Subscription { scope: None, id: 0 }
+    }
+
+    /// Removes the observer now; same as dropping the subscription.
+    pub fn unsubscribe(self) {}
+
+    /// Keeps the observer until the context ends, without holding the subscription.
+    pub fn detach(mut self) {
+        self.scope = None;
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        if let Some(scope) = self.scope.take().and_then(|s| s.upgrade()) {
+            let removed = {
+                let mut observers = lock(&scope.observers);
+                observers
+                    .iter()
+                    .position(|(id, _)| *id == self.id)
+                    .map(|i| observers.remove(i))
+            };
+            // Drop the observer outside the lock: its Drop may use the context.
+            drop(removed);
+        }
+    }
+}
+
+impl fmt::Debug for Subscription {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Subscription")
+            .field("active", &self.scope.is_some())
+            .finish()
+    }
+}
+
 /// The state behind one [`Context`]: `scoped` instances and stored values.
 pub(crate) struct Scope {
     parent: Option<Arc<Scope>>,
@@ -115,8 +253,12 @@ pub(crate) struct Scope {
     /// (one binding answers many keys when it is an open provider).
     cache: Mutex<ScopedCache>,
     children: Mutex<Vec<Weak<Scope>>>,
+    /// The state; Active → Ending and Ending → Ended change with `observers` locked,
+    /// so an observer is either registered in time for the event or told at once.
     state: AtomicU8,
     reason: Mutex<Option<EndReason>>,
+    observers: Mutex<Observers>,
+    next_observer: AtomicU64,
 }
 
 impl Scope {
@@ -129,6 +271,8 @@ impl Scope {
             children: Mutex::new(Vec::new()),
             state: AtomicU8::new(ContextState::ACTIVE),
             reason: Mutex::new(None),
+            observers: Mutex::new(Vec::new()),
+            next_observer: AtomicU64::new(1),
         })
     }
 
@@ -146,6 +290,8 @@ impl Scope {
                 ContextState::ACTIVE
             }),
             reason: Mutex::new(ended.then_some(EndReason::AlreadyEnded)),
+            observers: Mutex::new(Vec::new()),
+            next_observer: AtomicU64::new(1),
         });
         if !ended {
             let mut children = lock(&self.children);
@@ -267,40 +413,22 @@ impl Scope {
         result
     }
 
-    /// Ends the children, the most recent first (Go's `Unwind`).
-    fn unwind(&self, reason: &EndReason) {
-        for child in self.children().iter().rev() {
-            child.end(reason.clone());
-        }
+    fn observers(&self) -> Vec<Arc<dyn ContextObserver>> {
+        lock(&self.observers)
+            .iter()
+            .map(|(_, o)| o.clone())
+            .collect()
     }
 
-    /// Go's `End`: Active → Ending, unwind the children, → Ended, then release
-    /// what the scope holds. Does nothing unless active.
-    fn end(self: &Arc<Self>, reason: EndReason) {
-        if self
-            .state
-            .compare_exchange(
-                ContextState::ACTIVE,
-                ContextState::ENDING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
-            return;
-        }
-        *lock(&self.reason) = Some(reason);
-        self.unwind(&EndReason::Unwound);
-        self.state.store(ContextState::ENDED, Ordering::Release);
-        if let Some(parent) = &self.parent {
-            let me = Arc::as_ptr(self);
-            lock(&parent.children).retain(|c| c.as_ptr() != me && c.strong_count() > 0);
-        }
+    /// Releases what the scope holds once it has ended.
+    fn release(&self) {
         lock(&self.children).clear();
         // Drop the instances outside the locks: their Drop impls may use the context.
+        let observers = std::mem::take(&mut *lock(&self.observers));
         let values = std::mem::take(&mut *lock(&self.values));
         let handlers = self.handlers.take();
         let cache = std::mem::take(&mut *lock(&self.cache));
+        drop(observers);
         drop(values);
         drop(handlers);
         drop(cache);
@@ -451,15 +579,145 @@ impl Context {
     /// [`EndReason::Unwound`]), becomes [`Ended`](ContextState::Ended) and releases its
     /// scoped instances, stored values and added handlers. It leaves its parent's
     /// [`children`](Context::children). Does nothing if it is not active.
+    ///
+    /// [Observers](Context::observe) are told as it goes: the parent's `child_ending`
+    /// and this context's `ending` before the children end, the parent's
+    /// `child_ended` and this context's `ended` after.
     pub fn end_with(&self, reason: EndReason) {
-        self.composer.scope().end(reason);
+        let scope = self.composer.scope();
+        let observers = {
+            let observers = lock(&scope.observers);
+            if scope
+                .state
+                .compare_exchange(
+                    ContextState::ACTIVE,
+                    ContextState::ENDING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+            {
+                return;
+            }
+            *lock(&scope.reason) = Some(reason.clone());
+            observers.iter().map(|(_, o)| o.clone()).collect::<Vec<_>>()
+        };
+        let parent = self.parent();
+        if let Some(parent) = &parent {
+            parent.notify(Event::ChildEnding, self, &reason);
+        }
+        for observer in &observers {
+            observer.ending(self, &reason);
+        }
+        drop(observers);
+        self.unwind_with(&EndReason::Unwound);
+        let observers = {
+            let mut observers = lock(&scope.observers);
+            scope.state.store(ContextState::ENDED, Ordering::Release);
+            std::mem::take(&mut *observers)
+        };
+        if let Some(parent) = &parent {
+            let me = Arc::as_ptr(scope);
+            lock(&parent.composer.scope().children)
+                .retain(|c| c.as_ptr() != me && c.strong_count() > 0);
+            parent.notify(Event::ChildEnded, self, &reason);
+        }
+        for (_, observer) in &observers {
+            observer.ended(self, &reason);
+        }
+        drop(observers);
+        scope.release();
+    }
+
+    /// Sends `event` about `ctx` (a child) to this context's observers.
+    fn notify(&self, event: Event, ctx: &Context, reason: &EndReason) {
+        for observer in self.composer.scope().observers() {
+            event.send(observer.as_ref(), ctx, reason);
+        }
+    }
+
+    fn unwind_with(&self, reason: &EndReason) {
+        for child in self.children().iter().rev() {
+            child.end_with(reason.clone());
+        }
+    }
+
+    /// Registers `observer` for this context's lifecycle events and its children's
+    /// (Go's `Observe`); it is kept until the returned [`Subscription`] is dropped
+    /// or the context ends.
+    ///
+    /// On a context that is already [`Ending`](ContextState::Ending), `ending` is
+    /// called at once with [`EndReason::AlreadyEnded`] and the observer is kept for
+    /// the rest. On an [`Ended`](ContextState::Ended) one, `ended` is called at once
+    /// with [`EndReason::AlreadyEnded`] and nothing is kept.
+    pub fn observe(&self, observer: impl ContextObserver) -> Subscription {
+        self.observe_shared(Arc::new(observer))
+    }
+
+    /// Like [`observe`](Context::observe) for an observer already in an `Arc`, e.g.
+    /// one the caller keeps to read what it saw.
+    pub fn observe_shared(&self, observer: Arc<dyn ContextObserver>) -> Subscription {
+        let scope = self.composer.scope();
+        let mut observers = lock(&scope.observers);
+        let state = scope.state();
+        if state == ContextState::Ended {
+            drop(observers);
+            observer.ended(self, &EndReason::AlreadyEnded);
+            return Subscription::inert();
+        }
+        let id = scope.next_observer.fetch_add(1, Ordering::Relaxed);
+        observers.push((id, observer.clone()));
+        drop(observers);
+        if state == ContextState::Ending {
+            observer.ending(self, &EndReason::AlreadyEnded);
+        }
+        Subscription {
+            scope: Some(Arc::downgrade(scope)),
+            id,
+        }
+    }
+
+    fn on(&self, event: Event, f: Box<EventFn>) -> Subscription {
+        self.observe(FnObserver { event, f })
+    }
+
+    /// Calls `f` when this context starts [ending](ContextObserver::ending).
+    pub fn on_ending(
+        &self,
+        f: impl Fn(&Context, &EndReason) + Send + Sync + 'static,
+    ) -> Subscription {
+        self.on(Event::Ending, Box::new(f))
+    }
+
+    /// Calls `f` when this context has [ended](ContextObserver::ended).
+    pub fn on_ended(
+        &self,
+        f: impl Fn(&Context, &EndReason) + Send + Sync + 'static,
+    ) -> Subscription {
+        self.on(Event::Ended, Box::new(f))
+    }
+
+    /// Calls `f` with each child that starts [ending](ContextObserver::child_ending).
+    pub fn on_child_ending(
+        &self,
+        f: impl Fn(&Context, &EndReason) + Send + Sync + 'static,
+    ) -> Subscription {
+        self.on(Event::ChildEnding, Box::new(f))
+    }
+
+    /// Calls `f` with each child that has [ended](ContextObserver::child_ended).
+    pub fn on_child_ended(
+        &self,
+        f: impl Fn(&Context, &EndReason) + Send + Sync + 'static,
+    ) -> Subscription {
+        self.on(Event::ChildEnded, Box::new(f))
     }
 
     /// Ends every child of this context, most recent first, for
     /// [`EndReason::Unwound`], and returns this context, still active (Go's
     /// `Unwind`).
     pub fn unwind(&self) -> Context {
-        self.composer.scope().unwind(&EndReason::Unwound);
+        self.unwind_with(&EndReason::Unwound);
         self.clone()
     }
 

@@ -1,12 +1,14 @@
 //! Context state, end reasons, unwinding, children and root (port of Go's
-//! `context/test/context_test.go`).
+//! `context/test/context_test.go`), and context observers.
 
 #![allow(clippy::disallowed_names)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use miruken::{block_on, handler, handles, Context, ContextState, EndReason, Error, Setup};
+use miruken::{
+    block_on, handler, handles, Context, ContextObserver, ContextState, EndReason, Error, Setup,
+};
 
 fn new_context() -> Context {
     Setup::new().build()
@@ -242,4 +244,213 @@ fn unwind_root() {
     assert_eq!(child1.state(), ContextState::Ended);
     assert_eq!(child2.state(), ContextState::Ended);
     assert_eq!(grand_child.state(), ContextState::Ended);
+}
+
+// --- observers -----------------------------------------------------------------------
+
+/// Go's test ContextObserver: records each event, its context and reason.
+#[derive(Default)]
+struct Recorder {
+    ending: Mutex<Option<(Context, EndReason)>>,
+    ended: Mutex<Option<(Context, EndReason)>>,
+    child_ending: Mutex<Option<(Context, EndReason)>>,
+    child_ended: Mutex<Option<(Context, EndReason)>>,
+}
+
+impl ContextObserver for Recorder {
+    fn ending(&self, ctx: &Context, reason: &EndReason) {
+        *self.ending.lock().unwrap() = Some((ctx.clone(), reason.clone()));
+    }
+
+    fn ended(&self, ctx: &Context, reason: &EndReason) {
+        *self.ended.lock().unwrap() = Some((ctx.clone(), reason.clone()));
+    }
+
+    fn child_ending(&self, child: &Context, reason: &EndReason) {
+        *self.child_ending.lock().unwrap() = Some((child.clone(), reason.clone()));
+    }
+
+    fn child_ended(&self, child: &Context, reason: &EndReason) {
+        *self.child_ended.lock().unwrap() = Some((child.clone(), reason.clone()));
+    }
+}
+
+fn seen(event: &Mutex<Option<(Context, EndReason)>>) -> Option<(Context, EndReason)> {
+    event.lock().unwrap().clone()
+}
+
+#[test]
+fn observe_state_ending() {
+    let reason = EndReason::custom("ending");
+    let observer = Arc::new(Recorder::default());
+    let ctx = new_context();
+    ctx.observe_shared(observer.clone()).detach();
+    ctx.end_with(reason.clone());
+    assert_eq!(seen(&observer.ending), Some((ctx, reason)));
+}
+
+#[test]
+fn observe_state_ended() {
+    let reason = EndReason::custom("ended");
+    let observer = Arc::new(Recorder::default());
+    let ctx = new_context();
+    ctx.observe_shared(observer.clone()).detach();
+    ctx.end_with(reason.clone());
+    assert_eq!(seen(&observer.ended), Some((ctx, reason)));
+}
+
+#[test]
+fn observe_child_context_ending() {
+    let reason = EndReason::custom("childEnding");
+    let observer = Arc::new(Recorder::default());
+    let ctx = new_context();
+    let _subscription = ctx.observe_shared(observer.clone());
+    let child = ctx.child();
+    child.end_with(reason.clone());
+    assert!(seen(&observer.ending).is_none());
+    assert_eq!(seen(&observer.child_ending), Some((child, reason)));
+}
+
+#[test]
+fn observe_child_context_ended() {
+    let reason = EndReason::custom("childEnded");
+    let observer = Arc::new(Recorder::default());
+    let ctx = new_context();
+    let _subscription = ctx.observe_shared(observer.clone());
+    let child = ctx.child();
+    child.end_with(reason.clone());
+    assert!(seen(&observer.ended).is_none());
+    assert_eq!(seen(&observer.child_ended), Some((child, reason)));
+}
+
+type Log = Arc<Mutex<Vec<String>>>;
+
+fn logger(log: &Log, what: &'static str) -> impl Fn(&Context, &EndReason) + Send + Sync {
+    let log = log.clone();
+    move |ctx, reason| {
+        log.lock()
+            .unwrap()
+            .push(format!("{what} {:?} {reason:?}", ctx.state()));
+    }
+}
+
+#[test]
+fn observers_are_told_in_order() {
+    let log = Log::default();
+    let ctx = new_context();
+    let child = ctx.child();
+    let grand_child = child.child();
+    let _subs = [
+        ctx.on_child_ending(logger(&log, "root child_ending")),
+        ctx.on_child_ended(logger(&log, "root child_ended")),
+        child.on_ending(logger(&log, "child ending")),
+        child.on_ended(logger(&log, "child ended")),
+        child.on_child_ending(logger(&log, "child child_ending")),
+        child.on_child_ended(logger(&log, "child child_ended")),
+        grand_child.on_ending(logger(&log, "grand ending")),
+        grand_child.on_ended(logger(&log, "grand ended")),
+    ];
+    child.end();
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            "root child_ending Ending Ended",
+            "child ending Ending Ended",
+            "child child_ending Ending Unwound",
+            "grand ending Ending Unwound",
+            "child child_ended Ended Unwound",
+            "grand ended Ended Unwound",
+            "root child_ended Ended Ended",
+            "child ended Ended Ended",
+        ]
+    );
+}
+
+#[test]
+fn dropping_the_subscription_unsubscribes() {
+    let log = Log::default();
+    let ctx = new_context();
+    let kept = ctx.on_ended(logger(&log, "kept"));
+    drop(ctx.on_ended(logger(&log, "dropped")));
+    ctx.on_ending(logger(&log, "unsubscribed")).unsubscribe();
+    ctx.end();
+    assert_eq!(*log.lock().unwrap(), ["kept Ended Ended"]);
+    drop(kept); // after the end: nothing left to remove
+}
+
+#[test]
+fn observing_an_ended_context_reports_already_ended() {
+    let observer = Arc::new(Recorder::default());
+    let ctx = new_context();
+    ctx.end();
+    let subscription = ctx.observe_shared(observer.clone());
+    assert_eq!(
+        seen(&observer.ended),
+        Some((ctx.clone(), EndReason::AlreadyEnded))
+    );
+    assert!(seen(&observer.ending).is_none());
+    assert_eq!(
+        format!("{subscription:?}"),
+        "Subscription { active: false }"
+    );
+}
+
+#[test]
+fn observing_an_ending_context_reports_already_ended_then_ended() {
+    let log = Log::default();
+    let ctx = new_context();
+    let log2 = log.clone();
+    ctx.on_ending(move |ctx, _| {
+        ctx.on_ending(logger(&log2, "late ending")).detach();
+        ctx.on_ended(logger(&log2, "late ended")).detach();
+    })
+    .detach();
+    ctx.end();
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["late ending Ending AlreadyEnded", "late ended Ended Ended"]
+    );
+}
+
+#[test]
+fn ending_from_an_observer_does_nothing() {
+    let log = Log::default();
+    let ctx = new_context();
+    ctx.on_ending(|ctx, _| ctx.end_with(EndReason::Disposed))
+        .detach();
+    ctx.on_ended(logger(&log, "ended")).detach();
+    ctx.end();
+    assert_eq!(ctx.end_reason(), Some(EndReason::Ended));
+    assert_eq!(*log.lock().unwrap(), ["ended Ended Ended"]);
+}
+
+#[test]
+fn observers_are_released_when_the_context_ends() {
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let ctx = new_context();
+    let probe = Probe(dropped.clone());
+    // The observer holds its own context: a cycle that ending breaks.
+    let me = ctx.clone();
+    ctx.on_ended(move |_, _| {
+        let _ = (&probe, &me);
+    })
+    .detach();
+    assert_eq!(dropped.load(Ordering::SeqCst), 0);
+    ctx.end();
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn an_ending_context_still_handles_callbacks() {
+    let handled = Arc::new(AtomicUsize::new(0));
+    let ctx = Setup::new().handler::<Service>().build();
+    let counted = handled.clone();
+    ctx.on_ending(move |ctx, _| {
+        if block_on(ctx.command(&Foo::default())).is_ok() {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+    })
+    .detach();
+    ctx.end();
+    assert_eq!(handled.load(Ordering::SeqCst), 1);
 }

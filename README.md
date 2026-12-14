@@ -93,7 +93,7 @@ miruken-rs/
 │   │   ├── constraint.rs   Constraint trait; Named, Metadata, Qualifier, Group, For, ForGraph
 │   │   ├── dependency.rs   Dependency, DepSpec, Resolver, Lazy
 │   │   ├── filter.rs       Filter, Next, HandleContext, FilterSpec
-│   │   ├── context.rs      Context (scopes, child contexts, stored values)
+│   │   ├── context.rs      Context (scopes, child contexts, stored values, observers)
 │   │   ├── setup.rs        Setup builder, Registry
 │   │   ├── effect.rs       Effect, Effects<T>, Cascade
 │   │   ├── batch.rs        Composer::batch, Batcher, Deferred/Fulfill
@@ -577,6 +577,23 @@ request.end();                                     // or drop it: releases scope
   ended, or whose last clone was dropped, is no longer listed. `ctx.unwind()` ends every child and returns
   the context, still active; `ctx.unwind_to_root()` does that from the root and returns it. Two `Context`
   values are `==` when they are the same context.
+- **Observers** (Go's `Observe`). `ctx.observe(observer)` registers a `ContextObserver`, whose
+  `ending`, `ended`, `child_ending` and `child_ended` methods (each `(&self, ctx: &Context, reason:
+  &EndReason)`, empty by default) hear about the context and its direct children; `observe_shared(arc)`
+  takes one you keep to read back. For one event a closure will do: `ctx.on_ending(|ctx, reason| ..)`,
+  `on_ended`, `on_child_ending`, `on_child_ended`. Each returns a `#[must_use]` `Subscription` that
+  unsubscribes when dropped (`.detach()` keeps the observer until the context ends). Ending a context
+  tells the parent's `child_ending` and its own `ending`, ends the children, then tells the parent's
+  `child_ended` and its own `ended`, and releases its observers with its other contents. The methods run
+  synchronously with no lock held; an ending context still handles callbacks. Observing an ending
+  context calls `ending` at once with `EndReason::AlreadyEnded`; observing an ended one calls `ended`
+  at once and keeps nothing.
+
+  ```rust
+  let request = root.child();
+  request.on_ended(|_, reason| println!("request ended: {reason:?}")).detach();
+  let _watch = root.on_child_ended(|child, _| println!("child ended: {child:?}"));
+  ```
 
 ### Per-call builders
 
@@ -1294,6 +1311,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `SetValidationOutcome` on the source | outcome returned (or carried in `Error::Validation`) | sources are shared references |
 | govalidator / play-validator adapters | `validates::validator` and `validates::garde` adapters (features), registered per type | Rust's validation crates are `validator` and `garde`; traits can't be detected at runtime |
 | `Context.End(reason any)`, `Unwind(reason)`, `Children()` | `end_with(EndReason)`, `unwind()` (always `Unwound`), `children()` | a reason is an enum with a `Custom` case; children are held weakly, so a dropped child leaves the list (Go keeps them until they end); `NewChild` on an ended context starts the child ended instead of panicking |
+| `Context.Observe(observer) Disposable`, `EndingObserver` and the other observer interfaces | `observe(impl ContextObserver) -> Subscription` (drop to unsubscribe), one trait with four default-empty methods, and `on_ending(|ctx, r| ..)` and friends for closures | Go panics when observing a context that is not active; the port tells the observer `AlreadyEnded` at once. Observers are released when the context ends |
 | `context.AddHandlers(handlers...)`, `InsertHandlers`, `RemoveHandlers` | `ctx.add_handler(h)` / `add_shared_handler(arc)`, `insert_handler(i, h)`, `remove_handler::<T>()`, `handlers()` | removal matches the type, not an instance |
 | `miruken.BuildUp(h, builders...)`, `ComposeBuilders`, `PipeBuilders` | builder methods on `Composer` that return a composer with one more layer: `ctx.with(v).best_effort()` | chaining composes; no handler decoration |
 | `With(values...)`, `AddHandlers(h, handlers...)` per call | `ctx.with(v)` / `with_shared(arc)`, `with_handler(h)` / `with_handlers([HandlerInstance, ..])` | |
@@ -1455,7 +1473,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `tests/filters.rs` (6) | order, abort, `skip_filters` + `required`, `order = N`, unresolvable filters, handler and global filters |
 | `tests/async.rs` (7) | async methods everywhere, `Send` futures, async filters, `Lazy`, `single` across 8 threads, cancelled construction |
 | `tests/scoped.rs` (15) | per-context instances, stored values, per-request data, captive dependencies, `end()`/drop, `Context` injection, the `rooted` lifestyle (by hand and with the macro, release with the root, captive), handlers added to a context (visibility, providers, nearest first, captive, release) |
-| `tests/context.rs` (19) | port of Go's context test (InitiallyActive, GetSelf through injection, RootNoParent, GetRootContext, GetParentContext, NoChildrenByDefault, ChildrenAvailable, Handlers, End, EndChild, EndWhenDisposed, Unwind, UnwindRoot, Store); dropped and ended children leave the list, the first end reason is kept, custom reasons, a child of an ended context, release after the children end, an unwound context stays usable |
+| `tests/context.rs` (30) | port of Go's context test (InitiallyActive, GetSelf through injection, RootNoParent, GetRootContext, GetParentContext, NoChildrenByDefault, ChildrenAvailable, Handlers, End, EndChild, EndWhenDisposed, Unwind, UnwindRoot, Store, Observe: StateEnding, StateEnded, ChildContextEnding, ChildContextEnded); dropped and ended children leave the list, the first end reason is kept, custom reasons, a child of an ended context, release after the children end, an unwound context stays usable; observer event order across three levels, unsubscribing by drop, observing an ending or ended context, ending from an observer, observers released (breaking a cycle) and callbacks handled while ending |
 | `tests/open.rs` (8) | open providers: keys, combining, per-key `single`/`scoped`, many trait objects, type check, recursion, real cycles |
 | `tests/policies.rs` (7) | `Maps` (types and formats), `Creates`, custom contravariant/covariant policies, isolation, variance misuse |
 | `tests/maps.rs` (19) | port of Go's maps test: `It` (Out, Into in place, IntoPtr as a returned value replacing the target, Open with an `Instance` result, ToMap, FromMap, Format with `to`/`from` and `map_into` under a `Format` constraint, All, Invalid as invalid formats), `Format` (StartsWith, EndsWith, Pattern with the `regex` feature); direction, formats vs plain maps, params, `*` on bindings and calls, parsing, `map_into` with nothing to map, `Format::to` panicking |
@@ -3119,6 +3137,29 @@ reader).
 - **Verification:** `cargo fmt --all --check`, `cargo clippy --workspace --all-features --all-targets -D
   warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features` and
   `cargo doc --no-deps -p miruken` (no warnings) all pass; 19 new tests in `tests/context.rs`.
+
+### 46. X2: context observers
+
+- **Request.** TASKS.md X2: Go's `Observe` with Ending, Ended, ChildEnding and ChildEnded observers.
+- **Decisions.** One `ContextObserver` trait with four default-empty methods replaces Go's four
+  interfaces (Rust can't ask an object which traits it implements); `on_ending` and friends wrap a
+  closure for one event. The methods are synchronous, not `async fn` like the other extension traits,
+  because `end` is synchronous (like `Drop`). Each scope keeps its observers as `(id, Arc<dyn
+  ContextObserver>)`; `observe` returns a `#[must_use]` `Subscription` holding a weak scope reference
+  and the id, removing the entry on drop, with `detach()` for Go's habit of ignoring the `Disposable`.
+  Ending moved from `Scope` to `Context::end_with`, because observers receive `&Context` and only a
+  `Context` has the composer to build one for a child or parent. Go routes child events through
+  observers it installs on each child; the port calls the parent's observers directly from the child's
+  `end_with`, in Go's order (parent first, then the context's own). The Active → Ending and Ending →
+  Ended transitions happen with the observer list locked, and `observe` reads the state under the same
+  lock, so a concurrent observer is either notified or told at once, never missed. Observers are
+  snapshotted and called with no lock held, so they may observe, end or use contexts. Observers are
+  dropped with the rest of the scope on end, which also breaks the cycle of an observer holding its own
+  context. Go panics when observing a context that is not active; the port reports `AlreadyEnded`
+  instead (Go's own `Observe` has dead branches doing that).
+- **Verification:** `cargo fmt --all --check`, `cargo clippy --workspace --all-features --all-targets -D
+  warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features` and
+  `cargo doc --no-deps -p miruken` (no warnings) all pass; 11 new tests in `tests/context.rs`.
 
 ### Possible next steps
 
