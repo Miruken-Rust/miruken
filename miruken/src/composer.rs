@@ -13,11 +13,12 @@ use crate::layer::{self, Layer, LayerNode};
 use crate::maps::{Direction, Format, IntoFormat};
 use crate::upcast::Upcasts;
 use std::marker::PhantomData;
+use std::ops::ControlFlow;
 
 use crate::{
     BoxFuture, Callback, Creates, Describe, Error, FilterSpec, HandleResult, HandlerInstance,
     HandlerList, Instance, Interceptor, Key, Lifestyle, Maps, Policy, PolicyRef, Provides,
-    Semantics, Variance,
+    Semantics, Traversing, TraversingAxis, Variance,
 };
 
 /// Anything that can accept callbacks. Implement it directly for a hand-written
@@ -177,9 +178,12 @@ impl Composer {
             });
         }
         if self.layers.is_none() {
-            return self.handle_context(cb, greedy).await;
+            return self
+                .handle_context(cb, greedy, TraversingAxis::default())
+                .await;
         }
         let semantics = layer::semantics(self.layers.as_ref(), self.boundary.as_ref());
+        let axis = layer::axis(self.layers.as_ref(), self.boundary.as_ref());
         for constraint in layer::constraints(self.layers.as_ref(), self.boundary.as_ref()) {
             cb.push_constraint(constraint);
         }
@@ -191,6 +195,7 @@ impl Composer {
             self.layers.as_ref(),
             self.boundary.as_ref(),
             true,
+            axis,
             cb,
             greedy,
         )
@@ -225,8 +230,13 @@ impl Composer {
     }
 
     /// The part of [`handle`](Self::handle) below the layers: batch handlers, the
-    /// stash, the context and the registry.
-    pub(crate) async fn handle_context(&self, cb: &mut Callback<'_>, greedy: bool) -> HandleResult {
+    /// stash, the contexts on `axis` and the registry.
+    pub(crate) async fn handle_context(
+        &self,
+        cb: &mut Callback<'_>,
+        greedy: bool,
+        axis: TraversingAxis,
+    ) -> HandleResult {
         let mut result = HandleResult::NOT_HANDLED;
         let provides = cb.policy().is::<Provides>();
         // Batchers that are also handlers see callbacks first (Go's `batchHandler.Handle`).
@@ -240,39 +250,124 @@ impl Composer {
                 }
             }
         }
+        // Whether to offer the values stored in contexts.
+        let mut stored = provides;
         if provides {
-            result = match StashFrame::lookup(self.stash.as_deref(), cb.key()) {
-                // A stash value (Composer::stash) wins; a hidden one also hides the context.
+            match StashFrame::lookup(self.stash.as_deref(), cb.key()) {
+                // A stash value (Composer::stash) wins; a hidden one also hides the
+                // stored values.
                 Lookup::Found(instance) if cb.constraints().is_empty() => {
-                    HandleResult::from(cb.receive(crate::Outcome::Value(instance)))
+                    stored = false;
+                    result = HandleResult::from(cb.receive(crate::Outcome::Value(instance)));
+                    if result.is_handled() {
+                        if let Some(captive) = self.captive_stored(cb) {
+                            return captive;
+                        }
+                        if !greedy {
+                            return result;
+                        }
+                    }
                 }
-                Lookup::Hidden => HandleResult::NOT_HANDLED,
-                _ => self.scope.provide_stored(cb, greedy, &self.upcasts),
-            };
-            if result.is_handled() {
-                if let Some(captive) = self.captive_stored(cb) {
-                    return captive;
+                Lookup::Hidden => stored = false,
+                _ => {}
+            }
+        }
+        // Values stored in and handlers added to the contexts on the axis (Go's
+        // `Context.HandleAxis`). The default, self or ancestors, offers every stored
+        // value before any added handler.
+        let scopes = match self.axis_scopes(axis) {
+            Ok(scopes) => scopes,
+            Err(e) => return result.with_error(e),
+        };
+        let r = match scopes {
+            None => self.handle_ancestors(cb, greedy, stored).await,
+            Some(scopes) => {
+                let mut r = HandleResult::NOT_HANDLED;
+                for scope in scopes {
+                    if r.is_stop() || (r.is_handled() && !greedy) {
+                        break;
+                    }
+                    r = r.or(self.handle_scope(&scope, cb, greedy, stored).await);
                 }
-                if !greedy {
-                    return result;
-                }
+                r
+            }
+        };
+        if let Some(captive) = r.is_handled().then(|| self.captive(cb, provides)).flatten() {
+            return captive;
+        }
+        result = result.or(r);
+        if result.is_stop() || (result.is_handled() && !greedy) {
+            return result;
+        }
+        result.or(self.handler.dyn_handle(cb, greedy, self).await)
+    }
+
+    /// `Error::Captive` for a provided value that came from a context.
+    fn captive(&self, cb: &Callback<'_>, provides: bool) -> Option<HandleResult> {
+        if provides {
+            self.captive_stored(cb)
+        } else {
+            None
+        }
+    }
+
+    /// The scopes on `axis`, in order; `None` for the default axis (self or
+    /// ancestors), which keeps its own order.
+    fn axis_scopes(&self, axis: TraversingAxis) -> Result<Option<Vec<Arc<Scope>>>, Error> {
+        if axis == TraversingAxis::SelfOrAncestor {
+            return Ok(None);
+        }
+        let mut scopes = Vec::new();
+        crate::Context::from_composer(self.clone()).traverse(axis, |ctx| {
+            scopes.push(ctx.composer().scope().clone());
+            ControlFlow::Continue(())
+        })?;
+        Ok(Some(scopes))
+    }
+
+    /// Values stored in this context and its ancestors, then the handlers added to
+    /// them, nearest first.
+    async fn handle_ancestors(
+        &self,
+        cb: &mut Callback<'_>,
+        greedy: bool,
+        stored: bool,
+    ) -> HandleResult {
+        let mut result = HandleResult::NOT_HANDLED;
+        if stored {
+            result = self.scope.provide_stored(cb, greedy, &self.upcasts);
+            if result.is_handled() && !greedy {
+                return result;
             }
         }
         // Handlers added to this context or an ancestor (Go's `context.AddHandlers`).
         let added = self.scope.handlers();
         if !added.is_empty() {
-            let r = self.dispatch_instances(added.iter(), cb, greedy).await;
-            if provides && r.is_handled() {
-                if let Some(captive) = self.captive_stored(cb) {
-                    return captive;
-                }
-            }
-            result = result.or(r);
-            if result.is_stop() || (result.is_handled() && !greedy) {
+            result = result.or(self.dispatch_instances(added.iter(), cb, greedy).await);
+        }
+        result
+    }
+
+    /// Values stored in `scope` alone, then the handlers added to it.
+    async fn handle_scope(
+        &self,
+        scope: &Scope,
+        cb: &mut Callback<'_>,
+        greedy: bool,
+        stored: bool,
+    ) -> HandleResult {
+        let mut result = HandleResult::NOT_HANDLED;
+        if stored {
+            result = scope.provide_own(cb, greedy, &self.upcasts);
+            if result.is_handled() && !greedy {
                 return result;
             }
         }
-        result.or(self.handler.dyn_handle(cb, greedy, self).await)
+        let added = scope.own_handlers();
+        if !added.is_empty() {
+            result = result.or(self.dispatch_instances(added.iter(), cb, greedy).await);
+        }
+        result
     }
 
     /// Offers `cb` to handler instances in order, like the registry does.
@@ -337,6 +432,29 @@ impl Composer {
     #[must_use]
     pub fn with_handler_list(&self, list: HandlerList) -> Composer {
         self.with_layer(Layer::List(list))
+    }
+
+    /// A composer whose calls go to the contexts on `axis` (Go's `Axis(..)`): the
+    /// values stored in and the handlers added to each of them, in the axis's order,
+    /// then the registered handlers once. The default is
+    /// [`SelfOrAncestor`](TraversingAxis::SelfOrAncestor). Like semantics, the axis
+    /// applies to the calls made through this composer, not to the nested calls its
+    /// handlers make.
+    ///
+    /// ```
+    /// use miruken::{block_on, Setup, TraversingAxis};
+    ///
+    /// let root = Setup::new().build();
+    /// let child = root.child();
+    /// child.store(42_i32);
+    /// assert!(block_on(root.resolve::<i32>())?.is_none());
+    /// let found = block_on(root.axis(TraversingAxis::Descendant).resolve::<i32>())?;
+    /// assert_eq!(found.as_deref(), Some(&42));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn axis(&self, axis: TraversingAxis) -> Composer {
+        self.with_layer(Layer::Axis(axis))
     }
 
     /// A composer whose calls require `constraint` (Go's `WithConstraints` on a

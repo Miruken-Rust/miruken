@@ -18,7 +18,7 @@ use crate::composer::DynHandler;
 use crate::constraint::Constraint;
 use crate::{
     BoxFuture, Callback, Composer, Describe, Error, FilterSpec, HandleResult, Handler,
-    HandlerDescriptor, Instance, Key, Options, Outcome, Provides,
+    HandlerDescriptor, Instance, Key, Options, Outcome, Provides, TraversingAxis,
 };
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -373,6 +373,7 @@ pub struct Proceed<'a> {
     next: Option<&'a Arc<LayerNode>>,
     boundary: Option<&'a Arc<LayerNode>>,
     fresh: bool,
+    axis: TraversingAxis,
     greedy: bool,
 }
 
@@ -384,6 +385,7 @@ impl Proceed<'_> {
             self.next,
             self.boundary,
             self.fresh,
+            self.axis,
             cb,
             self.greedy,
         )
@@ -414,6 +416,8 @@ pub(crate) enum Layer {
     Intercept(Arc<dyn DynInterceptor>, bool),
     /// A constraint the calls require (Go's `WithConstraints`).
     Constraint(Arc<dyn Constraint>),
+    /// The contexts the calls go to (Go's `Axis`).
+    Axis(TraversingAxis),
 }
 
 /// One layer and the layers added before it.
@@ -448,6 +452,23 @@ pub(crate) fn semantics(
         }
     }
     semantics
+}
+
+/// The axis of the most recently added axis layer above `boundary` (the layers a
+/// nested call inherited), or the default.
+pub(crate) fn axis(
+    head: Option<&Arc<LayerNode>>,
+    boundary: Option<&Arc<LayerNode>>,
+) -> TraversingAxis {
+    for node in LayerNode::iter(head) {
+        if boundary.is_some_and(|b| Arc::ptr_eq(b, node)) {
+            break;
+        }
+        if let Layer::Axis(axis) = &node.layer {
+            return *axis;
+        }
+    }
+    TraversingAxis::default()
 }
 
 /// The constraints of the layers above `boundary`: the calls made through the
@@ -511,19 +532,20 @@ pub(crate) fn walk<'a>(
     node: Option<&'a Arc<LayerNode>>,
     boundary: Option<&'a Arc<LayerNode>>,
     fresh: bool,
+    axis: TraversingAxis,
     cb: &'a mut Callback<'_>,
     greedy: bool,
 ) -> BoxFuture<'a, HandleResult> {
     Box::pin(async move {
         let Some(node) = node else {
-            return composer.handle_context(cb, greedy).await;
+            return composer.handle_context(cb, greedy, axis).await;
         };
         let fresh = fresh && !boundary.is_some_and(|b| Arc::ptr_eq(b, node));
         let next = node.parent.as_ref();
         let result = match &node.layer {
             Layer::Value(key, instance) => {
                 if !cb.policy().is::<Provides>() || !cb.constraints().is_empty() {
-                    return walk(composer, next, boundary, fresh, cb, greedy).await;
+                    return walk(composer, next, boundary, fresh, axis, cb, greedy).await;
                 }
                 // The value, or the value upcast to a trait its type declares (Go's
                 // implied resolution).
@@ -535,7 +557,7 @@ pub(crate) fn walk<'a>(
                     None
                 };
                 let Some(value) = value else {
-                    return walk(composer, next, boundary, fresh, cb, greedy).await;
+                    return walk(composer, next, boundary, fresh, axis, cb, greedy).await;
                 };
                 if let Some(captive) = composer.captive_stored(cb) {
                     return captive;
@@ -561,18 +583,19 @@ pub(crate) fn walk<'a>(
                     None => result,
                 }
             }
-            Layer::Semantics(_) | Layer::Options(_) | Layer::Constraint(_) => {
-                return walk(composer, next, boundary, fresh, cb, greedy).await;
+            Layer::Semantics(_) | Layer::Options(_) | Layer::Constraint(_) | Layer::Axis(_) => {
+                return walk(composer, next, boundary, fresh, axis, cb, greedy).await;
             }
             Layer::Intercept(interceptor, reentrant) => {
                 if !fresh && !reentrant {
-                    return walk(composer, next, boundary, fresh, cb, greedy).await;
+                    return walk(composer, next, boundary, fresh, axis, cb, greedy).await;
                 }
                 let proceed = Proceed {
                     composer,
                     next,
                     boundary,
                     fresh,
+                    axis,
                     greedy,
                 };
                 return interceptor
@@ -583,6 +606,6 @@ pub(crate) fn walk<'a>(
         if result.is_stop() || (result.is_handled() && !greedy) {
             return result;
         }
-        result.or(walk(composer, next, boundary, fresh, cb, greedy).await)
+        result.or(walk(composer, next, boundary, fresh, axis, cb, greedy).await)
     })
 }

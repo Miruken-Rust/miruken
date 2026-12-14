@@ -148,10 +148,15 @@ fn setup() -> miruken::Context {
         .build()
 }
 
+/// Every test runs under a subscriber. `tracing` caches whether a callsite is
+/// enabled the first time it is hit: a test hitting the span's callsite with no
+/// subscriber, in parallel with one that sets its own, can cache it as disabled
+/// and leave the other test's events outside the span.
 #[test]
 fn smoke_handles_with_feature_installed() {
     let ctx = setup();
-    let reply: String = block_on(ctx.request(&Ship("crate"))).unwrap();
+    let (reply, _) = record(|| block_on(ctx.request::<String>(&Ship("crate"))));
+    let reply = reply.unwrap();
     assert_eq!(reply, "shipped crate");
 }
 

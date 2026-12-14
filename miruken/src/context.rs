@@ -373,6 +373,11 @@ impl Scope {
         all
     }
 
+    /// Handlers added to this scope alone, in the order they were added.
+    pub(crate) fn own_handlers(&self) -> Vec<HandlerInstance> {
+        self.handlers.handlers()
+    }
+
     /// Offers values stored in this scope and its ancestors (nearest first): those
     /// stored under the callback's key, and those whose type declares an
     /// [`Upcast`](crate::Upcast) to it (Go's implied resolution), upcast.
@@ -383,32 +388,48 @@ impl Scope {
         upcasts: &Upcasts,
     ) -> HandleResult {
         let mut result = HandleResult::NOT_HANDLED;
+        let mut scope = Some(self);
+        while let Some(s) = scope {
+            if result.is_handled() && !greedy {
+                break;
+            }
+            result = result.or(s.provide_own(cb, greedy, upcasts));
+            scope = s.parent.as_deref();
+        }
+        result
+    }
+
+    /// Like [`provide_stored`](Self::provide_stored) for the values stored in this
+    /// scope alone.
+    pub(crate) fn provide_own(
+        &self,
+        cb: &mut Callback<'_>,
+        greedy: bool,
+        upcasts: &Upcasts,
+    ) -> HandleResult {
+        let mut result = HandleResult::NOT_HANDLED;
         if !cb.constraints().is_empty() {
             return result;
         }
-        let mut scope = Some(self);
-        while let Some(s) = scope {
-            let matches: Vec<Instance> = lock(&s.values)
-                .iter()
-                .filter_map(|(key, i)| {
-                    if key == cb.key() {
-                        Some(i.clone())
-                    } else if upcasts.is_assignable(key, cb.key()) {
-                        upcasts.cast_instance(i, cb.key())
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            for instance in matches {
-                if result.is_handled() && !greedy {
-                    return result;
+        let matches: Vec<Instance> = lock(&self.values)
+            .iter()
+            .filter_map(|(key, i)| {
+                if key == cb.key() {
+                    Some(i.clone())
+                } else if upcasts.is_assignable(key, cb.key()) {
+                    upcasts.cast_instance(i, cb.key())
+                } else {
+                    None
                 }
-                if cb.receive(Outcome::Value(instance)) {
-                    result = result.or(HandleResult::HANDLED);
-                }
+            })
+            .collect();
+        for instance in matches {
+            if result.is_handled() && !greedy {
+                break;
             }
-            scope = s.parent.as_deref();
+            if cb.receive(Outcome::Value(instance)) {
+                result = result.or(HandleResult::HANDLED);
+            }
         }
         result
     }
@@ -515,6 +536,18 @@ impl Context {
         Context {
             composer: self.composer.with_scope(scope),
         }
+    }
+
+    /// Offers `cb` to the contexts on `axis`, then the registered handlers (Go's
+    /// `Context.HandleAxis`); the same as `self.axis(axis).handle(cb, greedy)`.
+    /// See [`Composer::axis`].
+    pub async fn handle_axis(
+        &self,
+        axis: crate::TraversingAxis,
+        cb: &mut Callback<'_>,
+        greedy: bool,
+    ) -> HandleResult {
+        self.composer.axis(axis).handle(cb, greedy).await
     }
 
     /// Makes `value` resolvable (as `T`) from this context and its descendants

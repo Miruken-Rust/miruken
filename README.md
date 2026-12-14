@@ -55,7 +55,7 @@ assert_eq!(reply, "Hello World");
 | Variance (Go's assignability), declared once: `&dyn Trait` handlers receive declared messages, providers and stored or layered values answer for declared traits | Done |
 | Async (runtime-agnostic, `async fn` everywhere) | Done |
 | Lifestyles: transient, `single`, `scoped`, `rooted`; child contexts, handlers added to a context | Done |
-| Graph traversal (Go's `Traversing`): 13 axes, pre-, post-, level- and reverse-level-order walks with early stop and cycle detection; contexts are traversing | Done |
+| Graph traversal (Go's `Traversing`): 13 axes, pre-, post-, level- and reverse-level-order walks with early stop and cycle detection; contexts are traversing; dispatch along an axis (`ctx.axis(..)`, `handle_axis`) | Done |
 | Per-call builders (Go's `BuildUp`): `with`, `with_handler(s)`, mutable handler lists, call semantics (`broadcast`, `best_effort`, `notify`), options (`#[derive(Options)]`, `with_options`, `FromOptions`), per-call filters and interceptors | Done |
 | Open providers (`#[provides(any)]`) | Done |
 | Custom policies; built-in `Maps` (formats with direction, params and rules; `map_into`, `map_all`) and `Creates` (by type or string keys); greedy `request_all` | Done (pattern formats: `regex` feature) |
@@ -74,7 +74,7 @@ assert_eq!(reply, "Hello World");
 | `security/jwt` and `security/jwt/jwks`: JWT login module, JWKS documents over http(s) | Done (`jwt`, `jwks` features) |
 | `api/http` (`miruken-http` crate): server `/process` and `/publish` with mapped error status codes; client router for `http(s)` routes with policies; request-scoped contexts; Basic/Bearer authentication and 401/403 for access denied; OpenAPI 3.1 document and Swagger UI | Done (`security`, `openapi` features) |
 
-There are 619 integration tests: 533 in `miruken` (396 with the default features; one of them runs the compile-fail cases) and 86 in `miruken-http` (53 without its `security` and `openapi` features). There are 49 doctests: 42 in `miruken` (25 with the default features; 3 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 643 integration tests: 557 in `miruken` (420 with the default features; one of them runs the compile-fail cases) and 86 in `miruken-http` (53 without its `security` and `openapi` features). There are 50 doctests: 43 in `miruken` (26 with the default features; 3 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -673,6 +673,21 @@ ctx.with(TenantId(7))                                // a value for this call (G
   `Provides` included, before any layer below it: call `proceed.proceed(cb).await` to go on, or return a
   `HandleResult` to short-circuit. `ctx.intercept(i)` skips the nested calls made while handling (Go's
   `Composition`); `ctx.reentrant(i)` sees them too (Go's `Reentrant`).
+- **Axis** (Go's `Axis(..)` and `SelfAxis`, `ChildAxis`, ..). By default a call sees the values stored in
+  and the handlers added to its context and its ancestors. `ctx.axis(TraversingAxis::X)` sends it to the
+  contexts on another axis instead (see Traversal above), each context's own stored values and added
+  handlers in the axis's order, and then to the registered handlers once. A non-greedy call stops at the
+  first context that handles it; a greedy one (`command_all`, `resolve_all`, `broadcast()`) visits them
+  all. `ctx.handle_axis(axis, &mut cb, greedy)` is Go's `Context.HandleAxis`. As with semantics, the
+  most recently added axis wins, and the nested calls handlers make go to self and ancestors again:
+
+  ```rust
+  use miruken::TraversingAxis;
+
+  // Notify every open request context below the root.
+  root.axis(TraversingAxis::SelfOrDescendant).notify().command(&ConfigChanged).await?;
+  let all: Vec<Arc<Session>> = root.axis(TraversingAxis::Child).resolve_all().await?;
+  ```
 
 ### Open providers
 
@@ -1335,6 +1350,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `Context.End(reason any)`, `Unwind(reason)`, `Children()` | `end_with(EndReason)`, `unwind()` (always `Unwound`), `children()` | a reason is an enum with a `Custom` case; children are held weakly, so a dropped child leaves the list (Go keeps them until they end); `NewChild` on an ended context starts the child ended instead of panicking |
 | `Context.Observe(observer) Disposable`, `EndingObserver` and the other observer interfaces | `observe(impl ContextObserver) -> Subscription` (drop to unsubscribe), one trait with four default-empty methods, and `on_ending(|ctx, r| ..)` and friends for closures | Go panics when observing a context that is not active; the port tells the observer `AlreadyEnded` at once. Observers are released when the context ends |
 | `Traversing`, `TraverseAxis(node, axis, visitor)`, `TraversePreOrder` and friends, `TraversalVisitor` returning `(stop, err)`, `TraversalCircularityError` | trait `Traversing` with `parent`/`children` and provided `traverse(axis, ..)`, `traverse_pre_order` and friends; the visitor returns `ControlFlow<()>`; `Error::TraversalCycle { node }` with the node's `Debug` text; `TraverseSelf` is `TraversingAxis::Itself` | `Self` is a keyword; a visitor can't fail (it can capture an error and break). Go ignores `stop` in some walks (children, ancestors, the sibling axes' ancestors) and in pre-order only prunes the stopped node's subtree; in the port `Break` always ends the whole walk. A node needs `Clone + Eq + Hash + Debug` for the cycle check |
+| `miruken.Axis(axis)`, `SelfAxis` .. `SelfSiblingOrAncestorAxis`, `Context.HandleAxis`, `Publish` (descendant axis + notify), `context.PublishFromRoot` | `ctx.axis(TraversingAxis::X)`, `ctx.handle_axis(axis, cb, greedy)`; no `Publish` builder or `PublishFromRoot`: write `ctx.root().axis(TraversingAxis::SelfOrDescendant).notify()` | one builder takes the axis instead of 13 variables. Go's `SelfOrDescendantReverseAxis` is built with the non-reverse axis (a slip); the port's is reversed. In Go a context's handlers include the registered ones, so a non-default axis offers a call to them along with the root; the port consults the registry once, after the contexts on the axis, so `Itself` on a child still reaches the registered handlers. `api::publish` keeps the default axis |
 | `context.AddHandlers(handlers...)`, `InsertHandlers`, `RemoveHandlers` | `ctx.add_handler(h)` / `add_shared_handler(arc)`, `insert_handler(i, h)`, `remove_handler::<T>()`, `handlers()` | removal matches the type, not an instance |
 | `miruken.BuildUp(h, builders...)`, `ComposeBuilders`, `PipeBuilders` | builder methods on `Composer` that return a composer with one more layer: `ctx.with(v).best_effort()` | chaining composes; no handler decoration |
 | `With(values...)`, `AddHandlers(h, handlers...)` per call | `ctx.with(v)` / `with_shared(arc)`, `with_handler(h)` / `with_handlers([HandlerInstance, ..])` | |
@@ -1497,6 +1513,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `tests/async.rs` (7) | async methods everywhere, `Send` futures, async filters, `Lazy`, `single` across 8 threads, cancelled construction |
 | `tests/scoped.rs` (15) | per-context instances, stored values, per-request data, captive dependencies, `end()`/drop, `Context` injection, the `rooted` lifestyle (by hand and with the macro, release with the root, captive), handlers added to a context (visibility, providers, nearest first, captive, release) |
 | `tests/context.rs` (30) | port of Go's context test (InitiallyActive, GetSelf through injection, RootNoParent, GetRootContext, GetParentContext, NoChildrenByDefault, ChildrenAvailable, Handlers, End, EndChild, EndWhenDisposed, Unwind, UnwindRoot, Store, Observe: StateEnding, StateEnded, ChildContextEnding, ChildContextEnded); dropped and ended children leave the list, the first end reason is kept, custom reasons, a child of an ended context, release after the children end, an unwound context stays usable; observer event order across three levels, unsubscribing by drop, observing an ending or ended context, ending from an observer, observers released (breaking a cycle) and callbacks handled while ending |
+| `tests/axis.rs` (24) | port of Go's context `Traverse` cases (AncestorsByDefault, Self, Root, Children, Siblings, ChildrenOrSelf, SiblingsOrSelf, Ancestors, AncestorsOrSelf, Descendants, DescendantsReverse, DescendantsOrSelf, DescendantsOrSelfReverse, DescendantsOrSELF, AncestorsSIBLINGSorSelf, ANCESTORSSiblingsOrSelf); handlers added to the contexts on each of the 13 axes in order, a non-greedy call stopping at the first, nothing on the axis, the registry consulted once, greedy resolution across contexts, `handle_axis`, the latest axis winning, nested calls back on the default axis |
 | `tests/graph.rs` (21) | port of Go's graph test (PreOrder, PostOrder, LevelOrder, ReverseLevelOrder; TraverseSelf, Root, Children, Siblings, ChildrenAndSelf, SiblingAndSelf, Ancestors, AncestorsAndSelf, Descendants, DescendantsReverse, DescendantsAndSelf, DescendantsAndSelfReverse, AncestorSiblingAndSelf) in exact order; a parentless node, `Break` ending every kind of walk, cycles detected by every walk, and `Context` as a traversing tree |
 | `tests/open.rs` (8) | open providers: keys, combining, per-key `single`/`scoped`, many trait objects, type check, recursion, real cycles |
 | `tests/policies.rs` (7) | `Maps` (types and formats), `Creates`, custom contravariant/covariant policies, isolation, variance misuse |
@@ -1639,7 +1656,10 @@ detail in the source before relying on it for something subtle.
      context's **stored values** (`Context::store`), rejecting them with `Error::Captive` if a `single` is
      being built;
    - then the **handlers added to the context** and its ancestors (`Context::add_handler`), nearest first
-     (values they provide are captive for a `single` too);
+     (values they provide are captive for a `single` too). With an **axis** layer (`Composer::axis`, read
+     like semantics: only above the boundary) other than the default `SelfOrAncestor`, the stored values
+     and added handlers come instead from the contexts on that axis, one context at a time
+     (`Scope::provide_own`, `Scope::own_handlers`), in the axis's order;
    - then calls the registry.
 2. **`Registry::handle`** (`setup.rs`) visits the registered entries **in registration order**: instances
    (`Setup::instance`/`shared`), types (`Setup::handler`) and raw `Handler`s (`Setup::raw`). It stops at the
@@ -3206,6 +3226,30 @@ reader).
 - **Verification:** `cargo fmt --all --check`, `cargo clippy --workspace --all-features --all-targets -D
   warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features` and
   `cargo doc --no-deps -p miruken` (no warnings) all pass; 21 new tests in `tests/graph.rs`.
+
+### 48. X4: dispatch along an axis
+
+- **Request.** TASKS.md X4: Go's `Context.HandleAxis` and the `Axis(..)` builder, sending a callback to
+  the handlers and stored values of the contexts on an axis rather than only self and ancestors.
+- **Decisions.** The axis is a layer (`Layer::Axis`), added with `Composer::axis(TraversingAxis)`. It is
+  read like semantics, only from the layers above the boundary, so the nested calls handlers make go
+  back to self and ancestors, as Go's `axisScope` hands handlers a `Composition` that skips the axis; the
+  most recently added axis wins. `layer::walk` and `Proceed` carry the axis down to `handle_context`,
+  which now takes it. Scope dispatch is split: `Scope::provide_own` and `own_handlers` cover one scope,
+  and `provide_stored` loops over `provide_own`. The default axis keeps the old path and order (every
+  stored value of self and ancestors, then every added handler); any other axis collects the scopes
+  with `Context::traverse` and offers each its own values, then its own handlers, stopping by the usual
+  rule. Batch handlers and the stash still come first and the registry once at the end, as the task
+  specified. Go's registry lives in the root context's handlers, so it differs there: `Itself` on a child
+  still reaches the registered handlers. `Context::handle_axis` is `self.axis(axis).handle(..)`. Go's
+  `Publish` builder and `PublishFromRoot` are not ported (one line with `axis` and `notify`).
+- **Problems.** A stash `Hidden` or `Found` hides only the stored values, not the added handlers or the
+  registry; the first draft of the split returned straight to the registry and had to be corrected.
+  `Recorder` in the tests needed `#[handler(no_constructor)]`.
+- **Verification:** `cargo fmt --all --check`, `cargo clippy --workspace --all-features --all-targets -D
+  warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features` and
+  `cargo doc --no-deps -p miruken` (no warnings) all pass; 24 new tests in `tests/axis.rs` and a doctest
+  on `Composer::axis`.
 
 ### Possible next steps
 
