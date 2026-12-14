@@ -21,6 +21,9 @@ pub enum Error {
         /// The dependency is a stored context value rather than a scoped instance.
         stored: bool,
     },
+    /// A graph walk reached a node twice (Go's `TraversalCircularityError`); `node`
+    /// is the node's `Debug` text.
+    TraversalCycle { node: String },
     /// The context has ended; it no longer handles callbacks.
     ContextEnded { callback: String },
     /// A value had a different type than required, e.g. a response or a provided
@@ -124,6 +127,7 @@ impl fmt::Display for Error {
                 write!(f, "unable to resolve {dependency}: {reason}")
             }
             Error::Cycle { path } => write!(f, "dependency cycle: {}", path.join(" -> ")),
+            Error::TraversalCycle { node } => write!(f, "circularity detected for node {node}"),
             Error::Captive {
                 dependency,
                 single,

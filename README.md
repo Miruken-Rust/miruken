@@ -55,6 +55,7 @@ assert_eq!(reply, "Hello World");
 | Variance (Go's assignability), declared once: `&dyn Trait` handlers receive declared messages, providers and stored or layered values answer for declared traits | Done |
 | Async (runtime-agnostic, `async fn` everywhere) | Done |
 | Lifestyles: transient, `single`, `scoped`, `rooted`; child contexts, handlers added to a context | Done |
+| Graph traversal (Go's `Traversing`): 13 axes, pre-, post-, level- and reverse-level-order walks with early stop and cycle detection; contexts are traversing | Done |
 | Per-call builders (Go's `BuildUp`): `with`, `with_handler(s)`, mutable handler lists, call semantics (`broadcast`, `best_effort`, `notify`), options (`#[derive(Options)]`, `with_options`, `FromOptions`), per-call filters and interceptors | Done |
 | Open providers (`#[provides(any)]`) | Done |
 | Custom policies; built-in `Maps` (formats with direction, params and rules; `map_into`, `map_all`) and `Creates` (by type or string keys); greedy `request_all` | Done (pattern formats: `regex` feature) |
@@ -73,7 +74,7 @@ assert_eq!(reply, "Hello World");
 | `security/jwt` and `security/jwt/jwks`: JWT login module, JWKS documents over http(s) | Done (`jwt`, `jwks` features) |
 | `api/http` (`miruken-http` crate): server `/process` and `/publish` with mapped error status codes; client router for `http(s)` routes with policies; request-scoped contexts; Basic/Bearer authentication and 401/403 for access denied; OpenAPI 3.1 document and Swagger UI | Done (`security`, `openapi` features) |
 
-There are 598 integration tests: 512 in `miruken` (375 with the default features; one of them runs the compile-fail cases) and 86 in `miruken-http` (53 without its `security` and `openapi` features). There are 49 doctests: 42 in `miruken` (25 with the default features; 3 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 619 integration tests: 533 in `miruken` (396 with the default features; one of them runs the compile-fail cases) and 86 in `miruken-http` (53 without its `security` and `openapi` features). There are 49 doctests: 42 in `miruken` (25 with the default features; 3 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -94,6 +95,7 @@ miruken-rs/
 │   │   ├── dependency.rs   Dependency, DepSpec, Resolver, Lazy
 │   │   ├── filter.rs       Filter, Next, HandleContext, FilterSpec
 │   │   ├── context.rs      Context (scopes, child contexts, stored values, observers)
+│   │   ├── graph.rs        Traversing, TraversingAxis (graph walks)
 │   │   ├── setup.rs        Setup builder, Registry
 │   │   ├── effect.rs       Effect, Effects<T>, Cascade
 │   │   ├── batch.rs        Composer::batch, Batcher, Deferred/Fulfill
@@ -593,6 +595,26 @@ request.end();                                     // or drop it: releases scope
   let request = root.child();
   request.on_ended(|_, reason| println!("request ended: {reason:?}")).detach();
   let _watch = root.on_child_ended(|child, _| println!("child ended: {child:?}"));
+  ```
+- **Traversal** (Go's `Traversing`). A type with a `parent()` and `children()` implements
+  `Traversing` (it must also be `Clone + Eq + Hash + Debug`, equality meaning *the same node*) and gets
+  `traverse(axis, visitor)` and `traverse_pre_order`, `traverse_post_order`, `traverse_level_order` and
+  `traverse_reverse_level_order`. `TraversingAxis` has Go's 13 axes: `Itself` (Go's `TraverseSelf`),
+  `Root`, `Child`, `Sibling`, `Ancestor`, `Descendant`, `DescendantReverse` and the `SelfOr..` forms,
+  plus `SelfSiblingOrAncestor`; the default is `SelfOrAncestor`. The visitor is `FnMut(&T) ->
+  ControlFlow<()>`: `Break` ends the whole walk, which still returns `Ok(())`. Reaching a node twice
+  fails with `Error::TraversalCycle`. `Context` implements it (its live children), with the
+  `Traversing` trait in scope:
+
+  ```rust
+  use std::ops::ControlFlow;
+  use miruken::{Traversing, TraversingAxis};
+
+  let mut contexts = Vec::new();
+  root.traverse(TraversingAxis::SelfOrDescendant, |ctx| {
+      contexts.push(ctx.clone());
+      ControlFlow::Continue(())
+  })?;
   ```
 
 ### Per-call builders
@@ -1312,6 +1334,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | govalidator / play-validator adapters | `validates::validator` and `validates::garde` adapters (features), registered per type | Rust's validation crates are `validator` and `garde`; traits can't be detected at runtime |
 | `Context.End(reason any)`, `Unwind(reason)`, `Children()` | `end_with(EndReason)`, `unwind()` (always `Unwound`), `children()` | a reason is an enum with a `Custom` case; children are held weakly, so a dropped child leaves the list (Go keeps them until they end); `NewChild` on an ended context starts the child ended instead of panicking |
 | `Context.Observe(observer) Disposable`, `EndingObserver` and the other observer interfaces | `observe(impl ContextObserver) -> Subscription` (drop to unsubscribe), one trait with four default-empty methods, and `on_ending(|ctx, r| ..)` and friends for closures | Go panics when observing a context that is not active; the port tells the observer `AlreadyEnded` at once. Observers are released when the context ends |
+| `Traversing`, `TraverseAxis(node, axis, visitor)`, `TraversePreOrder` and friends, `TraversalVisitor` returning `(stop, err)`, `TraversalCircularityError` | trait `Traversing` with `parent`/`children` and provided `traverse(axis, ..)`, `traverse_pre_order` and friends; the visitor returns `ControlFlow<()>`; `Error::TraversalCycle { node }` with the node's `Debug` text; `TraverseSelf` is `TraversingAxis::Itself` | `Self` is a keyword; a visitor can't fail (it can capture an error and break). Go ignores `stop` in some walks (children, ancestors, the sibling axes' ancestors) and in pre-order only prunes the stopped node's subtree; in the port `Break` always ends the whole walk. A node needs `Clone + Eq + Hash + Debug` for the cycle check |
 | `context.AddHandlers(handlers...)`, `InsertHandlers`, `RemoveHandlers` | `ctx.add_handler(h)` / `add_shared_handler(arc)`, `insert_handler(i, h)`, `remove_handler::<T>()`, `handlers()` | removal matches the type, not an instance |
 | `miruken.BuildUp(h, builders...)`, `ComposeBuilders`, `PipeBuilders` | builder methods on `Composer` that return a composer with one more layer: `ctx.with(v).best_effort()` | chaining composes; no handler decoration |
 | `With(values...)`, `AddHandlers(h, handlers...)` per call | `ctx.with(v)` / `with_shared(arc)`, `with_handler(h)` / `with_handlers([HandlerInstance, ..])` | |
@@ -1474,6 +1497,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `tests/async.rs` (7) | async methods everywhere, `Send` futures, async filters, `Lazy`, `single` across 8 threads, cancelled construction |
 | `tests/scoped.rs` (15) | per-context instances, stored values, per-request data, captive dependencies, `end()`/drop, `Context` injection, the `rooted` lifestyle (by hand and with the macro, release with the root, captive), handlers added to a context (visibility, providers, nearest first, captive, release) |
 | `tests/context.rs` (30) | port of Go's context test (InitiallyActive, GetSelf through injection, RootNoParent, GetRootContext, GetParentContext, NoChildrenByDefault, ChildrenAvailable, Handlers, End, EndChild, EndWhenDisposed, Unwind, UnwindRoot, Store, Observe: StateEnding, StateEnded, ChildContextEnding, ChildContextEnded); dropped and ended children leave the list, the first end reason is kept, custom reasons, a child of an ended context, release after the children end, an unwound context stays usable; observer event order across three levels, unsubscribing by drop, observing an ending or ended context, ending from an observer, observers released (breaking a cycle) and callbacks handled while ending |
+| `tests/graph.rs` (21) | port of Go's graph test (PreOrder, PostOrder, LevelOrder, ReverseLevelOrder; TraverseSelf, Root, Children, Siblings, ChildrenAndSelf, SiblingAndSelf, Ancestors, AncestorsAndSelf, Descendants, DescendantsReverse, DescendantsAndSelf, DescendantsAndSelfReverse, AncestorSiblingAndSelf) in exact order; a parentless node, `Break` ending every kind of walk, cycles detected by every walk, and `Context` as a traversing tree |
 | `tests/open.rs` (8) | open providers: keys, combining, per-key `single`/`scoped`, many trait objects, type check, recursion, real cycles |
 | `tests/policies.rs` (7) | `Maps` (types and formats), `Creates`, custom contravariant/covariant policies, isolation, variance misuse |
 | `tests/maps.rs` (19) | port of Go's maps test: `It` (Out, Into in place, IntoPtr as a returned value replacing the target, Open with an `Instance` result, ToMap, FromMap, Format with `to`/`from` and `map_into` under a `Format` constraint, All, Invalid as invalid formats), `Format` (StartsWith, EndsWith, Pattern with the `regex` feature); direction, formats vs plain maps, params, `*` on bindings and calls, parsing, `map_into` with nothing to map, `Format::to` panicking |
@@ -3160,6 +3184,28 @@ reader).
 - **Verification:** `cargo fmt --all --check`, `cargo clippy --workspace --all-features --all-targets -D
   warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features` and
   `cargo doc --no-deps -p miruken` (no warnings) all pass; 11 new tests in `tests/context.rs`.
+
+### 47. X3: graph traversal
+
+- **Request.** TASKS.md X3: Go's `Traversing`, `TraversingAxis`, the four orders, the visitor that can
+  stop early and `TraversalCircularityError`.
+- **Decisions.** A new `graph` module. `Traversing` has `parent() -> Option<Self>` and `children() ->
+  Vec<Self>`; every walk is a provided method, so Go's free `TraverseAxis` and `Traverse*Order`
+  functions become `node.traverse(axis, ..)` and `node.traverse_pre_order(..)`. The trait requires
+  `Clone + Eq + Hash + Debug`: the cycle check keeps visited nodes in a `HashSet`, the sibling axes skip
+  the node by `==`, and the error carries the culprit's `Debug` text (`Error::TraversalCycle { node }`),
+  since a generic node can't live in the error enum. The visitor is `FnMut(&T) -> ControlFlow<()>`, as
+  the task specified; walks return `Result<(), Error>`. Internally the visitor is passed as `&mut dyn
+  FnMut`, so the recursive pre- and post-order walks instantiate once. `Break` ends the whole walk in
+  every case; Go ignores `stop` in several walks and in pre-order only prunes a subtree, which looks
+  accidental. `TraverseSelf` is `TraversingAxis::Itself` because `Self` is a keyword; the enum is
+  `#[non_exhaustive]` and defaults to `SelfOrAncestor`, ready for X4. `Context` gets `Hash` (by scope
+  pointer, matching its `==`) and implements `Traversing` over its live children.
+- **Problems.** The test tree holds parents weakly, and `let (_, .., x) = ..` drops the unbound nodes
+  at once, so the first run walked trees missing their roots; the tests bind them by name.
+- **Verification:** `cargo fmt --all --check`, `cargo clippy --workspace --all-features --all-targets -D
+  warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features` and
+  `cargo doc --no-deps -p miruken` (no warnings) all pass; 21 new tests in `tests/graph.rs`.
 
 ### Possible next steps
 

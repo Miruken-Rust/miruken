@@ -764,6 +764,23 @@ impl PartialEq for Context {
 
 impl Eq for Context {}
 
+impl std::hash::Hash for Context {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(self.composer.scope()).hash(state);
+    }
+}
+
+/// Walks the context tree; [`children`](Context::children) are the live ones.
+impl crate::Traversing for Context {
+    fn parent(&self) -> Option<Self> {
+        Context::parent(self)
+    }
+
+    fn children(&self) -> Vec<Self> {
+        Context::children(self)
+    }
+}
+
 impl fmt::Debug for Context {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut depth = 0;
