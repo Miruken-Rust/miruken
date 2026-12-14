@@ -5,6 +5,7 @@ use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
+use crate::contextual::{ContextualHook, ContextualObserver, DynContextual};
 use crate::rt::InstanceCell;
 use crate::upcast::Upcasts;
 use crate::{
@@ -194,42 +195,40 @@ impl Event {
 
 type Observers = Vec<(u64, Arc<dyn ContextObserver>)>;
 
-/// Keeps an observer registered with [`Context::observe`]: dropping it (or calling
+/// Keeps an observer registered with [`Context::observe`] (or
+/// [`ContextualBase::observe`](crate::ContextualBase::observe)): dropping it (or calling
 /// [`unsubscribe`](Subscription::unsubscribe)) removes the observer (Go returns a
 /// `Disposable`). [`detach`](Subscription::detach) keeps the observer for the life
-/// of the context instead.
+/// of what it observes instead.
 #[must_use = "dropping a Subscription unsubscribes the observer; call detach() to keep it"]
 pub struct Subscription {
-    scope: Option<Weak<Scope>>,
-    id: u64,
+    unsubscribe: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 impl Subscription {
-    fn inert() -> Self {
-        Subscription { scope: None, id: 0 }
+    pub(crate) fn inert() -> Self {
+        Subscription { unsubscribe: None }
+    }
+
+    pub(crate) fn new(unsubscribe: impl FnOnce() + Send + Sync + 'static) -> Self {
+        Subscription {
+            unsubscribe: Some(Box::new(unsubscribe)),
+        }
     }
 
     /// Removes the observer now; same as dropping the subscription.
     pub fn unsubscribe(self) {}
 
-    /// Keeps the observer until the context ends, without holding the subscription.
+    /// Keeps the observer, without holding the subscription.
     pub fn detach(mut self) {
-        self.scope = None;
+        self.unsubscribe = None;
     }
 }
 
 impl Drop for Subscription {
     fn drop(&mut self) {
-        if let Some(scope) = self.scope.take().and_then(|s| s.upgrade()) {
-            let removed = {
-                let mut observers = lock(&scope.observers);
-                observers
-                    .iter()
-                    .position(|(id, _)| *id == self.id)
-                    .map(|i| observers.remove(i))
-            };
-            // Drop the observer outside the lock: its Drop may use the context.
-            drop(removed);
+        if let Some(unsubscribe) = self.unsubscribe.take() {
+            unsubscribe();
         }
     }
 }
@@ -237,8 +236,106 @@ impl Drop for Subscription {
 impl fmt::Debug for Subscription {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Subscription")
-            .field("active", &self.scope.is_some())
+            .field("active", &self.unsubscribe.is_some())
             .finish()
+    }
+}
+
+/// Removes observer `id` from `observers` (dropping it outside the lock: its Drop may
+/// use what it observed).
+pub(crate) fn remove_observer<O: ?Sized>(observers: &Mutex<Vec<(u64, Arc<O>)>>, id: u64) {
+    let removed = {
+        let mut observers = lock(observers);
+        observers
+            .iter()
+            .position(|(i, _)| *i == id)
+            .map(|i| observers.remove(i))
+    };
+    drop(removed);
+}
+
+/// Something released deterministically (Go's `miruken.Disposable`).
+///
+/// A `scoped` or `rooted` instance declared with `#[handler(scoped, disposable)]` (or
+/// [`Binding::disposable`](crate::Binding::disposable)) is disposed when its context
+/// ends, in reverse creation order, so an instance is disposed before the ones it was
+/// built from. `dispose` runs synchronously inside [`Context::end_with`], once.
+pub trait Disposable: Send + Sync {
+    /// Releases what the value holds.
+    fn dispose(&self);
+}
+
+/// An instance cached by a scoped binding that needs work when its context ends:
+/// disposal and, for a [`Contextual`](crate::Contextual), its context cleared.
+pub(crate) struct Managed {
+    id: u64,
+    cell: (usize, Key),
+    instance: Instance,
+    dispose: Option<fn(&Instance)>,
+    contextual: Option<(Box<dyn DynContextual>, Subscription)>,
+}
+
+impl Managed {
+    /// Go's order: stop watching the contextual, dispose, clear its context.
+    fn release(self) {
+        let Managed {
+            instance,
+            dispose,
+            contextual,
+            ..
+        } = self;
+        let contextual = contextual.map(|(c, subscription)| {
+            drop(subscription);
+            c
+        });
+        if let Some(dispose) = dispose {
+            dispose(&instance);
+        }
+        if let Some(contextual) = contextual {
+            contextual.set_context(None);
+        }
+    }
+}
+
+/// Watches a managed [`Contextual`](crate::Contextual): clearing its context releases
+/// it from the scope, moving it to another context is a programming error.
+struct Manager {
+    scope: Weak<Scope>,
+    id: u64,
+}
+
+impl ContextualObserver for Manager {
+    fn changing(
+        &self,
+        _: &(dyn Any + Send + Sync),
+        old: Option<&Context>,
+        new: &mut Option<Context>,
+    ) {
+        if old == new.as_ref() {
+            return;
+        }
+        assert!(new.is_none(), "managed instances cannot change context");
+        if let Some(scope) = self.scope.upgrade() {
+            let managed = {
+                let mut managed = lock(&scope.managed);
+                managed
+                    .iter()
+                    .position(|m| m.id == self.id)
+                    .map(|i| managed.remove(i))
+            };
+            if let Some(managed) = managed {
+                let cell = lock(&scope.cache).remove(&managed.cell);
+                drop(cell);
+                let Managed {
+                    instance, dispose, ..
+                } = managed;
+                // The subscription (and so this observer) goes with `managed`; the
+                // context is being cleared by the caller.
+                if let Some(dispose) = dispose {
+                    dispose(&instance);
+                }
+            }
+        }
     }
 }
 
@@ -259,6 +356,8 @@ pub(crate) struct Scope {
     reason: Mutex<Option<EndReason>>,
     observers: Mutex<Observers>,
     next_observer: AtomicU64,
+    /// Cached instances to dispose or detach when the scope ends, in creation order.
+    managed: Mutex<Vec<Managed>>,
 }
 
 impl Scope {
@@ -273,6 +372,7 @@ impl Scope {
             reason: Mutex::new(None),
             observers: Mutex::new(Vec::new()),
             next_observer: AtomicU64::new(1),
+            managed: Mutex::new(Vec::new()),
         })
     }
 
@@ -292,6 +392,7 @@ impl Scope {
             reason: Mutex::new(ended.then_some(EndReason::AlreadyEnded)),
             observers: Mutex::new(Vec::new()),
             next_observer: AtomicU64::new(1),
+            managed: Mutex::new(Vec::new()),
         });
         if !ended {
             let mut children = lock(&self.children);
@@ -441,8 +542,45 @@ impl Scope {
             .collect()
     }
 
+    /// Takes charge of `instance`, just cached under `cell` by a scoped binding with
+    /// `hooks`: a [`Contextual`](crate::Contextual) gets `ctx` (this scope's context)
+    /// and is watched; both kinds are released when the scope ends.
+    pub(crate) fn manage(
+        self: &Arc<Self>,
+        ctx: &Context,
+        cell: (usize, Key),
+        instance: &Instance,
+        hooks: ScopedHooks,
+    ) {
+        let id = self.next_observer.fetch_add(1, Ordering::Relaxed);
+        let contextual = hooks.contextual.and_then(|hook| hook(instance)).map(|c| {
+            c.set_context(Some(ctx));
+            let subscription = c.base().observe(Manager {
+                scope: Arc::downgrade(self),
+                id,
+            });
+            (c, subscription)
+        });
+        lock(&self.managed).push(Managed {
+            id,
+            cell,
+            instance: instance.clone(),
+            dispose: hooks.dispose,
+            contextual,
+        });
+    }
+
+    /// Disposes the managed instances, most recent first.
+    fn release_managed(&self) {
+        let managed = std::mem::take(&mut *lock(&self.managed));
+        for m in managed.into_iter().rev() {
+            m.release();
+        }
+    }
+
     /// Releases what the scope holds once it has ended.
     fn release(&self) {
+        self.release_managed();
         lock(&self.children).clear();
         // Drop the instances outside the locks: their Drop impls may use the context.
         let observers = std::mem::take(&mut *lock(&self.observers));
@@ -453,6 +591,28 @@ impl Scope {
         drop(values);
         drop(handlers);
         drop(cache);
+    }
+}
+
+/// A scope dropped without being ended still disposes its managed instances.
+impl Drop for Scope {
+    fn drop(&mut self) {
+        self.release_managed();
+    }
+}
+
+/// What a scoped binding asks of the scope for the instances it caches; see
+/// [`Binding::disposable`](crate::Binding::disposable) and
+/// [`Binding::contextual`](crate::Binding::contextual).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ScopedHooks {
+    pub(crate) dispose: Option<fn(&Instance)>,
+    pub(crate) contextual: Option<ContextualHook>,
+}
+
+impl ScopedHooks {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.dispose.is_none() && self.contextual.is_none()
     }
 }
 
@@ -475,8 +635,10 @@ impl Scope {
 ///
 /// Scoped instances, stored values and added handlers are released when the context is
 /// [ended](Context::end) or its last clone is dropped. Ending a context also ends its
-/// descendants. A scoped instance that keeps its own `Context` alive is a reference
-/// cycle: call `end()` to break it.
+/// descendants. Ending disposes the [`Disposable`] scoped instances (most recent first)
+/// and clears the context of [`Contextual`](crate::Contextual) ones, then drops the
+/// cache, so a scoped instance that holds its own `Context` is freed too; without
+/// `end()` such an instance keeps the context alive.
 ///
 /// A context moves from [`ContextState::Active`] through `Ending` to `Ended`
 /// ([`state`](Context::state)). It knows its [`parent`](Context::parent),
@@ -607,6 +769,11 @@ impl Context {
         self.end_with(EndReason::Ended);
     }
 
+    /// Ends this context for [`EndReason::Disposed`] (Go's `Dispose`).
+    pub fn dispose(&self) {
+        self.end_with(EndReason::Disposed);
+    }
+
     /// Ends this context for `reason` (Go's `End`): it becomes
     /// [`Ending`](ContextState::Ending), ends its children (most recent first, for
     /// [`EndReason::Unwound`]), becomes [`Ended`](ContextState::Ended) and releases its
@@ -704,10 +871,12 @@ impl Context {
         if state == ContextState::Ending {
             observer.ending(self, &EndReason::AlreadyEnded);
         }
-        Subscription {
-            scope: Some(Arc::downgrade(scope)),
-            id,
-        }
+        let scope = Arc::downgrade(scope);
+        Subscription::new(move || {
+            if let Some(scope) = scope.upgrade() {
+                remove_observer(&scope.observers, id);
+            }
+        })
     }
 
     fn on(&self, event: Event, f: Box<EventFn>) -> Subscription {
@@ -778,6 +947,13 @@ impl Context {
     /// The composer for this context.
     pub fn composer(&self) -> &Composer {
         &self.composer
+    }
+}
+
+/// Disposing a context [ends](Context::dispose) it.
+impl Disposable for Context {
+    fn dispose(&self) {
+        Context::dispose(self);
     }
 }
 

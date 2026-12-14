@@ -133,7 +133,9 @@
 //!
 //! # Attribute reference
 //!
-//! On the impl block — `#[handler(single | scoped | rooted, no_constructor, implements(dyn Trait, ..), filter(F, ..))]`
+//! On the impl block — `#[handler(single | scoped | rooted, no_constructor, disposable, contextual, implements(dyn Trait, ..), filter(F, ..))]`
+//! (`disposable`: [`Disposable`] scoped instances are disposed when their context ends;
+//! `contextual`: [`Contextual`] scoped instances are bound to their context)
 //!
 //! On methods:
 //! Any of these methods may be `async fn`.
@@ -197,6 +199,7 @@ mod composer;
 pub mod config;
 pub mod constraint;
 mod context;
+mod contextual;
 mod dependency;
 mod effect;
 mod error;
@@ -222,7 +225,8 @@ pub use binding::{Binding, BindingKind, Describe, HandlerDescriptor, Invocation,
 pub use callback::{Callback, CallbackBuilder, Outcome};
 pub use composer::{Composer, Handler, PolicyCall};
 pub use constraint::Constraint;
-pub use context::{Context, ContextObserver, ContextState, EndReason, Subscription};
+pub use context::{Context, ContextObserver, ContextState, Disposable, EndReason, Subscription};
+pub use contextual::{Contextual, ContextualBase, ContextualObserver};
 pub use dependency::{DepSpec, Dependency, Lazy, Resolver};
 pub use effect::{Cascade, Effect, EffectList, Effects};
 pub use error::{Error, HandleResult};

@@ -73,6 +73,9 @@ struct HandlerOpts {
     lifestyle: Option<LifestyleOpt>,
     no_constructor: bool,
     implements: Vec<Type>,
+    /// `disposable` / `contextual`: the span of the option, if given.
+    disposable: Option<Span>,
+    contextual: Option<Span>,
     filters: Vec<FilterArg>,
     /// `meta(expr)` (repeatable): metadata on every binding.
     meta: Vec<Expr>,
@@ -91,6 +94,8 @@ impl HandlerOpts {
                     opts.lifestyle = Some(lifestyle)
                 }
                 HandlerOpt::NoConstructor => opts.no_constructor = true,
+                HandlerOpt::Disposable(span) => opts.disposable = Some(span),
+                HandlerOpt::Contextual(span) => opts.contextual = Some(span),
                 HandlerOpt::Implements(tys) => opts.implements.extend(tys),
                 HandlerOpt::Filter(f) => opts.filters.push(*f),
                 HandlerOpt::Meta(m) => opts.meta.push(*m),
@@ -124,6 +129,8 @@ impl LifestyleOpt {
 enum HandlerOpt {
     Lifestyle(LifestyleOpt, Span),
     NoConstructor,
+    Disposable(Span),
+    Contextual(Span),
     Implements(Vec<Type>),
     Filter(Box<FilterArg>),
     Meta(Box<Expr>),
@@ -138,6 +145,8 @@ impl Parse for HandlerOpt {
         }
         match name.as_str() {
             "no_constructor" => Ok(HandlerOpt::NoConstructor),
+            "disposable" => Ok(HandlerOpt::Disposable(ident.span())),
+            "contextual" => Ok(HandlerOpt::Contextual(ident.span())),
             "implements" => {
                 let content;
                 parenthesized!(content in input);
@@ -156,7 +165,7 @@ impl Parse for HandlerOpt {
             }
             _ => Err(syn::Error::new(
                 ident.span(),
-                "expected `single`, `scoped`, `rooted`, `no_constructor`, `implements(..)`, `filter(..)` or `meta(..)`",
+                "expected `single`, `scoped`, `rooted`, `no_constructor`, `disposable`, `contextual`, `implements(..)`, `filter(..)` or `meta(..)`",
             )),
         }
     }
@@ -1774,6 +1783,17 @@ fn expand(
                 "`implements` requires a constructor (remove `no_constructor`)",
             ));
         }
+        for (span, name) in [
+            (opts.disposable, "disposable"),
+            (opts.contextual, "contextual"),
+        ] {
+            if let Some(span) = span {
+                errors.push(syn::Error::new(
+                    span,
+                    format!("`{name}` requires a constructor (remove `no_constructor`)"),
+                ));
+            }
+        }
     }
 
     let mut bindings = Vec::new();
@@ -1803,10 +1823,26 @@ fn expand(
     }
     if !opts.no_constructor {
         match gen_constructor(opts, self_ty, ctors.first().copied(), &inits) {
-            Ok(b) => bindings.push(b),
+            Ok(mut b) => {
+                if let Some(span) = opts.disposable {
+                    b = quote_spanned!(span=> #b .disposable::<Self>());
+                }
+                if let Some(span) = opts.contextual {
+                    b = quote_spanned!(span=> #b .contextual::<Self>());
+                }
+                bindings.push(b)
+            }
             Err(e) => errors.push(e),
         }
-        for ty in &opts.implements {
+        // `disposable` and `contextual` also expose the handler as that trait object.
+        let mut implements = opts.implements.clone();
+        if let Some(span) = opts.disposable {
+            implements.push(syn::parse_quote_spanned!(span=> dyn ::miruken::Disposable));
+        }
+        if let Some(span) = opts.contextual {
+            implements.push(syn::parse_quote_spanned!(span=> dyn ::miruken::Contextual));
+        }
+        for ty in &implements {
             let binding = gen_binding(
                 &quote!(::miruken::PolicyRef::of::<::miruken::Provides>()),
                 &quote_spanned!(ty.span()=> ::miruken::Key::of::<#ty>()),

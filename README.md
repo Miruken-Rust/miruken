@@ -54,7 +54,7 @@ assert_eq!(reply, "Hello World");
 | Constraints: `Named`, `Metadata`, `Qualifier<Q>`, custom `Constraint`s on bindings and calls; contextual providers (`for_type`, `for_graph`); constraints on authorization | Done |
 | Variance (Go's assignability), declared once: `&dyn Trait` handlers receive declared messages, providers and stored or layered values answer for declared traits | Done |
 | Async (runtime-agnostic, `async fn` everywhere) | Done |
-| Lifestyles: transient, `single`, `scoped`, `rooted`; child contexts, handlers added to a context | Done |
+| Lifestyles: transient, `single`, `scoped`, `rooted`; child contexts, handlers added to a context; deterministic disposal (`Disposable`) and contextual objects (`Contextual`) | Done |
 | Graph traversal (Go's `Traversing`): 13 axes, pre-, post-, level- and reverse-level-order walks with early stop and cycle detection; contexts are traversing; dispatch along an axis (`ctx.axis(..)`, `handle_axis`) | Done |
 | Per-call builders (Go's `BuildUp`): `with`, `with_handler(s)`, mutable handler lists, call semantics (`broadcast`, `best_effort`, `notify`), options (`#[derive(Options)]`, `with_options`, `FromOptions`), per-call filters and interceptors | Done |
 | Open providers (`#[provides(any)]`) | Done |
@@ -198,7 +198,7 @@ annotated methods become bindings.
 | `#[init]` | `Init(...)` | `&mut self`, runs after construction |
 | `#[filter(F, required, order = N)]`, `#[filter(instance = expr, ..)]`, `#[skip_filters]` | filter specs in the spec struct | on handles/provides/policy methods |
 
-Options on the impl block are `#[handler(single | scoped | rooted, no_constructor, implements(dyn Trait, ..), filter(F, ..))]`.
+Options on the impl block are `#[handler(single | scoped | rooted, no_constructor, disposable, contextual, implements(dyn Trait, ..), filter(F, ..))]`.
 
 **The `&self` receiver is optional** for `#[handles]`, `#[provides]` and the policy attributes
 (`#[maps]`, `#[creates]`, `#[validates]`, `#[policy]`). Take `&self` when the method needs the handler's
@@ -595,6 +595,42 @@ request.end();                                     // or drop it: releases scope
   let request = root.child();
   request.on_ended(|_, reason| println!("request ended: {reason:?}")).detach();
   let _watch = root.on_child_ended(|child, _| println!("child ended: {child:?}"));
+  ```
+- **Deterministic disposal** (Go's `Disposable`). A type implementing `Disposable` (`fn dispose(&self)`)
+  and declared `#[handler(scoped, disposable)]` (or `rooted`) is disposed when its context ends, before
+  the cache is dropped: once, synchronously inside `end_with`, most recently created first, so an
+  instance goes before the ones it was built from. Children end (and dispose) first. A context dropped
+  without `end()` disposes its instances too. `disposable` also adds `implements(dyn Disposable)`, and
+  `Binding::disposable::<T>()` does the same for a hand-written binding. Other lifestyles are not
+  disposed. `ctx.dispose()` is `end_with(EndReason::Disposed)`, and `Context` is itself `Disposable`.
+
+  ```rust
+  #[handler(scoped, disposable)]
+  impl Connection { .. }
+  impl Disposable for Connection { fn dispose(&self) { self.close() } }
+  ```
+- **Contextual objects** (Go's `Contextual` and `ContextualBase`). A type embeds a `ContextualBase`
+  and implements `Contextual` (`fn contextual(&self) -> &ContextualBase`); it gets `context()`,
+  `set_context(Some(&ctx))` / `set_context(None)` (on an `Arc<Self>`) and `end_context()`. Setting a
+  context puts the object first among that context's handlers, so it answers there and in descendants;
+  clearing or moving it takes it out. `contextual().observe(observer)` registers a `ContextualObserver`
+  whose `changing` (which may replace the new context) and `changed` methods hear each change, and
+  returns a `Subscription`. Declared `#[handler(scoped, contextual)]` (or `rooted`), each cached instance
+  is given its context on creation; a child then finds the parent's instance among the handlers, while
+  `resolve_explicit::<T>()` (Go's `provides.Explicit`) builds the child's own. When the context ends it
+  is disposed (with `disposable`) and its context is cleared. Clearing it by hand releases it from the
+  cache (disposing it) so the next resolution builds another; moving it to another context panics. The
+  object and its context hold each other until the context is cleared or ended.
+
+  ```rust
+  #[derive(Default)]
+  struct Session { base: ContextualBase }
+  #[handler(scoped, contextual)]
+  impl Session {}
+  impl Contextual for Session { fn contextual(&self) -> &ContextualBase { &self.base } }
+
+  let session = root.require::<Session>().await?;   // session.context() == Some(root)
+  root.end();                                        // session.context() == None
   ```
 - **Traversal** (Go's `Traversing`). A type with a `parent()` and `children()` implements
   `Traversing` (it must also be `Clone + Eq + Hash + Debug`, equality meaning *the same node*) and gets
@@ -1351,7 +1387,9 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `Context.Observe(observer) Disposable`, `EndingObserver` and the other observer interfaces | `observe(impl ContextObserver) -> Subscription` (drop to unsubscribe), one trait with four default-empty methods, and `on_ending(|ctx, r| ..)` and friends for closures | Go panics when observing a context that is not active; the port tells the observer `AlreadyEnded` at once. Observers are released when the context ends |
 | `Traversing`, `TraverseAxis(node, axis, visitor)`, `TraversePreOrder` and friends, `TraversalVisitor` returning `(stop, err)`, `TraversalCircularityError` | trait `Traversing` with `parent`/`children` and provided `traverse(axis, ..)`, `traverse_pre_order` and friends; the visitor returns `ControlFlow<()>`; `Error::TraversalCycle { node }` with the node's `Debug` text; `TraverseSelf` is `TraversingAxis::Itself` | `Self` is a keyword; a visitor can't fail (it can capture an error and break). Go ignores `stop` in some walks (children, ancestors, the sibling axes' ancestors) and in pre-order only prunes the stopped node's subtree; in the port `Break` always ends the whole walk. A node needs `Clone + Eq + Hash + Debug` for the cycle check |
 | `miruken.Axis(axis)`, `SelfAxis` .. `SelfSiblingOrAncestorAxis`, `Context.HandleAxis`, `Publish` (descendant axis + notify), `context.PublishFromRoot` | `ctx.axis(TraversingAxis::X)`, `ctx.handle_axis(axis, cb, greedy)`; no `Publish` builder or `PublishFromRoot`: write `ctx.root().axis(TraversingAxis::SelfOrDescendant).notify()` | one builder takes the axis instead of 13 variables. Go's `SelfOrDescendantReverseAxis` is built with the non-reverse axis (a slip); the port's is reversed. In Go a context's handlers include the registered ones, so a non-default axis offers a call to them along with the root; the port consults the registry once, after the contexts on the axis, so `Itself` on a child still reaches the registered handlers. `api::publish` keeps the default axis |
-| `context.AddHandlers(handlers...)`, `InsertHandlers`, `RemoveHandlers` | `ctx.add_handler(h)` / `add_shared_handler(arc)`, `insert_handler(i, h)`, `remove_handler::<T>()`, `handlers()` | removal matches the type, not an instance |
+| `context.AddHandlers(handlers...)`, `InsertHandlers`, `RemoveHandlers` | `ctx.add_handler(h)` / `add_shared_handler(arc)`, `insert_handler(i, h)`, `remove_handler::<T>()`, `handlers()`; `HandlerList::remove_instance(&arc)` | `remove_handler` matches the type; `remove_instance` the instance, as Go |
+| `miruken.Disposable`, disposal of scoped instances in an `Ended` observer, `Context.Dispose` | `Disposable` declared with `#[handler(scoped, disposable)]`; the scope disposes its managed instances when it ends; `ctx.dispose()` | declared, since Rust can't test for the trait at runtime; disposed in reverse creation order (Go: in observer order, which is creation order); a dropped scope disposes too |
+| `Contextual` interface, `ContextualBase` with `ChangeContext(self, ctx)`, `Observe`, `EndContext`; `ChangingObserver` with `**Context` | trait `Contextual` (`contextual()` returns the embedded `ContextualBase`; `set_context` on `Arc<Self>`); `ContextualObserver` with `changing(.., new: &mut Option<Context>)` and `changed`, the object passed as `&dyn Any`; `#[handler(scoped, contextual)]` | declared with a macro option; the base serializes changes without holding a lock while observers run. `ErrScopeInactiveContext` is `Error::ContextEnded` |
 | `miruken.BuildUp(h, builders...)`, `ComposeBuilders`, `PipeBuilders` | builder methods on `Composer` that return a composer with one more layer: `ctx.with(v).best_effort()` | chaining composes; no handler decoration |
 | `With(values...)`, `AddHandlers(h, handlers...)` per call | `ctx.with(v)` / `with_shared(arc)`, `with_handler(h)` / `with_handlers([HandlerInstance, ..])` | |
 | `MutableHandlers` (`Append`/`Insert`/`Remove`/`ResetHandlers`) | `HandlerList`, shared, as a layer (`with_handler_list`) or a context's own | |
@@ -1440,7 +1478,8 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 
 - Two concurrent tasks each building a `single` that depends on the other can deadlock. Cycle detection
   only covers one resolution chain. The sync version had the same problem with threads.
-- A scoped instance that holds its own `Context` creates a reference cycle. Call `end()` to break it.
+- A scoped instance that holds its own `Context`, and a `Contextual` object with a context (they hold
+  each other), keep the context alive until it is ended (or the context cleared). Ending breaks the cycle.
 - A `rooted` instance may depend on a `scoped` instance or a stored value of the child that first resolved
   it, which then lives as long as the root. Go refuses that combination; the port only rejects captives of
   a `single`.
@@ -1513,6 +1552,8 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `tests/async.rs` (7) | async methods everywhere, `Send` futures, async filters, `Lazy`, `single` across 8 threads, cancelled construction |
 | `tests/scoped.rs` (15) | per-context instances, stored values, per-request data, captive dependencies, `end()`/drop, `Context` injection, the `rooted` lifestyle (by hand and with the macro, release with the root, captive), handlers added to a context (visibility, providers, nearest first, captive, release) |
 | `tests/context.rs` (30) | port of Go's context test (InitiallyActive, GetSelf through injection, RootNoParent, GetRootContext, GetParentContext, NoChildrenByDefault, ChildrenAvailable, Handlers, End, EndChild, EndWhenDisposed, Unwind, UnwindRoot, Store, Observe: StateEnding, StateEnded, ChildContextEnding, ChildContextEnded); dropped and ended children leave the list, the first end reason is kept, custom reasons, a child of an ended context, release after the children end, an unwound context stays usable; observer event order across three levels, unsubscribing by drop, observing an ending or ended context, ending from an observer, observers released (breaking a cycle) and callbacks handled while ending |
+| `tests/contextual.rs` (22) | port of Go's `TestContextual` (ContextInitiallyEmpty, SetContext, AddsContextualToContext, RemovesContextualFromContext; Observes: SetContext, ClearContext, ReplaceContext; Resolve: ContextAssigned, SameContextualWithoutQualifier, ChildContextAssigned, DisposedWhenContextEnds, UnmanagedWhenContextNil, RootContextAssigned, FailIfContextChangedNonNil; Infer: Handles Invariant/Contravariant, Build Invariant/Covariant, RejectScopedDependencyInSingleton); an unsubscribed observer, `dyn Contextual` resolution, `end_context` |
+| `tests/dispose.rs` (11) | disposal in reverse creation order, once; a child's instances on its end, descendants first on the parent's; rooted with the root; transients not disposed; disposal on drop; `dyn Disposable` resolution; a scoped instance holding its context freed after `end`; `dispose()` and `Context` as `Disposable` |
 | `tests/axis.rs` (24) | port of Go's context `Traverse` cases (AncestorsByDefault, Self, Root, Children, Siblings, ChildrenOrSelf, SiblingsOrSelf, Ancestors, AncestorsOrSelf, Descendants, DescendantsReverse, DescendantsOrSelf, DescendantsOrSelfReverse, DescendantsOrSELF, AncestorsSIBLINGSorSelf, ANCESTORSSiblingsOrSelf); handlers added to the contexts on each of the 13 axes in order, a non-greedy call stopping at the first, nothing on the axis, the registry consulted once, greedy resolution across contexts, `handle_axis`, the latest axis winning, nested calls back on the default axis |
 | `tests/graph.rs` (21) | port of Go's graph test (PreOrder, PostOrder, LevelOrder, ReverseLevelOrder; TraverseSelf, Root, Children, Siblings, ChildrenAndSelf, SiblingAndSelf, Ancestors, AncestorsAndSelf, Descendants, DescendantsReverse, DescendantsAndSelf, DescendantsAndSelfReverse, AncestorSiblingAndSelf) in exact order; a parentless node, `Break` ending every kind of walk, cycles detected by every walk, and `Context` as a traversing tree |
 | `tests/open.rs` (8) | open providers: keys, combining, per-key `single`/`scoped`, many trait objects, type check, recursion, real cycles |
@@ -1548,7 +1589,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `miruken-http/tests/auth.rs` (14, `security` feature) | port of Go's `middleware_test` (authorize, anonymous, deny), no credentials with and without `required`, unreadable Basic credentials, no request scope (500), Bearer login and logout with a test module, a failed login's challenge, flows tried in order; access denied as 401 (anonymous, no subject) and 403 (authenticated), granted, and a `BasicAuth` client end to end |
 | `miruken-http/tests/openapi.rs` (19, `openapi` feature) | the schema registry (message and response schemas with their fields, `()` responses, replacing an id, examples, an unregistered example panics, provided by the context); the document (`/process` and `/publish` with their status codes, the request `oneOf`, the response `oneOf` with arrays as `@values`, unregistered response ids, commands only, the error surrogates, examples with their `@type`, no `ApiSchema`); `/openapi.json` and `/docs` (content types, the Swagger UI page, 404 without a schema, merged with `router`, nested under a prefix) |
 | `miruken-http/tests/poly.rs` (9) | end to end (port of Go's `poly_test` `Route` cases): a client context routing to a server on `127.0.0.1:0` with validated `CreateTeam` handlers; send (and the published `TeamCreated` seen by `GetTeamNotifications`), publish, a routed `ConcurrentBatch` with one request, one failing request and a mix, the same through `ctx.batch`, validation errors (422 → `Error::Validation`), an unknown content type (415) |
-| `tests/ui.rs` (1) | `trybuild` compile-fail cases in `tests/ui/`: `#[init]` without a receiver, `&mut self` and `self` by value on `#[handles]`, conflicting lifestyles, `#[derive(Options)]` on an enum or with an unknown option, `#[maps]` with `key`, an empty format or both `to` and `from` |
+| `tests/ui.rs` (1) | `trybuild` compile-fail cases in `tests/ui/`: `#[init]` without a receiver, `&mut self` and `self` by value on `#[handles]`, conflicting lifestyles, `#[derive(Options)]` on an enum or with an unknown option, `#[maps]` with `key`, an empty format or both `to` and `from`, `disposable` with `no_constructor` |
 
 ---
 
@@ -3250,6 +3291,55 @@ reader).
   warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features` and
   `cargo doc --no-deps -p miruken` (no warnings) all pass; 24 new tests in `tests/axis.rs` and a doctest
   on `Composer::axis`.
+
+### 49. X5: contextual objects
+
+- **Request.** TASKS.md X5: Go's `Contextual`/`ContextualBase`, an object bound to a context, told when
+  the context changes, added to and removed from the context's handlers, and ended with it; scoped
+  bindings that are contextual get their context on creation.
+- **Decisions.** The task asked for a `Contextual` struct and also `implements(dyn Contextual)`; a struct
+  can't be a trait object, so the port follows Go's names: trait `Contextual` (one required method,
+  `contextual()`, returning the embedded `ContextualBase`) and the struct `ContextualBase`, whose
+  `change_context(&owner, ctx)` is Go's `ChangeContext(contextual, ctx)`. The trait's `set_context` takes
+  `self: &Arc<Self>` because the object goes into the context's `HandlerList`, which needs a shared
+  handle; `HandlerList::remove_instance` takes it out by identity, as Go does. `ContextualObserver` has
+  `changing(contextual, old, new: &mut Option<Context>)` (Go's `**Context`) and `changed`; the object is
+  passed as `&dyn Any`. Changes are serialized by a mutex, but no lock is held while observers run, so a
+  panicking observer leaves the object unchanged. `#[handler(scoped, contextual)]` adds
+  `Binding::contextual::<Self>()` to the constructor binding plus `implements(dyn Contextual)`; when the
+  scoped or rooted cache stores a new instance, the scope (`Scope::manage`) sets its context and watches
+  it with an internal observer, Go's `scoped.ContextChanging`: clearing the context removes the cache
+  cell and disposes the instance; moving it panics ("managed instances cannot change context"). On end
+  the scope unsubscribes, disposes and clears the context, in Go's order. `Subscription` now wraps an
+  unsubscribe closure so context and contextual observers share it. Go's `provides.Explicit` became
+  `Composer::resolve_explicit`, needed for ChildContextAssigned.
+- **Problems.** None in the port itself; the object and its context hold each other (the context's
+  handler list holds the object), so the cycle note in Known limitations now covers contextual objects
+  too.
+- **Verification:** `cargo fmt --all --check`, `cargo clippy --workspace --all-features --all-targets -D
+  warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features` and
+  `cargo doc --no-deps -p miruken` (no warnings) all pass; 22 tests in `tests/contextual.rs` and a doctest
+  on `Contextual`.
+
+### 50. X6: deterministic disposal
+
+- **Request.** TASKS.md X6: dispose scoped and rooted instances that implement `Disposable` when their
+  context ends, and give `Context` a `dispose()`.
+- **Decisions.** `trait Disposable: Send + Sync { fn dispose(&self); }`. Rust can't test for a trait at
+  runtime, so it is declared: `#[handler(scoped, disposable)]` adds `Binding::disposable::<Self>()` to the
+  constructor binding and `implements(dyn Disposable)`. A binding's hooks (`ScopedHooks`: a dispose
+  `fn` pointer and a contextual hook, both monomorphized for `T`) are applied in `invoke` right after a
+  scoped or rooted outcome is cached, while the cell lock is still held, like Go's `sync.Once`. The scope
+  keeps those managed instances in creation order and, on end, disposes them in reverse before
+  dropping its cache, so an instance goes before its dependencies; children are ended (and dispose)
+  first. `Scope` also implements `Drop`, so a context dropped without `end()` still disposes. Transient
+  and single instances are not managed, as in Go. `Context::dispose()` is `end_with(Disposed)`, and
+  `Context` implements `Disposable`.
+- **Problems.** The macro's unknown-option message lists the new options, so the
+  `unknown_handler_option` trybuild snapshot changed; a new case covers `disposable` with
+  `no_constructor`.
+- **Verification:** the five CI commands pass; 11 tests in `tests/dispose.rs`, among them a scoped
+  instance holding its own context freed after `end`.
 
 ### Possible next steps
 

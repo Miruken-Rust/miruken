@@ -98,6 +98,16 @@ impl HandlerInstance {
         self.type_id() == TypeId::of::<T>()
     }
 
+    /// Whether this is the handler `handler` points to (the same instance).
+    pub fn is_instance<T: Send + Sync + 'static>(&self, handler: &Arc<T>) -> bool {
+        match &self.0 {
+            HandlerKind::Described { instance, .. } => instance
+                .get::<T>()
+                .is_some_and(|held| Arc::ptr_eq(&held, handler)),
+            HandlerKind::Raw { .. } => false,
+        }
+    }
+
     /// Offers `cb` to this handler; `filters` are the registry's global filters.
     pub(crate) async fn handle(
         &self,
@@ -192,6 +202,21 @@ impl HandlerList {
         let before = items.len();
         items.retain(|h| !h.is::<T>());
         items.len() != before
+    }
+
+    /// Removes the handler instance `handler` points to; whether it was there (Go's
+    /// `RemoveHandlers`, matching the instance).
+    pub fn remove_instance<T: Send + Sync + 'static>(&self, handler: &Arc<T>) -> bool {
+        let removed: Vec<HandlerInstance> = {
+            let mut items = lock(&self.items);
+            let (gone, kept) = std::mem::take(&mut *items)
+                .into_iter()
+                .partition(|h| h.is_instance(handler));
+            *items = kept;
+            gone
+        };
+        // Dropped outside the lock: the handler's Drop may use the list.
+        !removed.is_empty()
     }
 
     /// Replaces the handlers with `handlers` (Go's `ResetHandlers`).

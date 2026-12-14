@@ -159,8 +159,8 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] X2 | Context observers | X1 |
 | [x] X3 | Graph traversal | — |
 | [x] X4 | Dispatch along an axis | X3, B1 |
-| [ ] X5 | Contextual objects | X2 |
-| [ ] X6 | Deterministic disposal | X1 |
+| [x] X5 | Contextual objects | X2 |
+| [x] X6 | Deterministic disposal | X1 |
 | [ ] Y1 | Captive checks Go has and the port lacks | — |
 | [ ] Y2 | Custom lifestyles | — |
 | [ ] F1 | Filter stages, filtered scopes and `Next` helpers | — |

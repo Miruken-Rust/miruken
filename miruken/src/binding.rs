@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::composer::{FrameOwner, Reentry};
 use crate::constraint::{self, Constraint, Group, Named};
+use crate::context::ScopedHooks;
 use crate::filter::{HandleContext, Next};
 use crate::rt::InstanceCell;
 use crate::{
@@ -63,6 +64,8 @@ pub struct Binding {
     invoke: Invoker,
     /// `single` instances by requested key (one entry unless this is an open provider).
     cache: Mutex<HashMap<Key, InstanceCell>>,
+    /// What a scoped or rooted cache does with the instances: dispose, contextual.
+    hooks: ScopedHooks,
 }
 
 impl Binding {
@@ -88,6 +91,7 @@ impl Binding {
             metadata: Vec::new(),
             invoke: Box::new(invoke),
             cache: Mutex::new(HashMap::new()),
+            hooks: ScopedHooks::default(),
         }
     }
 
@@ -112,6 +116,24 @@ impl Binding {
     /// A scoped instance cached in the root context ([`Lifestyle::Rooted`]).
     pub fn rooted(self) -> Self {
         self.lifestyle(Lifestyle::Rooted)
+    }
+
+    /// The `T` instances this binding caches as `scoped` or `rooted` are
+    /// [disposed](crate::Disposable) when their context ends, most recent first
+    /// (`#[handler(scoped, disposable)]` sets it on the constructor). Other lifestyles
+    /// ignore it.
+    pub fn disposable<T: ?Sized + crate::Disposable + 'static>(mut self) -> Self {
+        self.hooks.dispose = Some(dispose_hook::<T>);
+        self
+    }
+
+    /// The `T` instances this binding caches as `scoped` or `rooted` are
+    /// [`Contextual`](crate::Contextual): each is given its context when created and
+    /// has it cleared when the context ends (`#[handler(scoped, contextual)]` sets it
+    /// on the constructor). Other lifestyles ignore it.
+    pub fn contextual<T: crate::Contextual + Describe>(mut self) -> Self {
+        self.hooks.contextual = Some(crate::contextual::contextual_hook::<T>);
+        self
     }
 
     pub fn binding_lifestyle(&self) -> Lifestyle {
@@ -627,6 +649,17 @@ impl HandlerDescriptor {
         if let Some(guard) = slot.as_mut() {
             if outcome.is_handled() {
                 **guard = Some(outcome.clone());
+                if let (false, Outcome::Value(instance)) = (binding.hooks.is_empty(), &outcome) {
+                    let scope = match binding.lifestyle {
+                        Lifestyle::Rooted => Some(composer.scope().root()),
+                        Lifestyle::Scoped => Some(composer.scope().clone()),
+                        _ => None,
+                    };
+                    if let Some(scope) = scope {
+                        let ctx = crate::Context::from_composer(composer.with_scope(scope.clone()));
+                        scope.manage(&ctx, (addr, cell_key.clone()), instance, binding.hooks);
+                    }
+                }
             }
         }
         Ok(outcome)
@@ -702,6 +735,12 @@ impl HandlerDescriptor {
         }
         created.sort_by_key(|(order, _)| *order);
         Ok(created.into_iter().map(|(_, f)| f).collect())
+    }
+}
+
+fn dispose_hook<T: ?Sized + crate::Disposable + 'static>(instance: &Instance) {
+    if let Some(value) = instance.get::<T>() {
+        value.dispose();
     }
 }
 

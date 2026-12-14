@@ -1,0 +1,5 @@
+error: `disposable` requires a constructor (remove `no_constructor`)
+ --> tests/ui/disposable_requires_constructor.rs:5:35
+  |
+5 | #[handler(scoped, no_constructor, disposable)]
+  |                                   ^^^^^^^^^^

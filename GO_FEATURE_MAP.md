@@ -158,11 +158,11 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | `Children`, `HasChildren`, `Root` | none (internally `Scope` keeps weak children and a crate-private `root()`) | ❌ | Not exposed. Nothing needed it. | [`context.rs`](miruken/src/context.rs#L20)<br>[`context.rs`](miruken/src/context.rs#L61) |
 | `Unwind`, `UnwindToRoot` | none | ❌ | | — |
 | `Observe` + `Ending`/`Ended`/`ChildEnding`/`ChildEnded`/`Changing`/`Changed` observers | none | ❌ | There are no context lifecycle events. `Drop` covers cleanup of scoped instances. | — |
-| `Contextual`, `ContextualBase`, `ChangeContext` | none | ❌ | There are no objects bound to a swappable context. | — |
+| `Contextual`, `ContextualBase`, `ChangeContext` | trait `Contextual`, `ContextualBase` (`change_context`, `observe`, `end_context`), `ContextualObserver`, `#[handler(scoped, contextual)]` | ✅ | Scoped instances get their context on creation and lose it on end. | [`contextual.rs`](miruken/src/contextual.rs) |
 | `TraversingAxis` (Self, Root, Child, Sibling, Ancestor, Descendant, DescendantReverse, SelfOrChild, SelfOrSibling, SelfOrAncestor, SelfOrDescendant, SelfOrDescendantReverse, SelfSiblingOrAncestor) | fixed self → ancestors → root registry | ❌ | Dispatch always follows SelfOrAncestor. Porting the others would need public `children()`/`root()`, `Context::handle_axis(..)` that dispatches only to each scope's own handlers, and an axis option on composer calls. | [`context.rs`](miruken/src/context.rs#L20) |
 | `HandleAxis`, `Axis(..)` builder, `HandlerAxis` | none | ❌ | same | — |
 | `Traversing`, `Traverse`, `TraversePreOrder` / `PostOrder` / `LevelOrder` / `ReverseLevelOrder`, `TraversalVisitor`, `TraversalCircularityError` | none | ❌ | same | — |
-| `Disposable` (disposed when the context ends) | `Drop` when the last `Arc` is released | ⚠️ | Not deterministic if something else still holds the instance. A scoped instance that holds its own `Context` makes a cycle until `end()` is called. | [`context.rs`](miruken/src/context.rs) |
+| `Disposable` (disposed when the context ends) | `Disposable` with `#[handler(scoped, disposable)]`; `ctx.dispose()` | ✅ | Disposed in reverse creation order when the context ends (or is dropped), then the cache is cleared. | [`context.rs`](miruken/src/context.rs) |
 
 ## 10. Lifestyles (`lifestyle.go`)
 
@@ -293,7 +293,7 @@ port**), written as idiomatic Rust. Once a task lands, update its rows here.
 | `creates` by string key, `GoPolymorphism` type names, `Scheduler.New` | Q5 (done) |
 | Context state, reasons, `Unwind`, `Children`/`Root`, observers | X1, X2 |
 | Graph traversal, axes, `HandleAxis`, `Axis(..)` | X3, X4 |
-| `Contextual`, deterministic disposal (`Disposable`) | X5, X6 |
+| `Contextual`, deterministic disposal (`Disposable`) | X5, X6 (done) |
 | Rooted and `Lazy` captive checks; custom lifestyles, `ErrScopeInactiveContext` | Y1, Y2 |
 | Filter stages, `FilteredScope` (`AddFilters`/`RemoveFilters`), `PipeComposer`, `Abort`/`Fail` | F1 |
 | `effect.Async`/`Group`/`Ensure`; batch completion results, `RouteReply` | E1, E2 |

@@ -710,6 +710,32 @@ impl Composer {
             .next())
     }
 
+    /// Resolves the first `T` that a binding constructs or provides (Go's
+    /// `provides.Explicit`): a handler instance (registered, added to a context or a
+    /// [`Contextual`](crate::Contextual) in its context) doesn't answer for its own
+    /// type, so a `scoped` binding builds this context's own instance even when an
+    /// ancestor's is among the handlers.
+    pub async fn resolve_explicit<T: ?Sized + Send + Sync + 'static>(
+        &self,
+    ) -> Result<Option<Arc<T>>, Error> {
+        let mut cb = Callback::provides(Key::of::<T>()).explicit();
+        let result = self.handle(&mut cb, false).await;
+        if let Some(e) = result.error() {
+            return Err(e.clone());
+        }
+        cb.into_results()
+            .into_iter()
+            .next()
+            .map(|i| {
+                i.get::<T>().ok_or_else(|| Error::TypeMismatch {
+                    context: format!("provider of {}", Key::of::<T>()),
+                    expected: type_name::<T>().into(),
+                    found: i.type_name().into(),
+                })
+            })
+            .transpose()
+    }
+
     /// Resolves `T` or fails with [`Error::NotHandled`].
     pub async fn require<T: ?Sized + Send + Sync + 'static>(&self) -> Result<Arc<T>, Error> {
         self.resolve::<T>()
