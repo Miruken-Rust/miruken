@@ -8,6 +8,7 @@ use crate::composer::{FrameOwner, Reentry};
 use crate::constraint::{self, Constraint, Group, Named};
 use crate::context::ScopedHooks;
 use crate::filter::{HandleContext, Next};
+use crate::lifestyle::{Create, DynLifestyle};
 use crate::rt::InstanceCell;
 use crate::{
     BoxFuture, Callback, Composer, Error, FilterOptions, FilterSpec, HandleResult, Instance, Key,
@@ -41,6 +42,9 @@ pub enum Lifestyle {
     /// every child shares the root's instance, which is released when the root ends
     /// (Go's `context.Rooted`).
     Rooted,
+    /// A [`LifestyleProvider`](crate::LifestyleProvider) decides
+    /// ([`Binding::custom_lifestyle`]). Set without one, it behaves as `Transient`.
+    Custom,
 }
 
 type Invoker =
@@ -66,6 +70,8 @@ pub struct Binding {
     cache: Mutex<HashMap<Key, InstanceCell>>,
     /// What a scoped or rooted cache does with the instances: dispose, contextual.
     hooks: ScopedHooks,
+    /// The provider of a [`Lifestyle::Custom`] binding.
+    custom: Option<Arc<dyn DynLifestyle>>,
 }
 
 impl Binding {
@@ -92,6 +98,7 @@ impl Binding {
             invoke: Box::new(invoke),
             cache: Mutex::new(HashMap::new()),
             hooks: ScopedHooks::default(),
+            custom: None,
         }
     }
 
@@ -116,6 +123,13 @@ impl Binding {
     /// A scoped instance cached in the root context ([`Lifestyle::Rooted`]).
     pub fn rooted(self) -> Self {
         self.lifestyle(Lifestyle::Rooted)
+    }
+
+    /// A [`Lifestyle::Custom`] decided by `provider` (`#[handler(lifestyle = L)]`
+    /// generates `.custom_lifestyle(L::default())`).
+    pub fn custom_lifestyle(mut self, provider: impl crate::LifestyleProvider) -> Self {
+        self.custom = Some(Arc::new(provider));
+        self.lifestyle(Lifestyle::Custom)
     }
 
     /// The `T` instances this binding caches as `scoped` or `rooted` are
@@ -578,13 +592,29 @@ impl HandlerDescriptor {
                 return Ok(Outcome::NotHandled);
             }
             // A single outlives every context, so it must not capture a scoped (or
-            // rooted, which is still scoped) instance.
+            // rooted, which is still scoped) instance; a rooted instance outlives
+            // every child, so it must not capture a scoped one (Go's
+            // `isCompatibleWithParent`).
             if matches!(binding.lifestyle, Lifestyle::Scoped | Lifestyle::Rooted) {
-                if let Some(single) = composer.single_ancestor() {
-                    return Err(Error::Captive {
+                if let Some((holder, lifestyle)) = composer.captive_holder() {
+                    let rooted = lifestyle == Lifestyle::Rooted;
+                    if !rooted || binding.lifestyle == Lifestyle::Scoped {
+                        return Err(Error::Captive {
+                            dependency: cb.key().to_string(),
+                            single: holder.to_string(),
+                            stored: false,
+                            rooted,
+                        });
+                    }
+                }
+                // Nothing new is scoped to a context that is ending or ended.
+                let scope = match binding.lifestyle {
+                    Lifestyle::Rooted => composer.scope().root(),
+                    _ => composer.scope().clone(),
+                };
+                if !scope.is_active() {
+                    return Err(Error::ScopeInactive {
                         dependency: cb.key().to_string(),
-                        single: single.to_string(),
-                        stored: false,
                     });
                 }
             }
@@ -612,7 +642,7 @@ impl HandlerDescriptor {
             Lifestyle::Single => Some(binding.single_cell(cell_key)),
             Lifestyle::Scoped => Some(composer.scope().cell(addr, cell_key)),
             Lifestyle::Rooted => Some(composer.scope().root().cell(addr, cell_key)),
-            Lifestyle::Transient => None,
+            Lifestyle::Transient | Lifestyle::Custom => None,
         };
         let mut slot = match cell.as_deref() {
             Some(cell) => {
@@ -625,7 +655,6 @@ impl HandlerDescriptor {
             None => None,
         };
 
-        let filters = self.filters_for(binding, &composer, globals).await?;
         let inv = Invocation {
             source,
             callback: cb,
@@ -634,17 +663,28 @@ impl HandlerDescriptor {
             handler: self.type_name,
             greedy,
         };
-        let ctx = inv.context();
-        let outcome = Next {
-            filters: &filters,
-            ctx: &ctx,
-            terminal: Box::new(move || (binding.invoke)(inv)),
-        }
-        .pipe()
-        .await?;
-        if open {
-            check_open_outcome(&outcome, cb.key(), self.type_name, binding.name)?;
-        }
+        let run = async move {
+            let filters = self.filters_for(binding, inv.composer, globals).await?;
+            let ctx = inv.context();
+            let outcome = Next {
+                filters: &filters,
+                ctx: &ctx,
+                terminal: Box::new(move || (binding.invoke)(inv)),
+            }
+            .pipe()
+            .await?;
+            if open {
+                check_open_outcome(&outcome, inv.callback.key(), self.type_name, binding.name)?;
+            }
+            Ok(outcome)
+        };
+        let outcome = match (&binding.custom, binding.lifestyle) {
+            (Some(provider), Lifestyle::Custom) => {
+                let ctx = inv.context();
+                provider.dyn_get(&ctx, Create::new(Box::pin(run))).await?
+            }
+            _ => run.await?,
+        };
 
         if let Some(guard) = slot.as_mut() {
             if outcome.is_handled() {
@@ -782,6 +822,10 @@ impl fmt::Debug for Binding {
             .field("name", &self.name)
             .field("kind", &self.kind)
             .field("lifestyle", &self.lifestyle)
+            .field(
+                "custom",
+                &self.custom.as_ref().map(|provider| provider.type_name()),
+            )
             .field("constraints", &self.constraints)
             .field("filters", &self.filters)
             .field("metadata", &self.metadata.len())

@@ -410,6 +410,25 @@ impl Scope {
             .collect()
     }
 
+    /// Whether this is the root scope (it has no parent).
+    pub(crate) fn is_root(&self) -> bool {
+        self.parent.is_none()
+    }
+
+    /// This scope and its ancestors, nearest first.
+    pub(crate) fn chain(self: &Arc<Self>) -> Vec<Arc<Scope>> {
+        let mut chain = vec![self.clone()];
+        while let Some(parent) = chain.last().and_then(|s| s.parent.clone()) {
+            chain.push(parent);
+        }
+        chain
+    }
+
+    /// Whether the scope is active (neither ending nor ended).
+    pub(crate) fn is_active(&self) -> bool {
+        self.state() == ContextState::Active
+    }
+
     /// The top of this scope's chain (itself when it has no parent).
     pub(crate) fn root(self: &Arc<Self>) -> Arc<Scope> {
         let mut scope = self;

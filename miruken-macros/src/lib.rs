@@ -105,14 +105,17 @@ impl HandlerOpts {
     }
 }
 
-const LIFESTYLE_CONFLICT: &str = "`single`, `scoped` and `rooted` are mutually exclusive";
+const LIFESTYLE_CONFLICT: &str =
+    "`single`, `scoped`, `rooted` and `lifestyle = ..` are mutually exclusive";
 
-/// An explicit lifestyle option: `single`, `scoped` or `rooted`.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// An explicit lifestyle option: `single`, `scoped`, `rooted` or `lifestyle = L`.
+#[derive(Clone)]
 enum LifestyleOpt {
     Single,
     Scoped,
     Rooted,
+    /// A `LifestyleProvider` type, created with `Default`.
+    Custom(Box<Type>),
 }
 
 impl LifestyleOpt {
@@ -144,6 +147,14 @@ impl Parse for HandlerOpt {
             return Ok(HandlerOpt::Lifestyle(lifestyle, ident.span()));
         }
         match name.as_str() {
+            "lifestyle" => {
+                input.parse::<Token![=]>()?;
+                let ty: Type = input.parse()?;
+                Ok(HandlerOpt::Lifestyle(
+                    LifestyleOpt::Custom(Box::new(ty)),
+                    ident.span(),
+                ))
+            }
             "no_constructor" => Ok(HandlerOpt::NoConstructor),
             "disposable" => Ok(HandlerOpt::Disposable(ident.span())),
             "contextual" => Ok(HandlerOpt::Contextual(ident.span())),
@@ -165,7 +176,7 @@ impl Parse for HandlerOpt {
             }
             _ => Err(syn::Error::new(
                 ident.span(),
-                "expected `single`, `scoped`, `rooted`, `no_constructor`, `disposable`, `contextual`, `implements(..)`, `filter(..)` or `meta(..)`",
+                "expected `single`, `scoped`, `rooted`, `lifestyle = ..`, `no_constructor`, `disposable`, `contextual`, `implements(..)`, `filter(..)` or `meta(..)`",
             )),
         }
     }
@@ -320,15 +331,18 @@ fn parse_meta_pairs(content: ParseStream) -> syn::Result<Vec<(LitStr, LitStr)>> 
 
 impl BindingOpts {
     fn lifestyle(&self) -> Option<TokenStream2> {
-        lifestyle(self.lifestyle)
+        lifestyle(self.lifestyle.as_ref())
     }
 }
 
-fn lifestyle(lifestyle: Option<LifestyleOpt>) -> Option<TokenStream2> {
+fn lifestyle(lifestyle: Option<&LifestyleOpt>) -> Option<TokenStream2> {
     match lifestyle? {
         LifestyleOpt::Single => Some(quote!(.single())),
         LifestyleOpt::Scoped => Some(quote!(.scoped())),
         LifestyleOpt::Rooted => Some(quote!(.rooted())),
+        LifestyleOpt::Custom(ty) => Some(quote_spanned!(ty.span()=>
+            .custom_lifestyle(<#ty as ::core::default::Default>::default())
+        )),
     }
 }
 
@@ -372,10 +386,14 @@ fn parse_binding_opts(attr: &Attribute, allowed: &[&str]) -> syn::Result<Binding
                 opts.format = Some((direction, lit));
             }
             "named" => opts.named = Some(meta.value()?.parse()?),
-            "single" | "scoped" | "rooted" if opts.lifestyle.is_some() => {
+            "single" | "scoped" | "rooted" | "lifestyle" if opts.lifestyle.is_some() => {
                 return Err(meta.error(LIFESTYLE_CONFLICT))
             }
             "single" | "scoped" | "rooted" => opts.lifestyle = LifestyleOpt::parse(&name),
+            "lifestyle" => {
+                let ty: Type = meta.value()?.parse()?;
+                opts.lifestyle = Some(LifestyleOpt::Custom(Box::new(ty)));
+            }
             "strict" => opts.strict = true,
             "skip_filters" => opts.skip_filters = true,
             "any" => opts.open = true,
@@ -703,6 +721,7 @@ fn collect_method(f: &mut ImplItemFn) -> syn::Result<Option<MethodInfo>> {
                                 "single",
                                 "scoped",
                                 "rooted",
+                                "lifestyle",
                                 "strict",
                                 "skip_filters",
                             ],
@@ -715,7 +734,7 @@ fn collect_method(f: &mut ImplItemFn) -> syn::Result<Option<MethodInfo>> {
                 .and_then(|_| {
                     parse_binding_opts(
                         attr,
-                        &with_constraints(&["single", "scoped", "rooted"], true),
+                        &with_constraints(&["single", "scoped", "rooted", "lifestyle"], true),
                     )
                 })
                 .map(|o| opts = o),
@@ -1690,13 +1709,13 @@ fn gen_constructor(
                     "lifestyle given on both #[handler(..)] and #[constructor(..)]; keep one",
                 ));
             }
-            let lifestyle = lifestyle(opts.lifestyle.or(c.opts.lifestyle));
+            let lifestyle = lifestyle(opts.lifestyle.as_ref().or(c.opts.lifestyle.as_ref()));
             (quote!(Self::#ident(#(#call),*) #await_), out_ty, lifestyle)
         }
         None => (
             quote_spanned!(self_ty.span()=> <Self as ::core::default::Default>::default()),
             syn::parse_quote!(Self),
-            lifestyle(opts.lifestyle),
+            lifestyle(opts.lifestyle.as_ref()),
         ),
     };
     let mut cx = ConvCtx {

@@ -130,6 +130,17 @@ pub struct Composer {
     boundary: Option<Arc<LayerNode>>,
     /// Declared assignability ([`Upcast`](crate::Upcast)) from the `Setup`.
     upcasts: Arc<Upcasts>,
+    /// The captive holder (a `single` or `rooted` being built) of the resolution
+    /// that created a detached composer for a [`Lazy`](crate::Lazy), which still
+    /// holds what it resolves.
+    holder: Option<Arc<Holder>>,
+}
+
+/// A `single` or `rooted` binding being resolved: what it resolves may not capture
+/// shorter-lived instances or values.
+pub(crate) struct Holder {
+    pub(crate) key: Key,
+    pub(crate) lifestyle: Lifestyle,
 }
 
 impl Composer {
@@ -145,6 +156,7 @@ impl Composer {
             layers: None,
             boundary: None,
             upcasts: Arc::default(),
+            holder: None,
         }
     }
 
@@ -217,16 +229,33 @@ impl Composer {
         }
     }
 
-    /// `Error::Captive` if a `single` is being resolved: a value stored in a context
-    /// or a layer (or provided by a handler added to one) can't go into it.
+    /// `Error::Captive` if a `single` or `rooted` instance is being resolved: a value
+    /// from a layer or the stash (or provided by a handler in a layer) can't go into
+    /// it.
     pub(crate) fn captive_stored(&self, cb: &Callback<'_>) -> Option<HandleResult> {
-        self.single_ancestor().map(|single| {
-            HandleResult::NOT_HANDLED.with_error(Error::Captive {
-                dependency: cb.key().to_string(),
-                single: single.to_string(),
-                stored: true,
-            })
-        })
+        self.captive_in(cb, None)
+    }
+
+    /// `Error::Captive` for a value stored in (or provided by a handler added to)
+    /// `scope`, or, with `None`, a per-call value: a `single` can hold none of them,
+    /// a `rooted` instance only those of the root context, which lives as long as
+    /// it does.
+    pub(crate) fn captive_in(
+        &self,
+        cb: &Callback<'_>,
+        scope: Option<&Scope>,
+    ) -> Option<HandleResult> {
+        let (holder, lifestyle) = self.captive_holder()?;
+        let rooted = lifestyle == Lifestyle::Rooted;
+        if rooted && scope.is_some_and(Scope::is_root) {
+            return None;
+        }
+        Some(HandleResult::NOT_HANDLED.with_error(Error::Captive {
+            dependency: cb.key().to_string(),
+            single: holder.to_string(),
+            stored: true,
+            rooted,
+        }))
     }
 
     /// The part of [`handle`](Self::handle) below the layers: batch handlers, the
@@ -279,7 +308,12 @@ impl Composer {
             Ok(scopes) => scopes,
             Err(e) => return result.with_error(e),
         };
+        // Under a `rooted` holder, where a value comes from matters: only the root's
+        // own values may go into it.
+        let rooted_holder =
+            provides && matches!(self.captive_holder(), Some((_, Lifestyle::Rooted)));
         let r = match scopes {
+            None if rooted_holder => self.handle_ancestors_checked(cb, greedy, stored).await,
             None => self.handle_ancestors(cb, greedy, stored).await,
             Some(scopes) => {
                 let mut r = HandleResult::NOT_HANDLED;
@@ -287,13 +321,21 @@ impl Composer {
                     if r.is_stop() || (r.is_handled() && !greedy) {
                         break;
                     }
-                    r = r.or(self.handle_scope(&scope, cb, greedy, stored).await);
+                    let own = self.handle_scope(&scope, cb, greedy, stored).await;
+                    if rooted_holder && own.is_handled() {
+                        if let Some(captive) = self.captive_in(cb, Some(&scope)) {
+                            return captive;
+                        }
+                    }
+                    r = r.or(own);
                 }
                 r
             }
         };
-        if let Some(captive) = r.is_handled().then(|| self.captive(cb, provides)).flatten() {
-            return captive;
+        if !rooted_holder {
+            if let Some(captive) = r.is_handled().then(|| self.captive(cb, provides)).flatten() {
+                return captive;
+            }
         }
         result = result.or(r);
         if result.is_stop() || (result.is_handled() && !greedy) {
@@ -344,6 +386,52 @@ impl Composer {
         let added = self.scope.handlers();
         if !added.is_empty() {
             result = result.or(self.dispatch_instances(added.iter(), cb, greedy).await);
+        }
+        result
+    }
+
+    /// Like [`handle_ancestors`](Self::handle_ancestors) under a `rooted` holder: a
+    /// value from any context but the root is captive.
+    async fn handle_ancestors_checked(
+        &self,
+        cb: &mut Callback<'_>,
+        greedy: bool,
+        stored: bool,
+    ) -> HandleResult {
+        let chain = self.scope.chain();
+        let mut result = HandleResult::NOT_HANDLED;
+        if stored {
+            for scope in &chain {
+                if result.is_handled() && !greedy {
+                    return result;
+                }
+                let own = scope.provide_own(cb, greedy, &self.upcasts);
+                if own.is_handled() {
+                    if let Some(captive) = self.captive_in(cb, Some(scope)) {
+                        return captive;
+                    }
+                }
+                result = result.or(own);
+            }
+            if result.is_handled() && !greedy {
+                return result;
+            }
+        }
+        for scope in &chain {
+            if result.is_stop() || (result.is_handled() && !greedy) {
+                break;
+            }
+            let added = scope.own_handlers();
+            if added.is_empty() {
+                continue;
+            }
+            let own = self.dispatch_instances(added.iter(), cb, greedy).await;
+            if own.is_handled() {
+                if let Some(captive) = self.captive_in(cb, Some(scope)) {
+                    return captive;
+                }
+            }
+            result = result.or(own);
         }
         result
     }
@@ -896,16 +984,26 @@ impl Composer {
         path
     }
 
-    /// The key of the nearest `single` binding being resolved on this chain, if any.
-    pub(crate) fn single_ancestor(&self) -> Option<&Key> {
+    /// The binding that would hold what this resolution produces, if it must
+    /// outlive the context: the nearest `single` being resolved on this chain (or
+    /// carried into a [`Lazy`](crate::Lazy)), otherwise the nearest `rooted` one.
+    pub(crate) fn captive_holder(&self) -> Option<(&Key, Lifestyle)> {
+        let mut rooted = None;
         let mut frame = self.stack.as_deref();
         while let Some(f) = frame {
-            if f.lifestyle == Lifestyle::Single {
-                return Some(&f.key);
+            match f.lifestyle {
+                Lifestyle::Single => return Some((&f.key, Lifestyle::Single)),
+                Lifestyle::Rooted if rooted.is_none() => rooted = Some(&f.key),
+                _ => {}
             }
             frame = f.parent.as_deref();
         }
-        None
+        match (&self.holder, rooted) {
+            (Some(h), _) if h.lifestyle == Lifestyle::Single => Some((&h.key, h.lifestyle)),
+            (_, Some(key)) => Some((key, Lifestyle::Rooted)),
+            (Some(h), None) => Some((&h.key, h.lifestyle)),
+            (None, None) => None,
+        }
     }
 
     /// Whether the resolution this composer works for is resolving `key`: the
@@ -957,10 +1055,26 @@ impl Composer {
         self.with_scope(self.scope.clone())
     }
 
+    /// Like [`detached`](Self::detached), keeping the chain's captive holder: what
+    /// a [`Lazy`](crate::Lazy) resolves later still goes into that holder.
+    pub(crate) fn detached_holding(&self) -> Composer {
+        let holder = self.captive_holder().map(|(key, lifestyle)| {
+            Arc::new(Holder {
+                key: key.clone(),
+                lifestyle,
+            })
+        });
+        Composer {
+            holder,
+            ..self.detached()
+        }
+    }
+
     pub(crate) fn with_scope(&self, scope: Arc<Scope>) -> Composer {
         Composer {
             scope,
             stack: None,
+            holder: None,
             ..self.clone()
         }
     }

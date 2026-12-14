@@ -159,8 +159,9 @@ impl Dependency for Composer {
 ///
 /// It is detached from the resolution chain that created it, so it can also break
 /// construction cycles: `Chicken` may take `Lazy<Egg>` while `Egg` takes `Arc<Chicken>`.
-/// For the same reason the scoped-into-single check does not apply to it: a `single`
-/// holding a `Lazy` of a scoped type resolves from the context it was created in.
+/// It keeps the chain's captive holder, though: a `single` (or `rooted` instance)
+/// holding a `Lazy` of a scoped type fails with [`Error::Captive`] when it is forced,
+/// as an `Arc` would when the holder is built.
 pub struct Lazy<T: ?Sized> {
     composer: Composer,
     key: Key,
@@ -212,7 +213,7 @@ impl<T: ?Sized> fmt::Debug for Lazy<T> {
 impl<T: ?Sized + Send + Sync + 'static> Dependency for Lazy<T> {
     async fn resolve(composer: &Composer, spec: &DepSpec) -> Result<Self, Error> {
         Ok(Lazy {
-            composer: composer.detached(),
+            composer: composer.detached_holding(),
             key: spec.key_for::<T>(),
             constraints: spec.constraints.clone(),
             name: spec.name,

@@ -16,4 +16,20 @@ impl Provider {
     }
 }
 
+#[derive(Default)]
+struct Custom;
+
+#[handler(single, lifestyle = Custom)]
+impl Custom {}
+
+struct CustomProvider;
+
+#[handler(no_constructor)]
+impl CustomProvider {
+    #[provides(lifestyle = Custom, scoped)]
+    fn value(&self) -> u32 {
+        1
+    }
+}
+
 fn main() {}

@@ -1,11 +1,23 @@
-error: `single`, `scoped` and `rooted` are mutually exclusive
+error: `single`, `scoped`, `rooted` and `lifestyle = ..` are mutually exclusive
  --> tests/ui/lifestyle_conflict.rs:6:19
   |
 6 | #[handler(scoped, rooted)]
   |                   ^^^^^^
 
-error: `single`, `scoped` and `rooted` are mutually exclusive
+error: `single`, `scoped`, `rooted` and `lifestyle = ..` are mutually exclusive
   --> tests/ui/lifestyle_conflict.rs:13:24
    |
 13 |     #[provides(single, rooted)]
    |                        ^^^^^^
+
+error: `single`, `scoped`, `rooted` and `lifestyle = ..` are mutually exclusive
+  --> tests/ui/lifestyle_conflict.rs:22:19
+   |
+22 | #[handler(single, lifestyle = Custom)]
+   |                   ^^^^^^^^^
+
+error: `single`, `scoped`, `rooted` and `lifestyle = ..` are mutually exclusive
+  --> tests/ui/lifestyle_conflict.rs:29:36
+   |
+29 |     #[provides(lifestyle = Custom, scoped)]
+   |                                    ^^^^^^

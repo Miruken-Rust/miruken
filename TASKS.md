@@ -161,8 +161,8 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] X4 | Dispatch along an axis | X3, B1 |
 | [x] X5 | Contextual objects | X2 |
 | [x] X6 | Deterministic disposal | X1 |
-| [ ] Y1 | Captive checks Go has and the port lacks | — |
-| [ ] Y2 | Custom lifestyles | — |
+| [x] Y1 | Captive checks Go has and the port lacks | — |
+| [x] Y2 | Custom lifestyles | — |
 | [ ] F1 | Filter stages, filtered scopes and `Next` helpers | — |
 | [ ] E1 | `effect::Async`, `effect::Group`, `effect::ensure` | — |
 | [ ] E2 | Batch completion results and `RouteReply` | — |

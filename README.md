@@ -54,7 +54,7 @@ assert_eq!(reply, "Hello World");
 | Constraints: `Named`, `Metadata`, `Qualifier<Q>`, custom `Constraint`s on bindings and calls; contextual providers (`for_type`, `for_graph`); constraints on authorization | Done |
 | Variance (Go's assignability), declared once: `&dyn Trait` handlers receive declared messages, providers and stored or layered values answer for declared traits | Done |
 | Async (runtime-agnostic, `async fn` everywhere) | Done |
-| Lifestyles: transient, `single`, `scoped`, `rooted`; child contexts, handlers added to a context; deterministic disposal (`Disposable`) and contextual objects (`Contextual`) | Done |
+| Lifestyles: transient, `single`, `scoped`, `rooted` and custom ones (`LifestyleProvider`); captive checks for `single` and `rooted` holders, `Lazy` included; child contexts, handlers added to a context; deterministic disposal (`Disposable`) and contextual objects (`Contextual`) | Done |
 | Graph traversal (Go's `Traversing`): 13 axes, pre-, post-, level- and reverse-level-order walks with early stop and cycle detection; contexts are traversing; dispatch along an axis (`ctx.axis(..)`, `handle_axis`) | Done |
 | Per-call builders (Go's `BuildUp`): `with`, `with_handler(s)`, mutable handler lists, call semantics (`broadcast`, `best_effort`, `notify`), options (`#[derive(Options)]`, `with_options`, `FromOptions`), per-call filters and interceptors | Done |
 | Open providers (`#[provides(any)]`) | Done |
@@ -74,7 +74,7 @@ assert_eq!(reply, "Hello World");
 | `security/jwt` and `security/jwt/jwks`: JWT login module, JWKS documents over http(s) | Done (`jwt`, `jwks` features) |
 | `api/http` (`miruken-http` crate): server `/process` and `/publish` with mapped error status codes; client router for `http(s)` routes with policies; request-scoped contexts; Basic/Bearer authentication and 401/403 for access denied; OpenAPI 3.1 document and Swagger UI | Done (`security`, `openapi` features) |
 
-There are 643 integration tests: 557 in `miruken` (420 with the default features; one of them runs the compile-fail cases) and 86 in `miruken-http` (53 without its `security` and `openapi` features). There are 50 doctests: 43 in `miruken` (26 with the default features; 3 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 722 integration tests: 636 in `miruken` (499 with the default features; one of them runs the compile-fail cases) and 86 in `miruken-http` (53 without its `security` and `openapi` features). There are 52 doctests: 45 in `miruken` (28 with the default features; 3 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -125,6 +125,7 @@ miruken-rs/
 │   │   │   └── content/
 │   │   │       └── multipart.rs write_multipart, read_multipart
 │   │   ├── layer.rs        per-call layers (Go's BuildUp): HandlerInstance, HandlerList, Semantics, Interceptor, Proceed
+│   │   ├── lifestyle.rs    custom lifestyles (Go's LifestyleProvider): LifestyleProvider, Create
 │   │   ├── options.rs      Options, Composer::with_options/options/options_into, FromOptions
 │   │   ├── error.rs        Error, HandleResult
 │   │   └── rt.rs           re-exports of futures' BoxFuture/block_on; the single/scoped/rooted instance cell
@@ -566,7 +567,46 @@ request.end();                                     // or drop it: releases scope
   own `HandlerList`, shared, so changes through it apply to the context.
 - **Captive dependencies are rejected.** A `single` that depends on a scoped or rooted instance, a stored
   value or a value from a handler added to a context, even indirectly through a transient, fails with
-  `Error::Captive` naming both types.
+  `Error::Captive` naming both types. A `rooted` instance outlives every child, so it may not depend on a
+  scoped instance (as in Go, even from the root), nor on a value stored in, or provided by a handler added
+  to, any context but the root, nor on a per-call (`with`, stash) value; it fails with `Error::Captive {
+  rooted: true, .. }`. It may depend on `single`, `rooted` and transient instances and on the root's own
+  values. A `Lazy<T>` keeps the check: one held by a `single` (or `rooted` instance) fails the same way when
+  forced.
+- **Inactive contexts.** Resolving a `scoped` instance in a context that is ending (from an observer, say),
+  or a `rooted` one while the root is ending, fails with `Error::ScopeInactive` (Go's
+  `ErrScopeInactiveContext`), even if it was cached; other callbacks are still handled. An ended context
+  rejects every callback with `Error::ContextEnded`.
+- **Custom lifestyles** (Go's `LifestyleProvider`). Implement `LifestyleProvider`, whose `async fn
+  get(&self, ctx: &HandleContext<'_>, create: Create<'_>) -> Result<Outcome, Error>` returns a cached
+  outcome or awaits `create.create()` (the binding's filters and method) for a new one, and select it with
+  `#[handler(lifestyle = L)]`, `#[provides(lifestyle = L)]` or `#[constructor(lifestyle = L)]` (`L:
+  Default`), or `Binding::custom_lifestyle(l)`. Each binding gets its own `L`, so it can keep its cache in
+  `self`; `ctx.key()` is the requested key and `ctx.composer()` the caller's. The binding's lifestyle is
+  `Lifestyle::Custom`. Captive checks treat it as transient. `lifestyle = ..` conflicts with `single`,
+  `scoped` and `rooted`.
+
+  ```rust
+  #[derive(Default)]
+  struct PerThread(Mutex<HashMap<ThreadId, Outcome>>);
+
+  impl LifestyleProvider for PerThread {
+      async fn get(&self, _ctx: &HandleContext<'_>, create: Create<'_>) -> Result<Outcome, Error> {
+          let id = thread::current().id();
+          if let Some(outcome) = self.0.lock().unwrap().get(&id) {
+              return Ok(outcome.clone());
+          }
+          let outcome = create.create().await?;
+          if outcome.is_handled() {
+              self.0.lock().unwrap().insert(id, outcome.clone());
+          }
+          Ok(outcome)
+      }
+  }
+
+  #[handler(lifestyle = PerThread)]
+  impl Buffer {}
+  ```
 - Ending a context ends its descendants, and later calls on them fail. A child created from an ended
   context starts ended.
 - **State and end reasons** (Go's `State` and `End(reason)`). `ctx.state()` is `ContextState::Active`,
@@ -1389,7 +1429,9 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `miruken.Axis(axis)`, `SelfAxis` .. `SelfSiblingOrAncestorAxis`, `Context.HandleAxis`, `Publish` (descendant axis + notify), `context.PublishFromRoot` | `ctx.axis(TraversingAxis::X)`, `ctx.handle_axis(axis, cb, greedy)`; no `Publish` builder or `PublishFromRoot`: write `ctx.root().axis(TraversingAxis::SelfOrDescendant).notify()` | one builder takes the axis instead of 13 variables. Go's `SelfOrDescendantReverseAxis` is built with the non-reverse axis (a slip); the port's is reversed. In Go a context's handlers include the registered ones, so a non-default axis offers a call to them along with the root; the port consults the registry once, after the contexts on the axis, so `Itself` on a child still reaches the registered handlers. `api::publish` keeps the default axis |
 | `context.AddHandlers(handlers...)`, `InsertHandlers`, `RemoveHandlers` | `ctx.add_handler(h)` / `add_shared_handler(arc)`, `insert_handler(i, h)`, `remove_handler::<T>()`, `handlers()`; `HandlerList::remove_instance(&arc)` | `remove_handler` matches the type; `remove_instance` the instance, as Go |
 | `miruken.Disposable`, disposal of scoped instances in an `Ended` observer, `Context.Dispose` | `Disposable` declared with `#[handler(scoped, disposable)]`; the scope disposes its managed instances when it ends; `ctx.dispose()` | declared, since Rust can't test for the trait at runtime; disposed in reverse creation order (Go: in observer order, which is creation order); a dropped scope disposes too |
-| `Contextual` interface, `ContextualBase` with `ChangeContext(self, ctx)`, `Observe`, `EndContext`; `ChangingObserver` with `**Context` | trait `Contextual` (`contextual()` returns the embedded `ContextualBase`; `set_context` on `Arc<Self>`); `ContextualObserver` with `changing(.., new: &mut Option<Context>)` and `changed`, the object passed as `&dyn Any`; `#[handler(scoped, contextual)]` | declared with a macro option; the base serializes changes without holding a lock while observers run. `ErrScopeInactiveContext` is `Error::ContextEnded` |
+| `Contextual` interface, `ContextualBase` with `ChangeContext(self, ctx)`, `Observe`, `EndContext`; `ChangingObserver` with `**Context` | trait `Contextual` (`contextual()` returns the embedded `ContextualBase`; `set_context` on `Arc<Self>`); `ContextualObserver` with `changing(.., new: &mut Option<Context>)` and `changed`, the object passed as `&dyn Any`; `#[handler(scoped, contextual)]` | declared with a macro option; the base serializes changes without holding a lock while observers run |
+| `isCompatibleWithParent`: a scoped dependency of a rooted (or single) binding is not found | `Error::Captive` (`rooted: true` for a rooted holder), also for stored, per-call and context-handler values that aren't the root's, and for a `Lazy` the holder keeps | an error names both types instead of a silent miss; Go has no check for stored values or promises |
+| `LifestyleProvider` (a filter provider) with `LifestyleInit`, `ErrScopeInactiveContext` | trait `LifestyleProvider` with `get(ctx, create)`, selected with `lifestyle = L`, one per binding; `Lifestyle::Custom`; `Error::ScopeInactive` | `single`, `scoped` and `rooted` stay built in (the cache cells, captive checks and disposal hooks need them); a custom lifestyle runs where the cache would, after cycle detection, around the filters |
 | `miruken.BuildUp(h, builders...)`, `ComposeBuilders`, `PipeBuilders` | builder methods on `Composer` that return a composer with one more layer: `ctx.with(v).best_effort()` | chaining composes; no handler decoration |
 | `With(values...)`, `AddHandlers(h, handlers...)` per call | `ctx.with(v)` / `with_shared(arc)`, `with_handler(h)` / `with_handlers([HandlerInstance, ..])` | |
 | `MutableHandlers` (`Append`/`Insert`/`Remove`/`ResetHandlers`) | `HandlerList`, shared, as a layer (`with_handler_list`) or a context's own | |
@@ -1480,11 +1522,6 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
   only covers one resolution chain. The sync version had the same problem with threads.
 - A scoped instance that holds its own `Context`, and a `Contextual` object with a context (they hold
   each other), keep the context alive until it is ended (or the context cleared). Ending breaks the cycle.
-- A `rooted` instance may depend on a `scoped` instance or a stored value of the child that first resolved
-  it, which then lives as long as the root. Go refuses that combination; the port only rejects captives of
-  a `single`.
-- `Lazy<T>` is detached from the resolution chain, so the singles-can't-capture-scoped check doesn't apply
-  to it.
 - Transient open providers registered by type may be constructed just to answer "not mine". Register them
   as instances or as `single`.
 - Open providers and custom-policy values are type-checked at runtime, not at compile time; so are
@@ -1550,7 +1587,8 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `tests/metadata.rs` (5) | binding metadata: `#[meta]` on a method and on the handler (every binding, constructor included), the method's first, a filter and a handler method reading it |
 | `tests/filters.rs` (6) | order, abort, `skip_filters` + `required`, `order = N`, unresolvable filters, handler and global filters |
 | `tests/async.rs` (7) | async methods everywhere, `Send` futures, async filters, `Lazy`, `single` across 8 threads, cancelled construction |
-| `tests/scoped.rs` (15) | per-context instances, stored values, per-request data, captive dependencies, `end()`/drop, `Context` injection, the `rooted` lifestyle (by hand and with the macro, release with the root, captive), handlers added to a context (visibility, providers, nearest first, captive, release) |
+| `tests/scoped.rs` (21) | per-context instances, stored values, per-request data, captive dependencies, `end()`/drop, `Context` injection, the `rooted` lifestyle (by hand and with the macro, release with the root, captive), handlers added to a context (visibility, providers, nearest first, captive, release); captives of a `rooted` holder (scoped directly and through a transient, from a child and the root; stored values, context handlers and per-call values, the root's allowed; along an axis; rooted and single dependencies allowed) and of `Lazy` (held by a `single` or `rooted`, scoped and stored, a transient's unaffected) |
+| `tests/lifestyle.rs` (10) | custom lifestyles: per thread on a handler, a constructor and a free function, across threads and child contexts; per key on a method and an open provider, seeing the binding and key; not creating (unhandled), a failed creation not reused, not captive, `Lifestyle::Custom` on the binding; `Error::ScopeInactive` for scoped and rooted instances (cached too) from ending contexts, other callbacks still handled, an ended context's `ContextEnded` |
 | `tests/context.rs` (30) | port of Go's context test (InitiallyActive, GetSelf through injection, RootNoParent, GetRootContext, GetParentContext, NoChildrenByDefault, ChildrenAvailable, Handlers, End, EndChild, EndWhenDisposed, Unwind, UnwindRoot, Store, Observe: StateEnding, StateEnded, ChildContextEnding, ChildContextEnded); dropped and ended children leave the list, the first end reason is kept, custom reasons, a child of an ended context, release after the children end, an unwound context stays usable; observer event order across three levels, unsubscribing by drop, observing an ending or ended context, ending from an observer, observers released (breaking a cycle) and callbacks handled while ending |
 | `tests/contextual.rs` (22) | port of Go's `TestContextual` (ContextInitiallyEmpty, SetContext, AddsContextualToContext, RemovesContextualFromContext; Observes: SetContext, ClearContext, ReplaceContext; Resolve: ContextAssigned, SameContextualWithoutQualifier, ChildContextAssigned, DisposedWhenContextEnds, UnmanagedWhenContextNil, RootContextAssigned, FailIfContextChangedNonNil; Infer: Handles Invariant/Contravariant, Build Invariant/Covariant, RejectScopedDependencyInSingleton); an unsubscribed observer, `dyn Contextual` resolution, `end_context` |
 | `tests/dispose.rs` (11) | disposal in reverse creation order, once; a child's instances on its end, descendants first on the parent's; rooted with the root; transients not disposed; disposal on drop; `dyn Disposable` resolution; a scoped instance holding its context freed after `end`; `dispose()` and `Context` as `Disposable` |
@@ -1589,7 +1627,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `miruken-http/tests/auth.rs` (14, `security` feature) | port of Go's `middleware_test` (authorize, anonymous, deny), no credentials with and without `required`, unreadable Basic credentials, no request scope (500), Bearer login and logout with a test module, a failed login's challenge, flows tried in order; access denied as 401 (anonymous, no subject) and 403 (authenticated), granted, and a `BasicAuth` client end to end |
 | `miruken-http/tests/openapi.rs` (19, `openapi` feature) | the schema registry (message and response schemas with their fields, `()` responses, replacing an id, examples, an unregistered example panics, provided by the context); the document (`/process` and `/publish` with their status codes, the request `oneOf`, the response `oneOf` with arrays as `@values`, unregistered response ids, commands only, the error surrogates, examples with their `@type`, no `ApiSchema`); `/openapi.json` and `/docs` (content types, the Swagger UI page, 404 without a schema, merged with `router`, nested under a prefix) |
 | `miruken-http/tests/poly.rs` (9) | end to end (port of Go's `poly_test` `Route` cases): a client context routing to a server on `127.0.0.1:0` with validated `CreateTeam` handlers; send (and the published `TeamCreated` seen by `GetTeamNotifications`), publish, a routed `ConcurrentBatch` with one request, one failing request and a mix, the same through `ctx.batch`, validation errors (422 → `Error::Validation`), an unknown content type (415) |
-| `tests/ui.rs` (1) | `trybuild` compile-fail cases in `tests/ui/`: `#[init]` without a receiver, `&mut self` and `self` by value on `#[handles]`, conflicting lifestyles, `#[derive(Options)]` on an enum or with an unknown option, `#[maps]` with `key`, an empty format or both `to` and `from`, `disposable` with `no_constructor` |
+| `tests/ui.rs` (1) | `trybuild` compile-fail cases in `tests/ui/`: `#[init]` without a receiver, `&mut self` and `self` by value on `#[handles]`, conflicting lifestyles (`lifestyle = ..` included), `#[derive(Options)]` on an enum or with an unknown option, `#[maps]` with `key`, an empty format or both `to` and `from`, `disposable` with `no_constructor` |
 
 ---
 
@@ -1667,7 +1705,8 @@ detail in the source before relying on it for something subtle.
 |---|---|
 | change how a callback reaches handlers | `composer.rs` (`Composer::handle`), `setup.rs` (`Registry::handle`, `candidates`, `dispatch_type`, `infer`), `binding.rs` (`HandlerDescriptor::dispatch_bindings`, `provides_guard`, `invoke`) |
 | add a dependency (parameter) type | `dependency.rs` (`Dependency`, `DepSpec`, `Lazy` as a model) |
-| add a lifestyle or change caching | `binding.rs` (`Lifestyle`, invoke), `context.rs` (`Scope::cell`), `rt.rs` (`InstanceCell`) |
+| add a lifestyle or change caching | `lifestyle.rs` (`LifestyleProvider`, `Create`) for a custom one; `binding.rs` (`Lifestyle`, invoke), `context.rs` (`Scope::cell`), `rt.rs` (`InstanceCell`) |
+| change captive checks | `Composer::captive_holder`, `captive_in`, `handle_ancestors_checked` (`composer.rs`), `invoke` (`binding.rs`), `layer::walk` |
 | add a policy or `Composer` call shape | `policy.rs` (`Policy`, `Variance`, `PolicyRef`), `composer.rs` (`PolicyCall`) |
 | add a filter | `filter.rs` (`Filter`, `DynFilter`, `FilterSpec`); `validates.rs` (`Required`) and `api/route.rs` (`Routes`) as models |
 | add an error | `error.rs` (`Error` + `Display` + `source`) |
@@ -1695,7 +1734,8 @@ detail in the source before relying on it for something subtle.
      handlers** (`Composer::batch_handler`), returning a handled result unless `greedy`;
    - for `Provides` callbacks only, tries the **stash** chain (`api/stash.rs`) and then the
      context's **stored values** (`Context::store`), rejecting them with `Error::Captive` if a `single` is
-     being built;
+     being built, or a `rooted` one and the value isn't the root's (`captive_in`; under a rooted holder
+     `handle_ancestors_checked` checks each context's values and handlers as they answer);
    - then the **handlers added to the context** and its ancestors (`Context::add_handler`), nearest first
      (values they provide are captive for a `single` too). With an **axis** layer (`Composer::axis`, read
      like semantics: only above the boundary) other than the default `SelfOrAncestor`, the stored values
@@ -1746,13 +1786,18 @@ detail in the source before relying on it for something subtle.
    2. For `Provides`:
       - open providers skip their own type and speculative loops;
       - otherwise `reentry` detects a cycle (`Error::Cycle`);
-      - a `Scoped` or `Rooted` binding under a `single` gives `Error::Captive`;
+      - a `Scoped` or `Rooted` binding under a `single`, or a `Scoped` one under a `rooted`, gives
+        `Error::Captive` (`Composer::captive_holder` walks the frames, then the holder a `Lazy` carried);
+      - a `Scoped` binding in an ending or ended context, or a `Rooted` one while the root is, gives
+        `Error::ScopeInactive`;
       - the composer then **pushes a frame** (key, lifestyle, open flag) onto the resolution stack.
    3. `Single`/`Scoped`/`Rooted` bindings lock their `InstanceCell` (an async mutex) and return the cached
       outcome if present. `Rooted` uses the root scope's cell (`Scope::root`). The lock is held while constructing.
    4. Filters are created: global and handler-level ones for every policy except `Provides`, plus the
       binding's own. `skip_filters` drops the non-required ones. They are sorted by `order`.
-   5. `Next::pipe` runs the filters and then the generated binding closure.
+   5. `Next::pipe` runs the filters and then the generated binding closure. For a `Custom` lifestyle,
+      steps 4 to 6 are the `Create` future handed to the binding's `LifestyleProvider`, which decides
+      whether to await it.
    6. Open-provider results are type-checked. A handled outcome is cached for `Single`/`Scoped`/`Rooted`.
 
 ### Composer state
@@ -1770,9 +1815,11 @@ A `Composer` is cheap to clone. It carries:
 | `layers` | per-call layers (`with`, `with_handler`, `broadcast`, `with_options`, `with_constraint`, `intercept`, ..), most recent first, plus `Setup`'s root layers |
 | `boundary` | the layers inherited from the call that handed this composer to a handler |
 | `upcasts` | the `Setup`'s declared assignability (`upcast.rs`): matching, the index, stored and layered values |
+| `holder` | the captive holder (`single` or `rooted` key) a `Lazy` carried from the resolution that created it |
 
 - `push` (a new frame) keeps everything.
-- `detached()` clears only the stack; it is used for `Lazy` and the `Context` dependency.
+- `detached()` clears only the stack; it is used for the `Context` dependency. `detached_holding()` also
+  keeps the chain's captive holder (`holder`); it is used for `Lazy`.
 - `with_scope` (child contexts), `with_batch` and `with_stash` replace one field; `with_layer` adds a
   layer. Every one of them keeps the layers.
 
@@ -3340,6 +3387,49 @@ reader).
   `no_constructor`.
 - **Verification:** the five CI commands pass; 11 tests in `tests/dispose.rs`, among them a scoped
   instance holding its own context freed after `end`.
+
+### 51. Y1: captive checks Go has and the port lacked
+
+- **Request.** TASKS.md Y1: refuse a `rooted` instance that depends on a child's `scoped` instance (Go
+  does), and stop `Lazy<T>` from bypassing the single/scoped captive check. Both were Known limitations.
+- **Decisions.** `Composer::single_ancestor` became `captive_holder`: the nearest `single` frame anywhere on
+  the chain wins, otherwise the nearest `rooted` one. A scoped binding under a rooted holder fails with
+  `Error::Captive`, which gained `rooted: bool` (the `single` field names the holder either way). As in
+  Go's `isCompatibleWithParent` this holds from the root too, so the result doesn't depend on which context
+  resolves first. Go has no check for stored values; the port's single rule covers them, so a rooted
+  holder rejects values stored in, or provided by handlers added to, any context but the root, and every
+  per-call (`with`, stash) value, but keeps the root's own (configuration stored in the root is the common
+  case). Under a rooted holder the default walk becomes `handle_ancestors_checked`, which offers each
+  context's values and handlers in the usual order and checks where an answer came from; the axis walk
+  checks per context too. For `Lazy`, the composer it keeps is `detached_holding()`: still no frames (so
+  `Lazy` still breaks cycles), but a new `holder` field carries the holder, consulted after the frames.
+- **Problems.** A test resolving the rooted type along an axis couldn't reach the axis check, because
+  nested calls fall back to the default axis; a constructor that resolves along an axis itself covers it.
+  The README's test totals had drifted; they were recounted.
+- **Verification:** the five CI commands pass; 6 new tests in `tests/scoped.rs` (now 21).
+
+### 52. Y2: custom lifestyles
+
+- **Request.** TASKS.md Y2: pluggable lifestyles (Go's `LifestyleProvider`, `LifestyleInit`) selected with
+  `#[handler(lifestyle = L)]`, and `Error::ScopeInactive` for a scoped resolution in an inactive context.
+- **Decisions.** `single`, `scoped` and `rooted` stay built in, with `Lifestyle::Custom` added, because
+  their cache cells, captive rules and disposal/contextual hooks live in `invoke` and `Scope`, and
+  rewriting them as providers wasn't simple. `trait LifestyleProvider { async fn get(&self, ctx:
+  &HandleContext<'_>, create: Create<'_>) -> Result<Outcome, Error> }` with a private `DynLifestyle` twin;
+  the binding is in `ctx.binding()`, so it isn't a separate parameter. It returns an `Outcome` rather than
+  an `Instance` so providers returning many values work. `Create` wraps the rest of the pipeline
+  (filters, method, open-provider check) as a boxed future that runs only if awaited. `invoke` calls the
+  provider after cycle detection and the frame push, where the cache lock would be; captive checks treat a
+  custom lifestyle as transient (its lifetime is unknown). One provider per binding, made with `Default`
+  in `describe()`, like a `#[resolver]`; `Binding::custom_lifestyle(l)` by hand. The macro's
+  `LifestyleOpt` gained `Custom(Type)` (no longer `Copy`), accepted on `#[handler]`, `#[provides]` and
+  `#[constructor]`, and conflicting with the other three. `Error::ScopeInactive { dependency }` is
+  checked before the cache, as Go's `getContext` checks the state first; a context that has fully ended
+  still fails earlier with `ContextEnded`, so the new error shows while it is ending.
+- **Problems.** The conflict message now names `lifestyle = ..`, so the `lifestyle_conflict` and
+  `unknown_handler_option` trybuild snapshots changed; the conflict case gained a custom lifestyle.
+- **Verification:** the five CI commands pass; 10 tests in `tests/lifestyle.rs` and a doctest on
+  `LifestyleProvider`.
 
 ### Possible next steps
 

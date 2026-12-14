@@ -127,9 +127,11 @@
 //! context and [`Context::child`] creates nested ones (for example per request), which
 //! can also hold per-request values via [`Context::store`] and per-request handlers via
 //! [`Context::add_handler`]. A `single` that depends,
-//! directly or through transients, on a scoped, rooted or stored value fails with
-//! [`Error::Captive`] instead of silently capturing it. Ending or dropping a context
-//! releases its instances; ending also ends its descendants.
+//! directly or through transients (or a [`Lazy`]), on a scoped, rooted or stored value
+//! fails with [`Error::Captive`] instead of silently capturing it; so does a `rooted`
+//! instance that depends on a scoped one or on a value that isn't the root's. Ending or
+//! dropping a context releases its instances; ending also ends its descendants. Custom
+//! lifestyles implement [`LifestyleProvider`].
 //!
 //! # Attribute reference
 //!
@@ -142,7 +144,7 @@
 //!
 //! - `#[handles]` — first parameter `&T` is the message (`&dyn Any` handles everything;
 //!   `&dyn Trait` handles every type declared with an [`Upcast`])
-//! - `#[provides(key = "..", named = "..", single | scoped | rooted, strict)]`
+//! - `#[provides(key = "..", named = "..", single | scoped | rooted | lifestyle = L, strict)]`
 //! - `#[provides(any, ..)]` — an open provider: first parameter `key: &Key`, returns
 //!   [`Instance`] or `Vec<Instance>` (optionally in `Option` / `Result`) and is offered
 //!   every key. `single` / `scoped` / `rooted` cache per requested key. Returning an instance of
@@ -159,7 +161,8 @@
 //! - `#[policy(P, key = "..", group = "..")]` — a method for your own [`Policy`]; its shape must fit
 //!   the policy's [`Variance`] (checked at compile time). Send with
 //!   [`Composer::policy`].
-//! - `#[constructor(single | scoped | rooted)]` — replaces the implicit `Default` constructor
+//! - `#[constructor(single | scoped | rooted | lifestyle = L)]` — replaces the implicit `Default`
+//!   constructor; `#[handler(..)]` takes the same lifestyles
 //! - `#[init]` — run after construction; may take `&mut self` and dependencies
 //! - `#[filter(F, required, order = N)]`, `#[skip_filters]`
 //!
@@ -208,6 +211,7 @@ mod graph;
 mod instance;
 mod key;
 mod layer;
+mod lifestyle;
 #[cfg(feature = "logs")]
 pub mod logs;
 pub mod maps;
@@ -235,6 +239,7 @@ pub use graph::{Traversing, TraversingAxis};
 pub use instance::Instance;
 pub use key::Key;
 pub use layer::{HandlerInstance, HandlerList, Interceptor, Proceed, Semantics};
+pub use lifestyle::{Create, LifestyleProvider};
 pub use options::{FromOptions, Options};
 pub use policy::{Creates, Handles, Maps, Policy, PolicyRef, Provides, Variance};
 pub use rt::{block_on, BoxFuture};

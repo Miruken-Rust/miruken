@@ -10,7 +10,7 @@ use std::sync::{Arc, Weak};
 use common::*;
 use miruken::{
     block_on, handler, Binding, BindingKind, Context, Describe, Error, HandlerDescriptor, Instance,
-    Key, Outcome, PolicyRef, Provides, Setup,
+    Key, Lazy, Outcome, PolicyRef, Provides, Setup,
 };
 
 // --- scoped handler types ------------------------------------------------------------
@@ -630,5 +630,326 @@ fn handlers_added_to_a_context_are_released_when_it_ends() {
             child.command(&Audit("late")).await,
             Err(Error::ContextEnded { .. })
         ));
+    })
+}
+
+// --- captives of rooted instances and of `Lazy` (Go's `isCompatibleWithParent`) ----------
+
+/// A rooted instance may not hold a scoped one: the context it came from ends first.
+struct RootedHoldsScoped {
+    _work: Arc<UnitOfWork>,
+}
+
+#[handler]
+impl RootedHoldsScoped {
+    #[constructor(rooted)]
+    fn new(work: Arc<UnitOfWork>) -> Self {
+        RootedHoldsScoped { _work: work }
+    }
+}
+
+/// Nor indirectly, through a transient.
+struct RootedHoldsRepository {
+    _repo: Arc<Repository>,
+}
+
+#[handler(rooted)]
+impl RootedHoldsRepository {
+    #[constructor]
+    fn new(repo: Arc<Repository>) -> Self {
+        RootedHoldsRepository { _repo: repo }
+    }
+}
+
+/// A rooted instance built from a stored value: only the root's will do.
+struct RootedHoldsStored {
+    id: u32,
+}
+
+#[handler]
+impl RootedHoldsStored {
+    #[constructor(rooted)]
+    fn new(id: Arc<RequestId>) -> Self {
+        RootedHoldsStored { id: id.0 }
+    }
+}
+
+/// A rooted instance built from a value a context-added handler provides.
+struct RootedHoldsTenant {
+    tenant: &'static str,
+}
+
+#[handler(rooted)]
+impl RootedHoldsTenant {
+    #[constructor]
+    fn new(tenant: Arc<Tenant>) -> Self {
+        RootedHoldsTenant { tenant: tenant.0 }
+    }
+}
+
+fn assert_rooted_captive(err: &Error, dependency: &str, holder: &str, stored: bool) {
+    assert!(
+        matches!(err, Error::Captive { dependency: d, single, stored: s, rooted: true }
+            if d.ends_with(dependency) && single.ends_with(holder) && *s == stored),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("rooted"), "{err}");
+}
+
+#[test]
+fn rooted_cannot_capture_scoped_dependencies() {
+    block_on(async {
+        let root = Setup::new()
+            .handler::<UnitOfWork>()
+            .handler::<Repository>()
+            .handler::<RootedHoldsScoped>()
+            .handler::<RootedHoldsRepository>()
+            .build();
+        let child = root.child();
+        for ctx in [&child, &root] {
+            // From the root too, as in Go: what it gets must not depend on who asks first.
+            let err = ctx
+                .resolve::<RootedHoldsScoped>()
+                .await
+                .map(|_| ())
+                .unwrap_err();
+            assert_rooted_captive(&err, "UnitOfWork", "RootedHoldsScoped", false);
+            let err = ctx
+                .resolve::<RootedHoldsRepository>()
+                .await
+                .map(|_| ())
+                .unwrap_err();
+            assert_rooted_captive(&err, "UnitOfWork", "RootedHoldsRepository", false);
+        }
+        // The scoped instance still resolves on its own.
+        assert!(child.resolve::<UnitOfWork>().await.unwrap().is_some());
+    })
+}
+
+#[test]
+fn rooted_can_hold_rooted_and_single_dependencies() {
+    block_on(async {
+        let root = rooted_setup().build();
+        let child = root.child();
+        let catalog = child.require::<Catalog>().await.unwrap();
+        assert!(Arc::ptr_eq(
+            &catalog.settings,
+            &root.require::<Settings>().await.unwrap()
+        ));
+        // `Pool` is rooted, provided by a single.
+        assert_eq!(child.require::<Pool>().await.unwrap().0, 1);
+    })
+}
+
+#[test]
+fn rooted_takes_values_stored_in_the_root_only() {
+    block_on(async {
+        let setup = || Setup::new().handler::<RootedHoldsStored>();
+
+        // Stored in the root: shared by the whole tree, resolved from a child.
+        let root = setup().build();
+        root.store(RequestId(1));
+        let child = root.child();
+        assert_eq!(child.require::<RootedHoldsStored>().await.unwrap().id, 1);
+
+        // Stored only in the child.
+        let root = setup().build();
+        let child = root.child();
+        child.store(RequestId(2));
+        let err = child
+            .resolve::<RootedHoldsStored>()
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_rooted_captive(&err, "RequestId", "RootedHoldsStored", true);
+
+        // A child's value hiding the root's.
+        let root = setup().build();
+        root.store(RequestId(1));
+        let child = root.child();
+        child.store(RequestId(2));
+        let err = child
+            .resolve::<RootedHoldsStored>()
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_rooted_captive(&err, "RequestId", "RootedHoldsStored", true);
+
+        // A per-call value, even on the root.
+        let root = setup().build();
+        let err = root
+            .with(RequestId(3))
+            .resolve::<RootedHoldsStored>()
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_rooted_captive(&err, "RequestId", "RootedHoldsStored", true);
+    })
+}
+
+#[test]
+fn rooted_takes_values_from_handlers_added_to_the_root_only() {
+    block_on(async {
+        let root = Setup::new().handler::<RootedHoldsTenant>().build();
+        root.add_handler(TenantProvider("acme"));
+        let child = root.child();
+        assert_eq!(
+            child.require::<RootedHoldsTenant>().await.unwrap().tenant,
+            "acme"
+        );
+
+        let root = Setup::new().handler::<RootedHoldsTenant>().build();
+        let child = root.child();
+        child.add_handler(TenantProvider("globex"));
+        let err = child
+            .resolve::<RootedHoldsTenant>()
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_rooted_captive(&err, "Tenant", "RootedHoldsTenant", true);
+    })
+}
+
+/// A single holding a `Lazy` of a scoped type.
+struct SingleHoldsLazy {
+    work: Lazy<UnitOfWork>,
+}
+
+#[handler(single)]
+impl SingleHoldsLazy {
+    #[constructor]
+    fn new(work: Lazy<UnitOfWork>) -> Self {
+        SingleHoldsLazy { work }
+    }
+}
+
+/// A rooted instance holding a `Lazy` of a scoped type.
+struct RootedHoldsLazy {
+    work: Lazy<UnitOfWork>,
+}
+
+#[handler(rooted)]
+impl RootedHoldsLazy {
+    #[constructor]
+    fn new(work: Lazy<UnitOfWork>) -> Self {
+        RootedHoldsLazy { work }
+    }
+}
+
+/// A transient holding a `Lazy` of a scoped type: nothing outlives the context.
+struct TransientHoldsLazy {
+    work: Lazy<UnitOfWork>,
+}
+
+#[handler]
+impl TransientHoldsLazy {
+    #[constructor]
+    fn new(work: Lazy<UnitOfWork>) -> Self {
+        TransientHoldsLazy { work }
+    }
+}
+
+/// A single holding a `Lazy` of a stored value.
+struct SingleHoldsLazyStored {
+    id: Lazy<RequestId>,
+}
+
+#[handler(single)]
+impl SingleHoldsLazyStored {
+    #[constructor]
+    fn new(id: Lazy<RequestId>) -> Self {
+        SingleHoldsLazyStored { id }
+    }
+}
+
+#[test]
+fn lazy_keeps_the_captive_check() {
+    block_on(async {
+        let root = Setup::new()
+            .handler::<UnitOfWork>()
+            .handler::<SingleHoldsLazy>()
+            .handler::<RootedHoldsLazy>()
+            .handler::<TransientHoldsLazy>()
+            .handler::<SingleHoldsLazyStored>()
+            .build();
+        let child = root.child();
+        child.store(RequestId(5));
+
+        // Building the holders succeeds; forcing the `Lazy` fails.
+        let single = child.require::<SingleHoldsLazy>().await.unwrap();
+        let err = single.work.get().await.map(|_| ()).unwrap_err();
+        assert!(
+            matches!(&err, Error::Captive { dependency, single, stored: false, rooted: false }
+                if dependency.ends_with("UnitOfWork") && single.ends_with("SingleHoldsLazy")),
+            "{err:?}"
+        );
+
+        let rooted = child.require::<RootedHoldsLazy>().await.unwrap();
+        let err = rooted.work.get().await.map(|_| ()).unwrap_err();
+        assert_rooted_captive(&err, "UnitOfWork", "RootedHoldsLazy", false);
+
+        let stored = child.require::<SingleHoldsLazyStored>().await.unwrap();
+        let err = stored.id.get().await.map(|_| ()).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                Error::Captive {
+                    stored: true,
+                    rooted: false,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+
+        let transient = child.require::<TransientHoldsLazy>().await.unwrap();
+        assert!(Arc::ptr_eq(
+            &transient.work.get().await.unwrap(),
+            &child.require::<UnitOfWork>().await.unwrap()
+        ));
+    })
+}
+
+/// A rooted instance whose constructor resolves along an axis itself.
+struct RootedSearchesChildren {
+    id: Option<u32>,
+}
+
+#[handler]
+impl RootedSearchesChildren {
+    #[constructor(rooted)]
+    async fn new(composer: miruken::Composer) -> Result<Self, Error> {
+        let id = composer
+            .axis(miruken::TraversingAxis::SelfOrChild)
+            .resolve::<RequestId>()
+            .await?;
+        Ok(RootedSearchesChildren {
+            id: id.map(|id| id.0),
+        })
+    }
+}
+
+#[test]
+fn rooted_takes_values_along_an_axis_from_the_root_only() {
+    block_on(async {
+        let root = Setup::new().handler::<RootedSearchesChildren>().build();
+        root.store(RequestId(6));
+        let child = root.child();
+        child.store(RequestId(7));
+        // The root itself comes first on the axis.
+        assert_eq!(
+            root.require::<RootedSearchesChildren>().await.unwrap().id,
+            Some(6)
+        );
+
+        let root = Setup::new().handler::<RootedSearchesChildren>().build();
+        let child = root.child();
+        child.store(RequestId(7));
+        let err = root
+            .resolve::<RootedSearchesChildren>()
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_rooted_captive(&err, "RequestId", "RootedSearchesChildren", true);
     })
 }

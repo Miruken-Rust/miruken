@@ -13,19 +13,25 @@ pub enum Error {
     Unresolved { dependency: String, reason: String },
     /// A dependency cycle was detected while resolving.
     Cycle { path: Vec<String> },
-    /// A `single` would capture a scoped instance or a value stored in a context,
-    /// which lives shorter than the singleton.
+    /// A `single` (or a `rooted` instance) would capture a scoped instance or a
+    /// value stored in a context, which lives shorter than it does.
     Captive {
         dependency: String,
+        /// The `single` (or, with `rooted`, the rooted type) holding the dependency.
         single: String,
         /// The dependency is a stored context value rather than a scoped instance.
         stored: bool,
+        /// The holder is a `rooted` instance rather than a `single`.
+        rooted: bool,
     },
     /// A graph walk reached a node twice (Go's `TraversalCircularityError`); `node`
     /// is the node's `Debug` text.
     TraversalCycle { node: String },
     /// The context has ended; it no longer handles callbacks.
     ContextEnded { callback: String },
+    /// A `scoped` or `rooted` instance was resolved in a context that is ending or
+    /// has ended (Go's `ErrScopeInactiveContext`); `dependency` is the requested key.
+    ScopeInactive { dependency: String },
     /// A value had a different type than required, e.g. a response or a provided
     /// instance.
     TypeMismatch {
@@ -131,17 +137,25 @@ impl fmt::Display for Error {
             Error::Captive {
                 dependency,
                 single,
-                stored: true,
-            } => write!(
-                f,
-                "{dependency} is stored in a context and cannot be injected into single {single}"
-            ),
-            Error::Captive {
-                dependency, single, ..
-            } => write!(
-                f,
-                "scoped {dependency} cannot be injected into single {single}"
-            ),
+                stored,
+                rooted,
+            } => {
+                let holder = if *rooted { "rooted" } else { "single" };
+                if *stored {
+                    write!(
+                        f,
+                        "{dependency} is stored in a context and cannot be injected into {holder} {single}"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "scoped {dependency} cannot be injected into {holder} {single}"
+                    )
+                }
+            }
+            Error::ScopeInactive { dependency } => {
+                write!(f, "cannot scope {dependency} to an inactive context")
+            }
             Error::ContextEnded { callback } => {
                 write!(f, "context has ended; cannot handle {callback}")
             }
