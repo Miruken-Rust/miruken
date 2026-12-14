@@ -155,7 +155,7 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] Q3 | Map into an existing target | — |
 | [x] Q4 | Port the remaining `maps` tests | Q1, Q2, Q3 |
 | [x] Q5 | `creates` by string key and Go's type-name polymorphism | — |
-| [ ] X1 | Context state, end reasons, unwind, children and root | — |
+| [x] X1 | Context state, end reasons, unwind, children and root | — |
 | [ ] X2 | Context observers | X1 |
 | [ ] X3 | Graph traversal | — |
 | [ ] X4 | Dispatch along an axis | X3, B1 |

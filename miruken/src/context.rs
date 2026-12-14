@@ -1,7 +1,8 @@
+use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use crate::rt::InstanceCell;
@@ -17,6 +18,92 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 type ScopedCache = HashMap<(usize, Key), InstanceCell>;
 
+/// The lifecycle state of a [`Context`] (Go's `context.State`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ContextState {
+    /// Handling callbacks; the initial state.
+    Active,
+    /// [Ending](Context::end_with): its children are being ended.
+    Ending,
+    /// Ended: its scoped instances, stored values and added handlers are released and
+    /// further callbacks fail with [`Error::ContextEnded`].
+    Ended,
+}
+
+impl ContextState {
+    const ACTIVE: u8 = 0;
+    const ENDING: u8 = 1;
+    const ENDED: u8 = 2;
+
+    fn from_u8(state: u8) -> Self {
+        match state {
+            Self::ACTIVE => ContextState::Active,
+            Self::ENDING => ContextState::Ending,
+            _ => ContextState::Ended,
+        }
+    }
+}
+
+/// Why a [`Context`] ended (Go's `context.Reason`, or any value passed to `End`).
+#[derive(Clone)]
+#[non_exhaustive]
+pub enum EndReason {
+    /// [`Context::end`] with no particular reason (Go's `End(nil)`).
+    Ended,
+    /// The context had already ended, e.g. a child created from an ended context
+    /// (Go's `ReasonAlreadyEnded`).
+    AlreadyEnded,
+    /// Ended because its parent ended or was [unwound](Context::unwind)
+    /// (Go's `ReasonUnwinded`).
+    Unwound,
+    /// Ended by disposal (Go's `ReasonDisposed`).
+    Disposed,
+    /// An application-defined reason; see [`EndReason::custom`].
+    Custom(Arc<dyn Any + Send + Sync>),
+}
+
+impl EndReason {
+    /// A [`Custom`](EndReason::Custom) reason holding `value`.
+    pub fn custom<T: Any + Send + Sync>(value: T) -> Self {
+        EndReason::Custom(Arc::new(value))
+    }
+
+    /// The value of a [`Custom`](EndReason::Custom) reason, if it is a `T`.
+    pub fn downcast_ref<T: Any>(&self) -> Option<&T> {
+        match self {
+            EndReason::Custom(value) => value.downcast_ref(),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Debug for EndReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EndReason::Ended => f.write_str("Ended"),
+            EndReason::AlreadyEnded => f.write_str("AlreadyEnded"),
+            EndReason::Unwound => f.write_str("Unwound"),
+            EndReason::Disposed => f.write_str("Disposed"),
+            EndReason::Custom(_) => f.write_str("Custom(..)"),
+        }
+    }
+}
+
+/// Custom reasons are equal when they share the same value (`Arc::ptr_eq`).
+impl PartialEq for EndReason {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (EndReason::Custom(a), EndReason::Custom(b)) => Arc::ptr_eq(a, b),
+            (EndReason::Ended, EndReason::Ended)
+            | (EndReason::AlreadyEnded, EndReason::AlreadyEnded)
+            | (EndReason::Unwound, EndReason::Unwound)
+            | (EndReason::Disposed, EndReason::Disposed) => true,
+            _ => false,
+        }
+    }
+}
+
 /// The state behind one [`Context`]: `scoped` instances and stored values.
 pub(crate) struct Scope {
     parent: Option<Arc<Scope>>,
@@ -28,7 +115,8 @@ pub(crate) struct Scope {
     /// (one binding answers many keys when it is an open provider).
     cache: Mutex<ScopedCache>,
     children: Mutex<Vec<Weak<Scope>>>,
-    ended: AtomicBool,
+    state: AtomicU8,
+    reason: Mutex<Option<EndReason>>,
 }
 
 impl Scope {
@@ -39,23 +127,40 @@ impl Scope {
             handlers: HandlerList::new(),
             cache: Mutex::new(HashMap::new()),
             children: Mutex::new(Vec::new()),
-            ended: AtomicBool::new(false),
+            state: AtomicU8::new(ContextState::ACTIVE),
+            reason: Mutex::new(None),
         })
     }
 
     fn child(self: &Arc<Self>) -> Arc<Scope> {
+        let ended = self.state() != ContextState::Active;
         let child = Arc::new(Scope {
             parent: Some(self.clone()),
             values: Mutex::new(Vec::new()),
             handlers: HandlerList::new(),
             cache: Mutex::new(HashMap::new()),
             children: Mutex::new(Vec::new()),
-            ended: AtomicBool::new(self.is_ended()),
+            state: AtomicU8::new(if ended {
+                ContextState::ENDED
+            } else {
+                ContextState::ACTIVE
+            }),
+            reason: Mutex::new(ended.then_some(EndReason::AlreadyEnded)),
         });
-        let mut children = lock(&self.children);
-        children.retain(|c| c.strong_count() > 0);
-        children.push(Arc::downgrade(&child));
+        if !ended {
+            let mut children = lock(&self.children);
+            children.retain(|c| c.strong_count() > 0);
+            children.push(Arc::downgrade(&child));
+        }
         child
+    }
+
+    /// The live children, in creation order.
+    fn children(&self) -> Vec<Arc<Scope>> {
+        lock(&self.children)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect()
     }
 
     /// The top of this scope's chain (itself when it has no parent).
@@ -67,8 +172,12 @@ impl Scope {
         scope.clone()
     }
 
+    fn state(&self) -> ContextState {
+        ContextState::from_u8(self.state.load(Ordering::Acquire))
+    }
+
     pub(crate) fn is_ended(&self) -> bool {
-        self.ended.load(Ordering::Acquire)
+        self.state() == ContextState::Ended
     }
 
     /// The cache cell for a scoped binding in this scope.
@@ -158,14 +267,36 @@ impl Scope {
         result
     }
 
-    fn end(&self) {
-        if self.ended.swap(true, Ordering::AcqRel) {
+    /// Ends the children, the most recent first (Go's `Unwind`).
+    fn unwind(&self, reason: &EndReason) {
+        for child in self.children().iter().rev() {
+            child.end(reason.clone());
+        }
+    }
+
+    /// Go's `End`: Active → Ending, unwind the children, → Ended, then release
+    /// what the scope holds. Does nothing unless active.
+    fn end(self: &Arc<Self>, reason: EndReason) {
+        if self
+            .state
+            .compare_exchange(
+                ContextState::ACTIVE,
+                ContextState::ENDING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
             return;
         }
-        let children = std::mem::take(&mut *lock(&self.children));
-        for child in children.iter().filter_map(Weak::upgrade) {
-            child.end();
+        *lock(&self.reason) = Some(reason);
+        self.unwind(&EndReason::Unwound);
+        self.state.store(ContextState::ENDED, Ordering::Release);
+        if let Some(parent) = &self.parent {
+            let me = Arc::as_ptr(self);
+            lock(&parent.children).retain(|c| c.as_ptr() != me && c.strong_count() > 0);
         }
+        lock(&self.children).clear();
         // Drop the instances outside the locks: their Drop impls may use the context.
         let values = std::mem::take(&mut *lock(&self.values));
         let handlers = self.handlers.take();
@@ -197,6 +328,13 @@ impl Scope {
 /// [ended](Context::end) or its last clone is dropped. Ending a context also ends its
 /// descendants. A scoped instance that keeps its own `Context` alive is a reference
 /// cycle: call `end()` to break it.
+///
+/// A context moves from [`ContextState::Active`] through `Ending` to `Ended`
+/// ([`state`](Context::state)). It knows its [`parent`](Context::parent),
+/// [`root`](Context::root) and live [`children`](Context::children); a parent holds its
+/// children weakly, so a child whose last clone is dropped is no longer listed.
+///
+/// Two `Context` values are equal when they are the same context.
 #[derive(Clone)]
 pub struct Context {
     composer: Composer,
@@ -216,9 +354,39 @@ impl Context {
 
     /// The parent context, if any.
     pub fn parent(&self) -> Option<Context> {
-        self.composer.scope().parent.clone().map(|scope| Context {
+        self.composer
+            .scope()
+            .parent
+            .clone()
+            .map(|scope| self.at(scope))
+    }
+
+    /// The top of this context's tree: itself when it has no parent (Go's `Root`).
+    pub fn root(&self) -> Context {
+        self.at(self.composer.scope().root())
+    }
+
+    /// The live children of this context, in creation order (Go's `Children`). An
+    /// ended child, or one whose last clone was dropped, is not listed.
+    pub fn children(&self) -> Vec<Context> {
+        self.composer
+            .scope()
+            .children()
+            .into_iter()
+            .map(|scope| self.at(scope))
+            .collect()
+    }
+
+    /// Whether this context has live [`children`](Context::children) (Go's
+    /// `HasChildren`).
+    pub fn has_children(&self) -> bool {
+        !self.composer.scope().children().is_empty()
+    }
+
+    fn at(&self, scope: Arc<Scope>) -> Context {
+        Context {
             composer: self.composer.with_scope(scope),
-        })
+        }
     }
 
     /// Makes `value` resolvable (as `T`) from this context and its descendants
@@ -272,11 +440,46 @@ impl Context {
     }
 
     /// Ends this context and its descendants: their scoped instances and stored
-    /// values are released, and further callbacks fail.
+    /// values are released, and further callbacks fail. Same as
+    /// [`end_with(EndReason::Ended)`](Context::end_with).
     pub fn end(&self) {
-        self.composer.scope().end();
+        self.end_with(EndReason::Ended);
     }
 
+    /// Ends this context for `reason` (Go's `End`): it becomes
+    /// [`Ending`](ContextState::Ending), ends its children (most recent first, for
+    /// [`EndReason::Unwound`]), becomes [`Ended`](ContextState::Ended) and releases its
+    /// scoped instances, stored values and added handlers. It leaves its parent's
+    /// [`children`](Context::children). Does nothing if it is not active.
+    pub fn end_with(&self, reason: EndReason) {
+        self.composer.scope().end(reason);
+    }
+
+    /// Ends every child of this context, most recent first, for
+    /// [`EndReason::Unwound`], and returns this context, still active (Go's
+    /// `Unwind`).
+    pub fn unwind(&self) -> Context {
+        self.composer.scope().unwind(&EndReason::Unwound);
+        self.clone()
+    }
+
+    /// [Unwinds](Context::unwind) the [root](Context::root) and returns it (Go's
+    /// `UnwindToRoot`): every context in the tree but the root ends.
+    pub fn unwind_to_root(&self) -> Context {
+        self.root().unwind()
+    }
+
+    /// The lifecycle state (Go's `State`).
+    pub fn state(&self) -> ContextState {
+        self.composer.scope().state()
+    }
+
+    /// Why this context ended; `None` while it is active.
+    pub fn end_reason(&self) -> Option<EndReason> {
+        lock(&self.composer.scope().reason).clone()
+    }
+
+    /// Whether the context has [ended](ContextState::Ended).
     pub fn is_ended(&self) -> bool {
         self.composer.scope().is_ended()
     }
@@ -295,6 +498,14 @@ impl Deref for Context {
     }
 }
 
+impl PartialEq for Context {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(self.composer.scope(), other.composer.scope())
+    }
+}
+
+impl Eq for Context {}
+
 impl fmt::Debug for Context {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut depth = 0;
@@ -305,7 +516,7 @@ impl fmt::Debug for Context {
         }
         f.debug_struct("Context")
             .field("depth", &depth)
-            .field("ended", &self.is_ended())
+            .field("state", &self.state())
             .finish()
     }
 }

@@ -221,7 +221,7 @@ pub use binding::{Binding, BindingKind, Describe, HandlerDescriptor, Invocation,
 pub use callback::{Callback, CallbackBuilder, Outcome};
 pub use composer::{Composer, Handler, PolicyCall};
 pub use constraint::Constraint;
-pub use context::Context;
+pub use context::{Context, ContextState, EndReason};
 pub use dependency::{DepSpec, Dependency, Lazy, Resolver};
 pub use effect::{Cascade, Effect, EffectList, Effects};
 pub use error::{Error, HandleResult};

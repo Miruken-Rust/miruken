@@ -567,6 +567,16 @@ request.end();                                     // or drop it: releases scope
   `Error::Captive` naming both types.
 - Ending a context ends its descendants, and later calls on them fail. A child created from an ended
   context starts ended.
+- **State and end reasons** (Go's `State` and `End(reason)`). `ctx.state()` is `ContextState::Active`,
+  `Ending` (its children are being ended) or `Ended`. `ctx.end_with(reason)` ends it for an `EndReason`
+  (`Ended`, `AlreadyEnded`, `Unwound`, `Disposed` or `EndReason::custom(value)`, read back with
+  `downcast_ref`); `end()` is `end_with(EndReason::Ended)`. Its children end first, most recent first, for
+  `Unwound`, and `ctx.end_reason()` reports why it ended. Ending an ended context does nothing.
+- **The tree** (Go's `Root`, `Children`, `Unwind`). `ctx.root()`, `ctx.parent()`, `ctx.children()` (live
+  children in creation order) and `ctx.has_children()`. A parent holds its children weakly: a child that
+  ended, or whose last clone was dropped, is no longer listed. `ctx.unwind()` ends every child and returns
+  the context, still active; `ctx.unwind_to_root()` does that from the root and returns it. Two `Context`
+  values are `==` when they are the same context.
 
 ### Per-call builders
 
@@ -1283,6 +1293,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `effect.Async`, `effect.Group` | not ported | effects already run in order and are awaited |
 | `SetValidationOutcome` on the source | outcome returned (or carried in `Error::Validation`) | sources are shared references |
 | govalidator / play-validator adapters | `validates::validator` and `validates::garde` adapters (features), registered per type | Rust's validation crates are `validator` and `garde`; traits can't be detected at runtime |
+| `Context.End(reason any)`, `Unwind(reason)`, `Children()` | `end_with(EndReason)`, `unwind()` (always `Unwound`), `children()` | a reason is an enum with a `Custom` case; children are held weakly, so a dropped child leaves the list (Go keeps them until they end); `NewChild` on an ended context starts the child ended instead of panicking |
 | `context.AddHandlers(handlers...)`, `InsertHandlers`, `RemoveHandlers` | `ctx.add_handler(h)` / `add_shared_handler(arc)`, `insert_handler(i, h)`, `remove_handler::<T>()`, `handlers()` | removal matches the type, not an instance |
 | `miruken.BuildUp(h, builders...)`, `ComposeBuilders`, `PipeBuilders` | builder methods on `Composer` that return a composer with one more layer: `ctx.with(v).best_effort()` | chaining composes; no handler decoration |
 | `With(values...)`, `AddHandlers(h, handlers...)` per call | `ctx.with(v)` / `with_shared(arc)`, `with_handler(h)` / `with_handlers([HandlerInstance, ..])` | |
@@ -1444,6 +1455,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `tests/filters.rs` (6) | order, abort, `skip_filters` + `required`, `order = N`, unresolvable filters, handler and global filters |
 | `tests/async.rs` (7) | async methods everywhere, `Send` futures, async filters, `Lazy`, `single` across 8 threads, cancelled construction |
 | `tests/scoped.rs` (15) | per-context instances, stored values, per-request data, captive dependencies, `end()`/drop, `Context` injection, the `rooted` lifestyle (by hand and with the macro, release with the root, captive), handlers added to a context (visibility, providers, nearest first, captive, release) |
+| `tests/context.rs` (19) | port of Go's context test (InitiallyActive, GetSelf through injection, RootNoParent, GetRootContext, GetParentContext, NoChildrenByDefault, ChildrenAvailable, Handlers, End, EndChild, EndWhenDisposed, Unwind, UnwindRoot, Store); dropped and ended children leave the list, the first end reason is kept, custom reasons, a child of an ended context, release after the children end, an unwound context stays usable |
 | `tests/open.rs` (8) | open providers: keys, combining, per-key `single`/`scoped`, many trait objects, type check, recursion, real cycles |
 | `tests/policies.rs` (7) | `Maps` (types and formats), `Creates`, custom contravariant/covariant policies, isolation, variance misuse |
 | `tests/maps.rs` (19) | port of Go's maps test: `It` (Out, Into in place, IntoPtr as a returned value replacing the target, Open with an `Instance` result, ToMap, FromMap, Format with `to`/`from` and `map_into` under a `Format` constraint, All, Invalid as invalid formats), `Format` (StartsWith, EndsWith, Pattern with the `regex` feature); direction, formats vs plain maps, params, `*` on bindings and calls, parsing, `map_into` with nothing to map, `Format::to` panicking |
@@ -3085,6 +3097,28 @@ reader).
   warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features` and
   `cargo doc --no-deps -p miruken` (no warnings) all pass; 19 new tests in `tests/maps.rs`, 6 in
   `tests/request_all.rs`, 8 in `tests/creates.rs`, 4 in `tests/json.rs`, a UI case and three doctests.
+
+### 45. X1: context state, end reasons, unwind, children and root
+
+- **Request.** TASKS.md X1: Go's `State` (Active, Ending, Ended), `End(reason)`, `Unwind`, `UnwindToRoot`,
+  `Children`, `HasChildren` and `Root`.
+- **Decisions.** `Scope` keeps its state in an `AtomicU8` (replacing the `ended` flag) and the reason in a
+  `Mutex<Option<EndReason>>`. `end` follows Go's order: a compare-and-swap from Active to Ending (so only
+  the first end wins and keeps its reason), unwind the children most recent first for `Unwound`, store
+  Ended, leave the parent's child list, then release the values, handlers and cache outside the locks as
+  before. Callbacks fail only once Ended, as in Go, where handling during Ending still works. `EndReason`
+  adds an `Ended` case for plain `end()` (Go passes `nil`); `Custom` holds an `Arc<dyn Any + Send + Sync>`
+  and compares by pointer, so `EndReason` is `PartialEq` without requiring it of custom values.
+  `end_reason()` exposes the reason now; X2's observers will receive it. Children stay weak references
+  (making them strong would keep every un-ended request context alive), so `children()` lists the live
+  ones; a child of an ended context is no longer added to the list. `unwind()` and `unwind_to_root()`
+  return an owned `Context`. `Context` is now `PartialEq`/`Eq` by scope identity, which the Go `Same`
+  assertions need. `dispose()` is left to X6; `EndReason::Disposed` exists for it.
+- **Problems.** Go's GetSelf resolves `*Context` from the context; here `Context` is an injected
+  `Dependency`, not a resolvable value, so the port checks it through a handler parameter.
+- **Verification:** `cargo fmt --all --check`, `cargo clippy --workspace --all-features --all-targets -D
+  warnings`, `cargo test --workspace --all-features`, `cargo test --workspace --no-default-features` and
+  `cargo doc --no-deps -p miruken` (no warnings) all pass; 19 new tests in `tests/context.rs`.
 
 ### Possible next steps
 
