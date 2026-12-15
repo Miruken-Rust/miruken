@@ -1,17 +1,46 @@
 //! Async plumbing shared by the crate, on the runtime-agnostic `futures` crate, and the
 //! [`Spawn`] service for work in the background.
 
-use std::sync::Arc;
+use std::future::Future;
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 
 pub use futures::executor::block_on;
 pub use futures::future::BoxFuture;
 
-use crate::Outcome;
+use crate::{Error, Outcome};
 
 /// The cached instance of a `single` or `scoped` binding. The lock is held while the
 /// instance is built, so concurrent callers wait for that one construction; dropping
 /// the guard (cancellation, failure) lets the next caller try.
 pub(crate) type InstanceCell = Arc<futures::lock::Mutex<Option<Outcome>>>;
+
+/// Awaits `future` for at most `after`, else fails with [`Error::Timeout`] naming
+/// `operation`. The timer is a thread, so it works on any runtime; it ends as soon as
+/// this returns or is dropped.
+pub(crate) async fn timeout<F: Future>(
+    after: Duration,
+    operation: &'static str,
+    future: F,
+) -> Result<F::Output, Error> {
+    use futures::future::{select, Either};
+
+    let (expired, expiry) = futures::channel::oneshot::channel();
+    // Nothing is sent: dropping `_running` wakes the thread.
+    let (_running, finished) = mpsc::channel::<()>();
+    std::thread::Builder::new()
+        .name("miruken-timeout".into())
+        .spawn(move || {
+            if finished.recv_timeout(after) == Err(mpsc::RecvTimeoutError::Timeout) {
+                let _ = expired.send(());
+            }
+        })
+        .map_err(Error::failed)?;
+    match select(std::pin::pin!(future), expiry).await {
+        Either::Left((output, _)) => Ok(output),
+        Either::Right(_) => Err(Error::Timeout { operation, after }),
+    }
+}
 
 /// Runs futures in the background. The crate doesn't depend on an async runtime, so
 /// [`effect::Async`](crate::effect::Async) resolves a `dyn Spawn` through the composer:

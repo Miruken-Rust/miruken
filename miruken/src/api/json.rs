@@ -1489,6 +1489,7 @@ impl JsonTypes {
 ///
 /// [`register`](Feature::register) gives a type an id for polymorphic json, and also
 /// registers `Vec<T>` as `"[]id"`.
+#[derive(Clone)]
 pub struct Feature {
     registry: TypeRegistry,
 }
@@ -1538,9 +1539,11 @@ impl Default for Feature {
 
 impl crate::Feature for Feature {
     fn install(self, setup: Setup) -> Setup {
-        setup
-            .install(super::Feature)
-            .instance(JsonTypes(Arc::new(self.registry)))
+        setup.instance(JsonTypes(Arc::new(self.registry)))
+    }
+
+    fn depends_on(&self) -> Vec<Box<dyn crate::DynFeature>> {
+        vec![Box::new(super::Feature)]
     }
 }
 

@@ -38,8 +38,8 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
   (`#[handles] fn greet(..)` becomes a handler type `greet`). `&self` is optional on handles, provides and policy
   methods: leave it out when the method needs no handler state. Behaviour is the same either way.
 - `Setup::new().handler::<T>().instance(t).raw(h).filter_spec(spec).install(feature).build()` returns a
-  `Context`, which derefs to a `Composer`. See `miruken/src/setup.rs`. `Feature` is the trait for
-  reusable setup bundles.
+  `Context`, which derefs to a `Composer`. See `miruken/src/setup.rs`. `Feature` (`feature.rs`) is the trait
+  for reusable setup bundles; they install at build, after the setup's own registrations.
 - `Composer`: `command`, `command_all`, `request::<R>`, `resolve::<T>`, `require::<T>`, `policy::<P>()`,
   `map`/`map_to`, `create`, `batch`, `batcher::<B>()`, `validate`; the `api` methods `post`, `send`,
   `publish`, `send_message`, `concurrent`, `sequential`, `send_routed`; and `stash()`. See
@@ -166,10 +166,10 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] F1 | Filter stages, filtered scopes and `Next` helpers | — |
 | [x] E1 | `effect::Async`, `effect::Group`, `effect::ensure` | — |
 | [x] E2 | Batch completion results and `RouteReply` | — |
-| [ ] U1 | Fallible features, feature closures and feature sets | — |
-| [ ] U2 | Feature dependencies, install-once and overrides | U1 |
-| [ ] U3 | After-install hooks and bootstrap | U1 |
-| [ ] U4 | Excluding specs and observing bindings | — |
+| [x] U1 | Fallible features, feature closures and feature sets | — |
+| [x] U2 | Feature dependencies, install-once and overrides | U1 |
+| [x] U3 | After-install hooks and bootstrap | U1 |
+| [x] U4 | Excluding specs and observing bindings | — |
 | [ ] N1 | Stash entries keyed by name | — |
 | [ ] N2 | `Timespan` | — |
 | [ ] N3 | Port the remaining `api` and json tests | E2, N1, Q5 |

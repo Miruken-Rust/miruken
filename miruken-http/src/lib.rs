@@ -92,8 +92,9 @@ pub use server::{router, StatusCodeMapper, STATUS_CODE};
 /// [`HttpRouter`] client (Go's `http.Feature()` and `httpsrv.Feature()`).
 ///
 /// Message types are registered here, or on a `json::Feature` given to
-/// [`with_json`](Feature::with_json). Install only one json feature per context: each
-/// holds its own type registry.
+/// [`with_json`](Feature::with_json). A context has one json feature: each holds its
+/// own type registry, so a `json::Feature` the application installs itself replaces
+/// this one's, registered types included.
 #[must_use]
 pub struct Feature {
     json: json::Feature,
@@ -128,10 +129,11 @@ impl Default for Feature {
 
 impl miruken::Feature for Feature {
     fn install(self, setup: Setup) -> Setup {
-        setup
-            .install(self.json)
-            .handler::<StatusCodeMapper>()
-            .handler::<HttpRouter>()
+        setup.handler::<StatusCodeMapper>().handler::<HttpRouter>()
+    }
+
+    fn depends_on(&self) -> Vec<Box<dyn miruken::DynFeature>> {
+        vec![Box::new(self.json.clone())]
     }
 }
 

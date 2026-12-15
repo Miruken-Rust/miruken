@@ -66,6 +66,12 @@ pub enum Error {
     /// An [`effect::Async`](crate::effect::Async) effect found no
     /// [`Spawn`](crate::rt::Spawn) service to run on.
     NoSpawner,
+    /// Every [`Bootstrap`](crate::Bootstrap)'s startup or shutdown (`operation`) together
+    /// took longer than allowed.
+    Timeout {
+        operation: &'static str,
+        after: std::time::Duration,
+    },
     /// A batched route failed, so its requests were canceled.
     BatchCanceled(Box<Error>),
     /// Json encoding or decoding failed.
@@ -119,6 +125,23 @@ impl Error {
     pub fn not_handled(callback: impl fmt::Debug) -> Self {
         Error::NotHandled {
             callback: format!("{callback:?}"),
+        }
+    }
+
+    /// Combines `errors` (Go's `errors.Join`): `None` without any, the error itself if
+    /// there is one, else a flat [`Error::Multiple`].
+    pub(crate) fn join(errors: impl IntoIterator<Item = Error>) -> Option<Error> {
+        let mut all = Vec::new();
+        for error in errors {
+            match error {
+                Error::Multiple(errors) => all.extend(errors),
+                e => all.push(e),
+            }
+        }
+        if all.len() > 1 {
+            Some(Error::Multiple(all))
+        } else {
+            all.pop()
         }
     }
 
@@ -188,6 +211,9 @@ impl fmt::Display for Error {
                 "no `rt::Spawn` service to run an async effect; install `rt::TokioSpawn` \
                  (`tokio` feature) or provide a `dyn Spawn`",
             ),
+            Error::Timeout { operation, after } => {
+                write!(f, "{operation} timed out after {after:?}")
+            }
             Error::BatchCanceled(cause) => write!(f, "batch canceled: {cause}"),
             #[cfg(feature = "json")]
             Error::Json(e) => write!(f, "{e}"),
@@ -382,22 +408,8 @@ impl HandleResult {
     }
 
     fn combine(handled: bool, stop: bool, e1: Option<Error>, e2: Option<Error>) -> Self {
-        let error = match (e1, e2) {
-            (Some(e1), Some(e2)) => {
-                let mut all = match e1 {
-                    Error::Multiple(errors) => errors,
-                    e => vec![e],
-                };
-                match e2 {
-                    Error::Multiple(errors) => all.extend(errors),
-                    e => all.push(e),
-                }
-                Some(Error::Multiple(all))
-            }
-            (e1, e2) => e1.or(e2),
-        };
         let result = Self::new(handled, stop);
-        match error {
+        match Error::join(e1.into_iter().chain(e2)) {
             Some(e) => result.with_error(e),
             None => result,
         }

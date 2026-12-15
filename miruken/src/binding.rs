@@ -529,6 +529,12 @@ impl HandlerDescriptor {
         self.type_id
     }
 
+    /// Whether this describes the handler type `T`.
+    pub fn is<T: 'static>(&self) -> bool {
+        self.type_id == TypeId::of::<T>()
+    }
+
+    /// The handler's bindings, in declaration order.
     pub fn bindings(&self) -> &[Binding] {
         &self.bindings
     }

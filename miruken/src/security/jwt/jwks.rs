@@ -180,21 +180,31 @@ impl Caches {
 }
 
 /// Installs a [`JwksCache`] for the `login.jwt` module's `jwks.uri` option (Go's
-/// `jwks.Feature()`). Without it, the module uses [`JwksCache::shared`].
+/// `jwks.Feature()`). [`jwt::Feature`](super::Feature) depends on the
+/// [`shared`](Feature::shared) one; install your own to replace it.
 #[must_use]
 #[derive(Debug, Default)]
 pub struct Feature {
-    cache: JwksCache,
+    cache: Arc<JwksCache>,
 }
 
 impl Feature {
     pub fn new(cache: JwksCache) -> Self {
-        Feature { cache }
+        Feature {
+            cache: Arc::new(cache),
+        }
+    }
+
+    /// Installs the process-wide [`JwksCache::shared`].
+    pub fn shared() -> Self {
+        Feature {
+            cache: JwksCache::shared(),
+        }
     }
 }
 
 impl crate::Feature for Feature {
     fn install(self, setup: Setup) -> Setup {
-        setup.instance(Caches(Arc::new(self.cache)))
+        setup.instance(Caches(self.cache))
     }
 }

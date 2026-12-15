@@ -133,6 +133,14 @@
 //! dropping a context releases its instances; ending also ends its descendants. Custom
 //! lifestyles implement [`LifestyleProvider`].
 //!
+//! # Setup
+//!
+//! A [`Feature`] bundles registrations for [`Setup::install`]; closures, tuples and
+//! `Vec`s of features are features. Each is installed once, and may depend on others,
+//! which the application can replace. [`Setup::try_build`] returns the errors features
+//! report. [`Setup::start`] also runs the application's [`Bootstrap`]s, and
+//! [`Context::shutdown`] stops them.
+//!
 //! # Attribute reference
 //!
 //! On the impl block — `#[handler(single | scoped | rooted, no_constructor, disposable, contextual, implements(dyn Trait, ..), filter(F, ..), filters_from = field)]`
@@ -197,6 +205,7 @@ extern crate self as miruken;
 pub mod api;
 mod batch;
 mod binding;
+mod bootstrap;
 mod callback;
 mod composer;
 #[cfg(feature = "config")]
@@ -207,6 +216,7 @@ mod contextual;
 mod dependency;
 pub mod effect;
 mod error;
+mod feature;
 pub mod filter;
 mod graph;
 mod instance;
@@ -227,6 +237,7 @@ pub mod validates;
 
 pub use batch::{Batcher, Deferred, Fulfill, Settled};
 pub use binding::{Binding, BindingKind, Describe, HandlerDescriptor, Invocation, Lifestyle};
+pub use bootstrap::{Bootstrap, BootstrapOptions, DynBootstrap};
 pub use callback::{Callback, CallbackBuilder, Outcome};
 pub use composer::{Composer, Handler, PolicyCall};
 pub use constraint::Constraint;
@@ -235,6 +246,7 @@ pub use contextual::{Contextual, ContextualBase, ContextualObserver};
 pub use dependency::{DepSpec, Dependency, Lazy, Resolver};
 pub use effect::{Cascade, Effect, EffectList, Effects};
 pub use error::{Error, HandleResult};
+pub use feature::{DynFeature, Feature};
 pub use filter::{Filter, FilterOptions, FilterSet, FilterSpec, HandleContext, Next};
 pub use graph::{Traversing, TraversingAxis};
 pub use instance::Instance;
@@ -244,7 +256,7 @@ pub use lifestyle::{Create, LifestyleProvider};
 pub use options::{FromOptions, Options};
 pub use policy::{Creates, Handles, Maps, Policy, PolicyRef, Provides, Variance};
 pub use rt::{block_on, BoxFuture};
-pub use setup::{Feature, Setup};
+pub use setup::Setup;
 pub use upcast::{Implements, Upcast};
 
 pub use miruken_macros::{
@@ -254,6 +266,8 @@ pub use miruken_macros::{
 // Compile-time guarantees: these travel across `.await` points and threads.
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
+    const fn assert_send<T: Send>() {}
+    assert_send::<Setup>();
     assert_send_sync::<Composer>();
     assert_send_sync::<Context>();
     assert_send_sync::<Instance>();

@@ -253,3 +253,36 @@ mod spawn {
         assert_eq!(cmd.2.load(Ordering::SeqCst), 1);
     }
 }
+
+// --- bootstraps -------------------------------------------------------------------
+
+struct Worker(Arc<Mutex<Vec<&'static str>>>);
+
+impl miruken::Bootstrap for Worker {
+    async fn startup(&self, _ctx: &miruken::Context) -> Result<(), Error> {
+        sleep(Duration::from_millis(5)).await;
+        self.0.lock().unwrap().push("up");
+        Ok(())
+    }
+
+    async fn shutdown(&self) -> Result<(), Error> {
+        sleep(Duration::from_millis(5)).await;
+        self.0.lock().unwrap().push("down");
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn bootstraps_await_tokio_timers() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let options = miruken::BootstrapOptions::new()
+        .startup_timeout(Duration::from_secs(60))
+        .shutdown_timeout(Duration::from_secs(60));
+    let setup = Setup::new()
+        .bootstrap(Worker(log.clone()))
+        .with_options(options);
+    // `start` can be spawned.
+    let ctx = tokio::spawn(setup.start()).await.unwrap().unwrap();
+    ctx.shutdown().await.unwrap();
+    assert_eq!(*log.lock().unwrap(), ["up", "down"]);
+}

@@ -450,12 +450,18 @@ impl Factory {
     }
 }
 
-/// Enables JWT authentication: the `login.jwt` module (Go's `jwt.Feature()`).
+/// Enables JWT authentication: the `login.jwt` module (Go's `jwt.Feature()`). With the
+/// `jwks` feature it depends on `jwks::Feature::shared()`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Feature;
 
 impl crate::Feature for Feature {
     fn install(self, setup: Setup) -> Setup {
         setup.handler::<Factory>()
+    }
+
+    #[cfg(feature = "jwks")]
+    fn depends_on(&self) -> Vec<Box<dyn crate::DynFeature>> {
+        vec![Box::new(jwks::Feature::shared())]
     }
 }

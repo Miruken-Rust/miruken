@@ -5,6 +5,7 @@ use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
+use crate::bootstrap::Running;
 use crate::contextual::{ContextualHook, ContextualObserver, DynContextual};
 use crate::rt::InstanceCell;
 use crate::upcast::Upcasts;
@@ -358,6 +359,8 @@ pub(crate) struct Scope {
     next_observer: AtomicU64,
     /// Cached instances to dispose or detach when the scope ends, in creation order.
     managed: Mutex<Vec<Managed>>,
+    /// The bootstraps to shut down when the (root) scope ends.
+    running: Mutex<Option<Running>>,
 }
 
 impl Scope {
@@ -373,6 +376,7 @@ impl Scope {
             observers: Mutex::new(Vec::new()),
             next_observer: AtomicU64::new(1),
             managed: Mutex::new(Vec::new()),
+            running: Mutex::new(None),
         })
     }
 
@@ -393,6 +397,7 @@ impl Scope {
             observers: Mutex::new(Vec::new()),
             next_observer: AtomicU64::new(1),
             managed: Mutex::new(Vec::new()),
+            running: Mutex::new(None),
         });
         if !ended {
             let mut children = lock(&self.children);
@@ -587,6 +592,16 @@ impl Scope {
             dispose: hooks.dispose,
             contextual,
         });
+    }
+
+    /// Keeps the started bootstraps until the scope ends.
+    pub(crate) fn set_running(&self, running: Running) {
+        *lock(&self.running) = Some(running);
+    }
+
+    /// Takes the started bootstraps, to shut them down once.
+    pub(crate) fn take_running(&self) -> Option<Running> {
+        lock(&self.running).take()
     }
 
     /// Disposes the managed instances, most recent first.
@@ -784,6 +799,9 @@ impl Context {
     /// Ends this context and its descendants: their scoped instances and stored
     /// values are released, and further callbacks fail. Same as
     /// [`end_with(EndReason::Ended)`](Context::end_with).
+    ///
+    /// To end an application started with [`Setup::start`](crate::Setup::start), await
+    /// [`shutdown`](Context::shutdown) instead.
     pub fn end(&self) {
         self.end_with(EndReason::Ended);
     }
@@ -845,6 +863,10 @@ impl Context {
             observer.ended(self, &reason);
         }
         drop(observers);
+        // Before the release: bootstraps may use scoped instances.
+        if let Some(running) = scope.take_running() {
+            running.shutdown_now();
+        }
         scope.release();
     }
 

@@ -346,4 +346,19 @@ mod jwks {
         assert!(subject.has_all(&[&Id::new("user-1"), &Role::new("operator")]));
         assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
+
+    #[tokio::test]
+    async fn jwt_installs_the_shared_cache_unless_replaced() {
+        let cache =
+            |setup: Setup| async move { setup.build().require::<JwksCache>().await.unwrap() };
+        let shared = cache(Setup::new().install(jwt::Feature)).await;
+        assert!(Arc::ptr_eq(&shared, &JwksCache::shared()));
+        let own = cache(
+            Setup::new()
+                .install(jwt::Feature)
+                .install(jwks::Feature::new(JwksCache::new())),
+        )
+        .await;
+        assert!(!Arc::ptr_eq(&own, &JwksCache::shared()));
+    }
 }

@@ -65,6 +65,7 @@ assert_eq!(reply, "Hello World");
 | Role attributes on free functions (`#[handles]`, `#[provides]`, `#[maps]`, `#[validates]`, ..) | Done |
 | Inference for handler types (Go's `infer.go`): bindings indexed by policy and key, every resolved instance dispatched; `without_inference` | Done |
 | Link-time discovery (Go's `go:generate miruken`) | Done (`discover` feature) |
+| Setup (Go's `setup` package): features that can fail, depend on and replace each other, closures and sets as features, after-install hooks, `Bootstrap` startup and shutdown with timeouts, `exclude`, `observe` | Done |
 | `api`: messaging, stash, scheduling, routing | Done |
 | `api/json` + `api/json/stdjson`: serde_json mapping, polymorphism (nested `json::Any`/`Poly<T>` fields included), Go-compatible surrogates | Done (`json` feature) |
 | `api`: media types, parts, multipart writer and reader | Done (`content` feature) |
@@ -74,7 +75,7 @@ assert_eq!(reply, "Hello World");
 | `security/jwt` and `security/jwt/jwks`: JWT login module, JWKS documents over http(s) | Done (`jwt`, `jwks` features) |
 | `api/http` (`miruken-http` crate): server `/process` and `/publish` with mapped error status codes; client router for `http(s)` routes with policies; request-scoped contexts; Basic/Bearer authentication and 401/403 for access denied; OpenAPI 3.1 document and Swagger UI | Done (`security`, `openapi` features) |
 
-There are 750 integration tests: 664 in `miruken` (526 with the default features; one of them runs the compile-fail cases) and 86 in `miruken-http` (53 without its `security` and `openapi` features). There are 57 doctests: 50 in `miruken` (33 with the default features; 5 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 782 integration tests: 695 in `miruken` (556 with the default features; one of them runs the compile-fail cases) and 87 in `miruken-http` (54 without its `security` and `openapi` features). There are 63 doctests: 56 in `miruken` (39 with the default features; 5 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -97,6 +98,8 @@ miruken-rs/
 │   │   ├── context.rs      Context (scopes, child contexts, stored values, observers)
 │   │   ├── graph.rs        Traversing, TraversingAxis (graph walks)
 │   │   ├── setup.rs        Setup builder, Registry
+│   │   ├── feature.rs      Feature (closures, tuples and Vecs included), DynFeature
+│   │   ├── bootstrap.rs    Bootstrap, BootstrapOptions, Setup::start, Context::shutdown
 │   │   ├── effect.rs       Effect, Effects<T>, Cascade, Async, Group, ensure
 │   │   ├── batch.rs        Composer::batch, batch_with_results, Batcher, Deferred/Fulfill
 │   │   ├── validates.rs    Go's validates package: Validates policy, Validation, Outcome, filter
@@ -987,7 +990,8 @@ Setup::new()
 - The adapter is a raw `Handler` under the `Validates` policy, so it runs alongside `#[validates]` methods
   for the same type and with `ctx.validate`, `validate_groups` (it has no group, so it always runs) and the
   filter. Like Go's adapters, it returns `HANDLED_AND_STOP` when the value is invalid, so validators
-  registered after it don't run then.
+  registered after it don't run then. Installed features come after the setup's own handlers: use
+  `.raw(register::<Order>())` to put the adapter before `#[validates]` methods.
 - Errors land at their paths: `name`, `address.city`, `lines[1].quantity`. `validator` errors use their
   `message`, falling back to their `code` (`length`, `range`, ..); struct-level (`schema`) errors are
   recorded on the struct itself (`""` at the top level). `garde` errors use garde's message and path.
@@ -1346,8 +1350,9 @@ client.publish(&routed).await?;                            // POST http://quotes
 
 - **The crate.** The http layer is a separate workspace crate, so `miruken` stays runtime-agnostic. It
   needs tokio. `miruken_http::Feature` installs json support (register message and response types on it,
-  or pass a `json::Feature` to `Feature::with_json`), the `StatusCodeMapper` and the `HttpRouter`. Install
-  one json feature per context: each has its own registry.
+  or pass a `json::Feature` to `Feature::with_json`), the `StatusCodeMapper` and the `HttpRouter`. A
+  context has one json feature, so a `json::Feature` the application installs itself replaces this one's,
+  registered types included.
 - **Server.** `router(ctx)` is an axum `Router` with `POST /process` (send: request/response) and
   `POST /publish` (publish to every handler; none is fine), and the same under `/process/..` and
   `/publish/..`. The body is Go's envelope `{"payload": {"@type": .., ..}}`. The answer is
@@ -1361,8 +1366,8 @@ client.publish(&routed).await?;                            // POST http://quotes
   `StatusCodeMapper` gives 404 for `NotHandled`, 400 for an unknown type id, a body that isn't the envelope
   and malformed json, and 422 for validation; anything no mapper answers is 500 (handler panics too).
   Return `None` for errors a mapper doesn't know so the next one is asked. Mappers are asked in
-  registration order: to override a built-in code, register the application's mapper before installing
-  the feature (or add it to the context).
+  registration order, and the application's handlers come before a feature's: to override a built-in code,
+  register a mapper on the `Setup` (or add it to the context).
 - **Client.** `HttpRouter` handles `Routed` messages whose scheme is `http` or `https`. A sent message is
   posted to `<route>/process`, a published one to `<route>/publish`; `HttpOptions` changes the paths and the
   timeout (default 30 s). They are [options](#per-call-builders): `ctx.with_options(..)` per call,
@@ -1414,6 +1419,68 @@ let ctx = Setup::new().install(feature()).install(schema).handler::<Quotes>().bu
 let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 ```
 
+### Setup and features
+
+`Setup` collects handlers, filters, values and options, then builds the root context. A `Feature` is a
+reusable bundle of registrations:
+
+```rust
+struct Storage;
+
+impl Feature for Storage {
+    fn install(self, setup: Setup) -> Setup {
+        setup.handler::<Store>().after_install(|ctx| { /* the context is built */ Ok(()) })
+    }
+    fn depends_on(&self) -> Vec<Box<dyn DynFeature>> {
+        vec![Box::new(Database { connections: 1 })]
+    }
+}
+
+let ctx = Setup::new()
+    .install(Storage)
+    .install(Database { connections: 20 })                 // replaces Storage's default
+    .install(|setup: Setup| setup.handler::<Audit>())      // a closure is a feature
+    .install((api::Feature, logs::Feature::new()))         // so is a tuple, or a Vec of features
+    .start().await?;                                       // or .try_build()?, or .build()
+..
+ctx.shutdown().await?;
+```
+
+- **Order.** `install` queues the feature. Features are installed when the context is built: first the
+  queued ones, in order, then their dependencies, then the dependencies of those. So **what is registered on
+  the `Setup` itself always comes before what features register**, wherever `install` was called.
+- **Once.** Of the features with the same `Feature::tag()` (by default, their type) only the first is
+  installed. A feature the application installs is queued before any dependency, so it replaces the
+  dependency of the same type. A dropped duplicate's dependencies aren't installed. Closures, tuples and
+  `Vec`s have no tag and always install; their members are still checked.
+- **Errors.** A feature that can't install calls `setup.fail(error)`. `try_build()` returns the errors, joined
+  in `Error::Multiple` if there are several; `build()` panics on them.
+- **After install.** `setup.after_install(|ctx| ..)` runs a hook with the built context. Hooks run even when a
+  feature failed, and their errors join the features'. A failed setup ends its context.
+- **Bootstrap.** A `Bootstrap` does work when the application starts and stops:
+
+  ```rust
+  #[handler(implements(dyn DynBootstrap))]
+  impl Server { #[constructor] fn new(config: Load<ServerConfig>) -> Self { .. } }
+
+  impl Bootstrap for Server {
+      async fn startup(&self, ctx: &Context) -> Result<(), Error> { .. }
+      async fn shutdown(&self) -> Result<(), Error> { .. }
+  }
+  ```
+
+  Register it as a handler, as here, when it has dependencies, or add a value with `Setup::bootstrap(b)`.
+  `Setup::start().await` builds the context and runs every startup concurrently. If one fails, the ones that
+  had started are shut down, the context is ended and the errors are returned. `build` and `try_build` don't
+  run bootstraps.
+- **Shutdown.** `ctx.shutdown().await` runs the shutdowns concurrently, starting with the last bootstrap, then
+  ends the root context, also when called on a child. The context still handles callbacks until they finish.
+  `end()` on the root shuts the bootstraps down too, but it is synchronous: it hands the work to the
+  installed `rt::Spawn` service without waiting, or, if there is none, blocks while a separate thread does it.
+  Its failures only reach the `logs` feature, so prefer `shutdown()`. Dropping the context runs nothing.
+- **Timeouts.** `.with_options(BootstrapOptions::new().startup_timeout(d).shutdown_timeout(d))` limits all the
+  startups, or all the shutdowns, together; the error is `Error::Timeout`. There is no limit by default.
+
 ### Hand-written handlers and discovery
 
 - `impl Handler for X` gives you full control over dispatch, like Go's `Handle(callback, greedy, composer)`.
@@ -1446,6 +1513,12 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
   no receiver: `Invocation::handler` fails there.
 - With the default `discover` feature, `Setup::new().discover()` registers every `#[handler]` type linked
   into the binary. It uses `inventory` and replaces Go's `go:generate miruken`.
+- **Excluding types.** `Setup::exclude(|h| h.is::<Legacy>() || h.type_name().contains("::experimental::"))`
+  leaves out handler types, whether registered by `handler`, `discover` or a feature (Go's `ExcludeSpecs`).
+  Several predicates combine with "or". Instances are kept.
+- **Observing bindings.** `Setup::observe(|h: &HandlerDescriptor| ..)` sees every registered handler type and
+  instance at build time, with its `bindings()`: policy, key, kind, name, constraints and metadata (Go's
+  `HandlerInfoObserver`). Raw handlers and handlers added to a context later aren't observed.
 
 ---
 
@@ -1509,6 +1582,11 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `maps.It.Matched()`: the binding's format recorded on the callback when the call used a rule | `Format::requested(ctx)` gives the call's format; the binding knows its own | handlers see the callback read-only |
 | `setup.Specs(..)` types dispatched through one `inferenceHandler` (`infer.go`) that sends a `Resolves` callback for the handler type | `Setup::handler::<T>()` entries of the registry, which resolve `T` (an explicit `Provides` callback) and dispatch to each instance (`Registry::infer`) | no composite handlers or `Resolves` callback in the port; the behaviour is the same |
 | `setup.WithoutInference()` | `Setup::without_inference()` | |
+| `Feature.Install(*Builder) error`, `AfterInstall(*Builder, Handler) error` | `setup.fail(error)` and `setup.after_install(hook)` inside `install`; `try_build()` returns the errors and ends the context | `install` consumes the feature and returns the `Setup` |
+| `b.Tag(tag)` called by each `Install` | `Feature::tag()`, by default the type, checked by `Setup`; a duplicate is dropped with its dependencies | install-once without boilerplate |
+| `Bootstrap.Shutdown` runs when the root context is disposed, blocking, and panics on failure | `ctx.shutdown().await` returns the errors, and runs before the context ends; `end()` does it without returning them | `end()` can't await |
+| A failed or timed-out `Startup` leaves the other bootstraps running | those that had started are shut down | nothing is left running |
+| `ExcludeSpecs(predicates...)`, `Observers(..)` (`BindingCreated` per binding) | `Setup::exclude(..)`, `Setup::observe(..)` (once per handler, with its bindings) | |
 | `CanInfer()` lets semantic and option callbacks skip inference | not needed | semantics and options are composer state read directly, never callbacks, so inference, batching and filters never see them |
 | `provides.Explicit` constraint | internal only (`Callback::explicit`, used by inference): registered instances then don't answer for their own type; stored and layered values still answer for their declared traits | nothing else needs it |
 | `Content`, `Part`, `PartContainer` interfaces with private implementations | `Content` trait; `Part` and `PartContainer` are structs implementing it | one implementation each, so trait objects add nothing |
@@ -1649,7 +1727,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `tests/validates_garde.rs` (6) | `garde` adapter (feature): the same cases as `validates_validator.rs` |
 | `tests/api.rs` (26) | port of Go's api tests: post/send/publish (panics, publish to all), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes and their `RouteReply`s) |
 | `tests/json.rs` (36) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding, untyped arrays into `Vec<Instance>`), the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes), nested `json::Any`/`Poly<T>` fields (exact round trips, `$type`/`$values`, unknown ids, unregistered types, wrong ids, inside a message payload, outside the codec) and `Poly<dyn Trait>` fields (round trip with trait calls, a type without the cast, an unregistered concrete type); type ids from `#[creates]` `JsonType`s (several keys, `*id`, `[]id`, `$type`, nested, in messages, ids nothing creates); Go's primitive ids round-tripping |
-| `tests/tokio.rs` (6) | tokio multi-threaded runtime: an `Async` effect on `TokioSpawn` (`tokio` feature); handlers awaiting tokio timers, a `single` built once across 32 spawned tasks, batch `Deferred`s awaited after the batch, the await-inside-batch guard after the task may have moved threads, overlapping `concurrent` requests |
+| `tests/tokio.rs` (7) | tokio multi-threaded runtime: an `Async` effect on `TokioSpawn` (`tokio` feature); handlers awaiting tokio timers, a `single` built once across 32 spawned tasks, batch `Deferred`s awaited after the batch, the await-inside-batch guard after the task may have moved threads, overlapping `concurrent` requests |
 | `tests/functions.rs` (8) | role attributes on free functions: handles with injection, provides with `single`, async, `#[maps]`, `#[validates]`, `#[filter]` stacking, calling the function through its type, discovery |
 | `tests/stateless.rs` (6) | methods without `&self`: handles, provides, `#[maps]` and `#[creates]`, async, and the same construction and `single` lifestyle behaviour as with `&self` |
 | `tests/logs.rs` (7) | `logs` feature: "handling"/"completed" inside a `miruken.handle` span with the handler and callback fields, "failed" with the error, handler events nested in the span, no span for `provides`, configurable span level, nothing without the feature installed |
@@ -1658,11 +1736,12 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `tests/security.rs` (38) | `security` feature: port of Go's subject test (principals and credentials added distinct, removed, the immutable system subject), `has_all`/`has_any`/`first`/`find`, port of Go's authorizes test (default, require policy (also per call and as root options), granted, denied without role, granted with role, async policy, constrained policy; a constraint no policy declares still reads stored options), the `Required` filter (no subject, granted, denied, role requirements, system subject, global filter, `require_policy`; `Requires` metadata on methods and the handler, with the filter's own principals), login flow validation and json, name/password callbacks, a login module prompting through the composer |
 | `tests/login.rs` (17) | `security` feature, the login context (S5): rollback in reverse order, logout order, cached subject and modules, unknown module, factory errors, invalid flow; port of Go's login test (S6): succeed, fail, recover, no modules, logout, login required; with `config`: flows and configurations from a file and the environment, a configured flow, a missing flow, an empty path |
 | `tests/password.rs` (9) | `security` + `config` features, port of Go's password login test: json and environment configurations, success and failure (with logout), missing username and password, invalid `credentials` options, `Credentials` verification and redacted `Debug`, provided verifiers, the module on its own |
-| `tests/jwt.rs` (15) | `jwt` feature: principals and claims from a token, expired token, wrong audience, wrong issuer, wrong signature, key choice by `kid`, a `Token` credential with `login_with`, missing and empty tokens, a module over a `DecodingKey`, invalid options; with `jwks`, against a local http server: key by `kid` and caching, refetch for an unknown `kid`, refetch after the ttl, an unreachable url, login with `jwks.uri` |
+| `tests/jwt.rs` (16) | `jwt` feature: principals and claims from a token, expired token, wrong audience, wrong issuer, wrong signature, key choice by `kid`, a `Token` credential with `login_with`, missing and empty tokens, a module over a `DecodingKey`, invalid options; with `jwks`, against a local http server: key by `kid` and caching, refetch for an unknown `kid`, refetch after the ttl, an unreachable url, login with `jwks.uri` |
 | `tests/content.rs` (16) | `content` feature: parsing, formatting and json detection of media types, headers from metadata, part and container builders (filenames, metadata strings, errors), write builder defaults and boundaries; the multipart writer (exact form-data output, mixed with `Content-Id` and `start`, json values, empty containers, errors) and reader (form-data and mixed round trips, a handwritten `multipart/related` body, an empty main part, errors) |
 | `tests/discover.rs` (1) | link-time discovery |
+| `tests/setup.rs` (29) | port of Go's setup test (Specs, ExcludeSpecs, Installs once, Installs and Overrides Dependencies, Errors, Startup and Shutdown Timeout); breadth-first order, duplicates, closures, sets, direct registrations before features; after-install hooks; observed bindings; bootstraps: concurrent startup, reverse shutdown, partial failures, dependencies, ending the root with and without a spawner |
 | `tests/inference.rs` (13) | the binding index (registration order with exact, `any` and raw handlers mixed, greedy and not; groups, `named`, `maps` pairs with an `Any` part); inference (a transient built once for two matching methods, every instance of a type with two providers or an instance plus the type, a scoped handler, an unconstructible handler, free functions, `implements` with `resolve_all`); ports of Go's inference tests (`Command` Single/All, `Infer` Invariant/Open/Disable, `ResolveAll` Invariant/Covariant) and `without_inference` |
-| `miruken-http/tests/feature.rs` (2) | the feature installs json (its own or a given `json::Feature`), the status mapper and the router |
+| `miruken-http/tests/feature.rs` (3) | the feature installs json (its own, a given `json::Feature`, or one the application installs), the status mapper and the router |
 | `miruken-http/tests/server.rs` (18) | `/process` (response, `{}` for commands, `charset`, sub-paths, one handler), `/publish` (every handler, none), missing (400) and other (415) content types, 405; errors: unhandled (404), unknown type id (400), validation (422 with the outcome surrogate), malformed json, missing payload and a wrongly typed field (400), handler failure and panic (500), an application's own status mapper |
 | `miruken-http/tests/client.rs` (11) | against local axum servers: requests, commands, publish to `/publish`, custom paths, validation errors, remote errors, 415 as not handled, non-json failures as `HttpError`, timeouts, unreachable servers, other schemes, a batch sent as one `ConcurrentBatch` |
 | `miruken-http/tests/policies.rs` (8) | client policies: a header added (also per call with `with_options`), per-call policies before stored ones, none, basic auth reaching the server, pipeline order, answering without sending, `WithClient` |
@@ -1753,7 +1832,7 @@ detail in the source before relying on it for something subtle.
 | add a policy or `Composer` call shape | `policy.rs` (`Policy`, `Variance`, `PolicyRef`), `composer.rs` (`PolicyCall`) |
 | add a filter | `filter.rs` (`Filter`, `DynFilter`, `FilterSpec`); `validates.rs` (`Required`) and `api/route.rs` (`Routes`) as models |
 | add an error | `error.rs` (`Error` + `Display` + `source`) |
-| add a feature module | `setup.rs` (`Feature`), `api/json.rs` (`Feature` + `JsonTypes`) as a model, `Cargo.toml` `[features]` |
+| add a feature module | `feature.rs` (`Feature`), `api/json.rs` (`Feature` + `JsonTypes`) as a model, `Cargo.toml` `[features]` |
 | change attributes or generated code | `miruken-macros/src/lib.rs` |
 | change how a role attribute works on a free function | `free_function` and `role_attribute!` in `miruken-macros/src/lib.rs` |
 | change variance (assignability) | `upcast.rs` (`Upcast`, `Upcasts`), `Binding::is_variant` and `dispatch_bindings` (`binding.rs`), `Registry::candidates` (`setup.rs`), `Scope::provide_stored` (`context.rs`), `layer::walk` |
@@ -1945,8 +2024,8 @@ The macro is in `miruken-macros/src/lib.rs`:
   module. That's allowed within the same crate; see `api.rs`, `validates.rs` and `batch.rs`.
 - **A shared service for a feature:** register it with `Setup::instance` as a `#[handler(no_constructor)]`
   type with a `#[provides] fn x(&self) -> Arc<X>`, as `api/json.rs` (`JsonTypes`) does. Wrap it in a
-  `Feature` whose `install` adds it, plus any handlers and filters. A feature can install another
-  (`setup.install(api::Feature)`).
+  `Feature` whose `install` adds it, plus any handlers and filters. A feature names
+  the ones it needs in `depends_on`, so the application can replace them.
 - **A filter:**
   - write `impl Filter` with `async fn next`, and override `required()` if it must survive
     `skip_filters`;
@@ -2022,6 +2101,9 @@ The macro is in `miruken-macros/src/lib.rs`:
 | `FilterProvider` + `Filter` | `Filter` + `FilterSpec` |
 | `next.PipeComposer(h)` / `next.Abort()` / `next.Fail(err)` | `next.pipe_with(composer)` / `next.abort()` / `next.fail(error)` |
 | `setup.Feature` / `Installer` | `Feature` trait + `Setup::install` |
+| `setup.FeatureFunc` / `setup.FeatureSet(a, b)` | a closure / `(a, b)` |
+| `DependsOn()` / `b.Tag(t)` / `AfterInstall` | `Feature::depends_on` / `Feature::tag` / `Setup::after_install` |
+| `setup.New(..).Context()` / `ctx.End(nil)` with `Bootstrap`s | `Setup::start().await` / `ctx.shutdown().await` |
 | `context.AddHandlers` / `Store` | `Context::add_handler` / `Context::store` |
 | a handler of an interface, `Resolve[Interface]` | `fn f(e: &dyn Event)` / `resolve::<dyn Event>()`, with the implementors declared (`#[derive(Implements)]`, `upcast!`) |
 | `miruken.BuildUp(h, miruken.With(v), miruken.BestEffort)` | `ctx.with(v).best_effort()` |
@@ -3535,6 +3617,76 @@ reader).
 - **Verification:** the five CI commands pass; 4 new tests in `tests/batch.rs` (now 17), one in
   `tests/api.rs` (now 26) plus Go's result assertions in the existing route batch tests, and a doctest on
   `batch_with_results`.
+
+### 56. U1: fallible features, feature closures and feature sets
+
+- **Request.** TASKS.md U1: Go's `Install` error, `FeatureFunc` and `FeatureSet`.
+- **Decisions.**
+  - `install(self, Setup) -> Setup` stays; `Setup::fail(error)` records a failure and the setup goes on.
+    `try_build` returns the errors as a flat `Error::Multiple` (`Error::join`, now also used by
+    `HandleResult`). `build` panics on them, so existing callers are unchanged.
+  - Closures implement `Feature` through a blanket impl over `FnOnce(Setup) -> Setup`. It coexists with the
+    impls on structs, tuples and `Vec` because `FnOnce` is a `#[fundamental]` trait.
+  - Sets are tuples of up to eight features and `Vec<F>`, which covers `Vec<Box<dyn DynFeature>>` since a
+    boxed feature is a feature.
+  - A failed setup ends its context, which Go leaves open.
+- **Verification:** see U4.
+
+### 57. U2: feature dependencies, install-once and overrides
+
+- **Request.** TASKS.md U2: `DependsOn` with level-order installation, and `Tag`.
+- **Decisions.**
+  - **Features are now installed when the context is built, after everything registered on the `Setup`
+    directly.** Before, `install` ran at once, in call order. Go does the same, and overriding in any order
+    needs it, but it changes which handler is asked first when a feature and the application both answer.
+    Two tests relied on the old order (a `validator`/`garde` adapter installed before a `#[validates]`
+    handler); they now register the adapter with `Setup::raw`.
+  - `Feature::tag()` returns an `Option<Key>`, by default the feature's type. The task proposed a `TypeId` for
+    every feature, but closures returned by one function share a type while capturing different values, and
+    the second would silently be dropped. So closures and sets return `None`, as Go's `FeatureFunc` never
+    tags itself. `Key::name` gives a feature a tag of its own.
+  - In Go a duplicate's dependencies are still queued, because `Install` checks the tag itself. Here the
+    duplicate is dropped whole, which also ends dependency cycles.
+  - `Feature` requires `Send + 'static`, so a `Setup` can wait in a queue and cross threads.
+  - `json::Feature` depends on `api::Feature`, `miruken_http::Feature` on its `json::Feature` (now `Clone`),
+    and `jwt::Feature` on the new `jwks::Feature::shared()`, which installs the process-wide cache. A
+    `json::Feature` the application installs replaces the http feature's, registrations included.
+- **Verification:** see U4.
+
+### 58. U3: after-install hooks and bootstrap
+
+- **Request.** TASKS.md U3: `AfterInstall` and `Bootstrap`, with timeouts and shutdown on root end.
+- **Decisions.**
+  - The task proposed `Feature::after_install(&self, ctx)`, but `install(self, ..)` consumes the feature, so
+    nothing is left to call it on. `Setup::after_install(hook)`, called from `install`, can move the
+    feature's state into the hook. Go only calls `AfterInstall` on the features given to `setup.New`; here
+    a dependency's hook runs too.
+  - `Bootstrap` has `async fn` methods, with the object-safe twin `DynBootstrap`. The twin is public because
+    it is the key bootstraps are resolved by.
+  - **After a failed startup** Go returns the error and leaves the other bootstraps running. `start` waits for
+    every startup, then shuts down those that succeeded. After a timeout the unfinished ones are dropped.
+  - **`shutdown` runs before the context ends**, so a server can finish its requests and bootstraps can still
+    use scoped instances. Go shuts down while disposing the ended context, and panics on a failure.
+  - **`end()` can't await.** Blocking on the current thread would panic inside `block_on`, and could
+    deadlock a runtime. So the work goes to the `rt::Spawn` service, or to a thread `end()` joins, which keeps
+    Go's blocking behaviour for applications without a runtime.
+  - **Timeouts** use a timer thread (`rt::timeout`) that ends as soon as the work does, since the core has no
+    runtime. So the timeout tests use a short real timeout against work that never finishes, instead of
+    tokio's paused clock, which doesn't affect that thread.
+- **Verification:** see U4.
+
+### 59. U4: excluding specs and observing bindings
+
+- **Request.** TASKS.md U4: `ExcludeSpecs` and the observers that features such as openapi need.
+- **Decisions.**
+  - `Setup::exclude(predicate)` applies to handler types, as in Go: instances are always kept. Both `exclude`
+    and `observe` run at build, after the features, so the order of the calls doesn't matter.
+  - `Setup::observe` passes the whole `HandlerDescriptor` instead of one call per binding. Its accessors, and
+    those of `Binding` (policy, key, kind, name, lifestyle, constraints, metadata), were already public;
+    `HandlerDescriptor::is::<T>()` is new.
+- **Verification (U1 to U4):** the five CI commands pass. 29 new tests in `tests/setup.rs` (Go's
+  `setup_test.go`, plus partial startup failures, `end()` with and without a spawner, and install order), one
+  each in `tests/tokio.rs`, `tests/jwt.rs` and `miruken-http/tests/feature.rs`, and 6 doctests.
 
 ### Possible next steps
 

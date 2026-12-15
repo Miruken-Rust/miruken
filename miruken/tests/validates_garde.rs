@@ -103,7 +103,8 @@ fn runs_alongside_validates_methods() {
 #[test]
 fn failure_stops_later_validators() {
     let ctx = Setup::new()
-        .install(validates::garde::register::<Order>())
+        // `raw`, not `install`: features are installed after the setup's own handlers.
+        .raw(validates::garde::register::<Order>())
         .handler::<OrderRules>()
         .build();
     let outcome = block_on(ctx.validate(&order("test", "", &[]))).unwrap();

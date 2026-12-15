@@ -1,5 +1,5 @@
 use std::any::TypeId;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
@@ -8,8 +8,9 @@ use crate::composer::DynHandler;
 use crate::layer::Layer;
 use crate::upcast::Upcasts;
 use crate::{
-    Binding, Callback, Composer, Context, Describe, Filter, FilterSpec, HandleResult, Handler,
-    HandlerDescriptor, Implements, Instance, Key, Options, PolicyRef, Provides, Upcast,
+    Binding, Callback, Composer, Context, Describe, DynFeature, Error, Feature, Filter, FilterSpec,
+    HandleResult, Handler, HandlerDescriptor, Implements, Instance, Key, Options, PolicyRef,
+    Provides, Upcast,
 };
 
 enum Entry {
@@ -22,6 +23,10 @@ enum Entry {
     },
     Raw(Box<dyn DynHandler>),
 }
+
+type Exclude = Box<dyn Fn(&HandlerDescriptor) -> bool + Send>;
+type Observe = Box<dyn FnMut(&HandlerDescriptor) + Send>;
+type AfterInstall = Box<dyn FnOnce(&Context) -> Result<(), Error> + Send>;
 
 /// Builds a [`Context`] (Go's `setup.New(...).Handlers(...).Context()`).
 #[derive(Default)]
@@ -36,6 +41,12 @@ pub struct Setup {
     /// Declared assignability: [`assignable`](Setup::assignable) and
     /// [`implements`](Setup::implements).
     upcasts: Upcasts,
+    /// Features waiting to be installed when the context is built.
+    features: VecDeque<Box<dyn DynFeature>>,
+    errors: Vec<Error>,
+    excludes: Vec<Exclude>,
+    observers: Vec<Observe>,
+    after_install: Vec<AfterInstall>,
 }
 
 impl Setup {
@@ -111,9 +122,103 @@ impl Setup {
         self
     }
 
-    /// Applies a [`Feature`] (Go's `setup.New(feature, ..)`), e.g. `miruken::api::Feature`.
-    pub fn install(self, feature: impl Feature) -> Self {
-        feature.install(self)
+    /// Adds a [`Feature`] (Go's `setup.New(feature, ..)`), e.g. `miruken::api::Feature`.
+    ///
+    /// Features are installed when the context is built, after everything registered
+    /// on the `Setup` directly, in the order they were added, followed by their
+    /// [dependencies](Feature::depends_on), then the dependencies of those (Go's
+    /// level-order `installGraph`). Only the first feature with a given
+    /// [tag](Feature::tag) is installed, so the application's own replaces a
+    /// dependency wherever it is added.
+    pub fn install(mut self, feature: impl Feature) -> Self {
+        self.features.push_back(Box::new(feature));
+        self
+    }
+
+    /// Records an error, for a [`Feature`] that can't install (Go's `Install`
+    /// returning an error). The rest of the setup goes on, so
+    /// [`try_build`](Self::try_build) reports every error. Wrap a foreign error with
+    /// [`Error::failed`].
+    pub fn fail(mut self, error: Error) -> Self {
+        self.errors.push(error);
+        self
+    }
+
+    /// Runs `hook` with the root context once it is built, before
+    /// [`try_build`](Self::try_build) returns it (Go's `AfterInstall`). Hooks run in
+    /// the order they were added, even when a feature failed; their errors join the
+    /// features'.
+    pub fn after_install(
+        mut self,
+        hook: impl FnOnce(&Context) -> Result<(), Error> + Send + 'static,
+    ) -> Self {
+        self.after_install.push(Box::new(hook));
+        self
+    }
+
+    /// Leaves out the handler types `predicate` selects (Go's `ExcludeSpecs`), whether
+    /// registered with [`handler`](Self::handler), [`discover`](Self::discover) or by a
+    /// feature. With several predicates, one is enough to exclude a type. Handler
+    /// instances are always kept.
+    ///
+    /// ```
+    /// use miruken::{block_on, handler, Setup};
+    ///
+    /// #[derive(Default)]
+    /// struct Legacy;
+    ///
+    /// #[handler]
+    /// impl Legacy {}
+    ///
+    /// let ctx = Setup::new()
+    ///     .handler::<Legacy>()
+    ///     .exclude(|handler| handler.is::<Legacy>())
+    ///     .exclude(|handler| handler.type_name().contains("::experimental::"))
+    ///     .build();
+    /// assert!(block_on(ctx.resolve::<Legacy>())?.is_none());
+    /// # Ok::<(), miruken::Error>(())
+    /// ```
+    pub fn exclude(
+        mut self,
+        predicate: impl Fn(&HandlerDescriptor) -> bool + Send + 'static,
+    ) -> Self {
+        self.excludes.push(Box::new(predicate));
+        self
+    }
+
+    /// Calls `observer` with the descriptor of every registered handler type and
+    /// instance when the context is built (Go's `HandlerInfoObserver`), for features
+    /// that need to know the bindings. It runs after every feature is installed and
+    /// before the [`after_install`](Self::after_install) hooks. Excluded types,
+    /// [raw](Self::raw) handlers and handlers added to a context later aren't
+    /// observed.
+    ///
+    /// ```
+    /// use std::sync::{Arc, Mutex};
+    /// use miruken::{handles, Handles, Setup};
+    ///
+    /// struct Ping;
+    ///
+    /// #[handles]
+    /// fn ping(_ping: &Ping) {}
+    ///
+    /// let messages = Arc::new(Mutex::new(Vec::new()));
+    /// let seen = messages.clone();
+    /// let ctx = Setup::new()
+    ///     .handler::<ping>()
+    ///     .observe(move |handler| {
+    ///         for binding in handler.bindings() {
+    ///             if binding.policy().is::<Handles>() {
+    ///                 seen.lock().unwrap().push(binding.key().clone());
+    ///             }
+    ///         }
+    ///     })
+    ///     .build();
+    /// assert!(messages.lock().unwrap()[0].is::<Ping>());
+    /// ```
+    pub fn observe(mut self, observer: impl FnMut(&HandlerDescriptor) + Send + 'static) -> Self {
+        self.observers.push(Box::new(observer));
+        self
     }
 
     /// Registers every `#[handler]` type linked into the binary, and the upcasts of
@@ -166,8 +271,76 @@ impl Setup {
         self
     }
 
-    /// The root [`Context`].
+    /// The root [`Context`]. Doesn't run [`Bootstrap`](crate::Bootstrap)s:
+    /// [`start`](Self::start) does.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a feature [failed](Self::fail) or an
+    /// [`after_install`](Self::after_install) hook returned an error;
+    /// [`try_build`](Self::try_build) returns them.
+    #[track_caller]
     pub fn build(self) -> Context {
+        match self.try_build() {
+            Ok(ctx) => ctx,
+            Err(e) => panic!("setup failed: {e}"),
+        }
+    }
+
+    /// The root [`Context`], or the errors of the features and
+    /// [`after_install`](Self::after_install) hooks, joined in an [`Error::Multiple`]
+    /// if there are several.
+    ///
+    /// ```
+    /// use miruken::{Error, Setup};
+    ///
+    /// let failed = Setup::new()
+    ///     .install(|setup: Setup| setup.fail(Error::Invalid("no disk".into())))
+    ///     .install(|setup: Setup| setup.fail(Error::Invalid("no network".into())))
+    ///     .try_build();
+    /// assert_eq!(failed.unwrap_err().to_string(), "no disk\nno network");
+    /// ```
+    pub fn try_build(mut self) -> Result<Context, Error> {
+        self = self.install_features();
+        let excludes = std::mem::take(&mut self.excludes);
+        self.entries.retain(|entry| match entry {
+            Entry::Type { descriptor } => !excludes.iter().any(|exclude| exclude(descriptor)),
+            _ => true,
+        });
+        for entry in &self.entries {
+            if let Entry::Type { descriptor } | Entry::Instance { descriptor, .. } = entry {
+                for observe in &mut self.observers {
+                    observe(descriptor);
+                }
+            }
+        }
+        let hooks = std::mem::take(&mut self.after_install);
+        let mut errors = std::mem::take(&mut self.errors);
+        let ctx = self.into_context();
+        errors.extend(hooks.into_iter().filter_map(|hook| hook(&ctx).err()));
+        match Error::join(errors) {
+            Some(e) => {
+                ctx.end();
+                Err(e)
+            }
+            None => Ok(ctx),
+        }
+    }
+
+    /// Installs the queued features, and those they queue, breadth first.
+    fn install_features(mut self) -> Self {
+        let mut tags = HashSet::new();
+        while let Some(feature) = self.features.pop_front() {
+            if feature.dyn_tag().is_some_and(|tag| !tags.insert(tag)) {
+                continue;
+            }
+            self.features.extend(feature.dyn_depends_on());
+            self = feature.dyn_install(self);
+        }
+        self
+    }
+
+    fn into_context(self) -> Context {
         let filters: Arc<[FilterSpec]> = self.filters.into();
         let registry = Registry::new(self.entries, filters.clone(), !self.without_inference);
         let mut composer = Composer::new(registry)
@@ -447,11 +620,6 @@ impl Handler for Registry {
     }
 }
 
-/// A reusable bundle of registrations (Go's `setup.Feature`).
-pub trait Feature {
-    fn install(self, setup: Setup) -> Setup;
-}
-
 impl fmt::Debug for Setup {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Setup")
@@ -460,6 +628,8 @@ impl fmt::Debug for Setup {
             .field("without_inference", &self.without_inference)
             .field("layers", &self.layers.len())
             .field("upcasts", &self.upcasts)
+            .field("features", &self.features.len())
+            .field("errors", &self.errors)
             .finish_non_exhaustive()
     }
 }
