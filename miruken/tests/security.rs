@@ -9,8 +9,8 @@ use miruken::security::login::{
     PasswordHandler,
 };
 use miruken::security::{
-    self, AuthorizeOptions, Authorizes, Group, Principal, Required, Requires, Role, Subject,
-    System, User,
+    self, parse_principal, parse_principals, AuthorizeOptions, Authorizes, Email, Entitlement,
+    Group, Id, Principal, Required, Requires, Role, Subject, System, User,
 };
 use miruken::{block_on, handler, Composer, Context, Error, FilterSpec, Setup};
 
@@ -717,4 +717,152 @@ fn filter_principals_and_metadata_both_apply() {
         ));
         ctx.command(&MetaShutdown).await.unwrap();
     })
+}
+
+// --- Parsing principals (task S10) ---------------------------------------------------
+
+#[test]
+fn parses_each_standard_kind() {
+    let cases: [(&str, &dyn Principal); 6] = [
+        ("id:42", &Id::new("42")),
+        ("user:test1", &User::new("test1")),
+        ("email:jo@domain.com", &Email::new("jo@domain.com")),
+        ("role:operator", &Role::new("operator")),
+        ("group:admin", &Group::new("admin")),
+        (
+            "entitlement:createWidget",
+            &Entitlement::new("createWidget"),
+        ),
+    ];
+    for (text, expected) in cases {
+        let principal = parse_principal(text).unwrap();
+        assert!(*principal == *expected, "{text} gave {principal:?}");
+    }
+}
+
+#[test]
+fn parsing_ignores_kind_case_and_outer_whitespace() {
+    let role = parse_principal(" Role : Head Teller ").unwrap();
+    assert_eq!(role.downcast_ref(), Some(&Role::new("Head Teller")));
+}
+
+#[cfg(feature = "jwt")]
+#[test]
+fn parses_scopes_whose_names_have_colons() {
+    let scope = parse_principal("scope:orders:read").unwrap();
+    assert_eq!(
+        scope.downcast_ref(),
+        Some(&security::jwt::Scope::new("orders:read"))
+    );
+}
+
+/// Go's `Parse` takes one name or several.
+#[test]
+fn parses_one_or_several_principals() {
+    let subject = Subject::new();
+    subject.add_principals(parse_principals("role:admin").unwrap());
+    assert_eq!(names(&subject), ["admin"]);
+
+    subject.add_principals(parse_principals("role:admin, role:ops,group:admin").unwrap());
+    assert_eq!(names(&subject), ["admin", "ops", "admin"]);
+    assert!(subject.has_all(&[&Role::new("ops"), &Group::new("admin")]));
+}
+
+#[test]
+fn rejects_text_that_is_not_a_principal() {
+    let cases = [
+        (
+            "admin",
+            r#"invalid principal "admin": expected `kind:name`"#,
+        ),
+        (
+            "role:",
+            r#"invalid principal "role:": the name is required"#,
+        ),
+        (
+            "role:  ",
+            r#"invalid principal "role:  ": the name is required"#,
+        ),
+        (":admin", r#"invalid principal ":admin": unknown kind """#),
+        (
+            "rol:admin",
+            r#"invalid principal "rol:admin": unknown kind "rol""#,
+        ),
+        // Text can't name the principal that bypasses security.
+        (
+            "system:system",
+            r#"invalid principal "system:system": unknown kind "system""#,
+        ),
+    ];
+    for (text, message) in cases {
+        let err = parse_principal(text).unwrap_err();
+        assert!(matches!(err, Error::InvalidPrincipal { .. }));
+        assert_eq!(err.to_string(), message);
+    }
+}
+
+/// A mistake in a list must not read as a weaker requirement.
+#[test]
+fn rejects_lists_with_empty_or_bad_items() {
+    for text in [
+        "",
+        " ",
+        "role:admin,",
+        "role:admin,,role:ops",
+        "role:admin, ops",
+    ] {
+        assert!(parse_principals(text).is_err(), "{text:?}");
+        assert!(text.parse::<Requires>().is_err(), "{text:?}");
+    }
+}
+
+struct ParsedShutdown;
+
+#[derive(Default)]
+struct ParsedAdmin;
+
+#[handler(meta(Requires::parse("user:root")))]
+impl ParsedAdmin {
+    #[handles]
+    #[meta(Requires::parse("role:admin, group:ops"))]
+    fn shutdown(_cmd: &ParsedShutdown) {}
+}
+
+#[test]
+fn required_reads_parsed_metadata() {
+    block_on(async {
+        let ctx = Setup::new()
+            .handler::<ParsedAdmin>()
+            .filter_spec(security::filter())
+            .build();
+        let run = |principals: &'static str| {
+            let request = ctx.child();
+            let subject = Subject::new();
+            subject.add_principals(parse_principals(principals).unwrap());
+            request.store_shared(Arc::new(subject));
+            async move { request.command(&ParsedShutdown).await }
+        };
+        assert!(denied(run("role:admin, group:ops").await));
+        assert!(denied(run("user:root, role:admin").await));
+        // The same name under another kind doesn't count.
+        assert!(denied(run("user:root, role:admin, role:ops").await));
+        run("user:root, role:admin, group:ops").await.unwrap();
+    })
+}
+
+#[derive(Default)]
+struct Misspelled;
+
+#[handler]
+impl Misspelled {
+    #[handles]
+    #[meta(Requires::parse("rol:admin"))]
+    fn shutdown(_cmd: &ParsedShutdown) {}
+}
+
+/// A bad literal fails at startup instead of leaving the method unprotected.
+#[test]
+#[should_panic(expected = r#"invalid principal "rol:admin": unknown kind "rol""#)]
+fn bad_metadata_panics_when_the_handler_is_registered() {
+    let _ = Setup::new().handler::<Misspelled>().build();
 }

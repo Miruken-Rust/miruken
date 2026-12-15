@@ -88,6 +88,10 @@ pub enum Error {
     /// The subject may not perform the action (Go's `authorizes.AccessDeniedError`).
     #[cfg(feature = "security")]
     AccessDenied { action: String },
+    /// A [`Principal`](crate::security::Principal) could not be parsed from this text:
+    /// not `kind:name`, an unknown kind or an empty name.
+    #[cfg(feature = "security")]
+    InvalidPrincipal { principal: String, reason: String },
     /// A login flow or module is misconfigured, or a login step can't run (no one
     /// is logged in, say).
     #[cfg(feature = "security")]
@@ -229,6 +233,10 @@ impl fmt::Display for Error {
             Error::Config(msg) => write!(f, "config: {msg}"),
             #[cfg(feature = "security")]
             Error::AccessDenied { action } => write!(f, "access denied: \"{action}\""),
+            #[cfg(feature = "security")]
+            Error::InvalidPrincipal { principal, reason } => {
+                write!(f, "invalid principal {principal:?}: {reason}")
+            }
             #[cfg(feature = "security")]
             Error::Login(msg) => write!(f, "login: {msg}"),
             #[cfg(feature = "security")]

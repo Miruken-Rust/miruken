@@ -174,7 +174,7 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] N2 | `Timespan` | — |
 | [x] N3 | Port the remaining `api` and json tests | E2, N1, Q5 |
 | [x] L3 | `logs`: per-handler logger and verbosity | D3 |
-| [ ] S10 | `security`: principal parsing and principal metadata | D3 |
+| [x] S10 | `security`: principal parsing and principal metadata | D3 |
 | [ ] V3 | Validation: outcome on the source, self-validating types | A1 |
 | [ ] W1 | HTTP: `serve(ctx, config)` | — |
 | [ ] W2 | HTTP handlers and middleware resolved through miruken | — |

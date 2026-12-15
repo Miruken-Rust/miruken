@@ -44,7 +44,7 @@ use std::any::Any;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use crate::Instance;
+use crate::{Error, Instance};
 
 /// Identifies a [`Subject`]: a user id, user name, role, group, ... (Go's
 /// `security.Principal`).
@@ -135,6 +135,69 @@ string_principal! {
     Group;
     /// A right granted to a user or group, e.g. `createWidget`.
     Entitlement;
+}
+
+/// Parses a principal written `kind:name`, such as `role:admin`.
+///
+/// The kinds are `id`, `user`, `email`, `role`, `group` and `entitlement`, and `scope`
+/// (`jwt::Scope`) with the `jwt` feature, in any ASCII case. The name is everything
+/// after the first colon, so `scope:orders:read` is the scope `orders:read`. Whitespace
+/// around either part is ignored.
+///
+/// Fails with [`Error::InvalidPrincipal`] for anything else, including an empty name.
+/// [`System`] has no kind, so text can't name the principal that bypasses security.
+///
+/// ```
+/// use miruken::security::{parse_principal, Role};
+///
+/// let admin = parse_principal("role:admin")?;
+/// assert_eq!(admin.downcast_ref::<Role>(), Some(&Role::new("admin")));
+/// assert!(parse_principal("admin").is_err());
+/// # Ok::<(), miruken::Error>(())
+/// ```
+pub fn parse_principal(text: &str) -> Result<Arc<dyn Principal>, Error> {
+    let invalid = |reason: String| Error::InvalidPrincipal {
+        principal: text.to_owned(),
+        reason,
+    };
+    let Some((kind, name)) = text.split_once(':') else {
+        return Err(invalid("expected `kind:name`".into()));
+    };
+    let (kind, name) = (kind.trim(), name.trim());
+    if name.is_empty() {
+        return Err(invalid("the name is required".into()));
+    }
+    Ok(match kind.to_ascii_lowercase().as_str() {
+        "id" => Arc::new(Id::new(name)),
+        "user" => Arc::new(User::new(name)),
+        "email" => Arc::new(Email::new(name)),
+        "role" => Arc::new(Role::new(name)),
+        "group" => Arc::new(Group::new(name)),
+        "entitlement" => Arc::new(Entitlement::new(name)),
+        #[cfg(feature = "jwt")]
+        "scope" => Arc::new(jwt::Scope::new(name)),
+        _ => return Err(invalid(format!("unknown kind {kind:?}"))),
+    })
+}
+
+/// Parses a comma-separated list of principals, such as `role:admin, group:ops`; see
+/// [`parse_principal`]. Names in a list can't contain commas.
+///
+/// Every item must be a principal: an empty list or a stray comma is an error, so that
+/// a mistake never reads as "nothing is required".
+///
+/// ```
+/// use miruken::security::{parse_principals, Group, Role, Subject};
+///
+/// let subject = Subject::new();
+/// subject.add_principals(parse_principals("role:admin, group:ops")?);
+/// assert!(subject.has_all(&[&Role::new("admin"), &Group::new("ops")]));
+/// # Ok::<(), miruken::Error>(())
+/// ```
+pub fn parse_principals(text: &str) -> Result<Vec<Arc<dyn Principal>>, Error> {
+    text.split(',')
+        .map(|item| parse_principal(item.trim()))
+        .collect()
 }
 
 /// The principal of [`Subject::system`]: a subject that has it bypasses security

@@ -1,9 +1,10 @@
 //! Go's `security/authorizes`: the [`Authorizes`] policy and the [`Required`] filter.
 
 use std::any::{type_name, Any};
+use std::str::FromStr;
 use std::sync::Arc;
 
-use super::{Principal, Role, Subject, System};
+use super::{parse_principals, Principal, Role, Subject, System};
 use crate::{
     Callback, Composer, Error, Filter, FilterSpec, HandleContext, Handles, Key, Next, Outcome,
     Policy, PolicyRef, Variance,
@@ -179,7 +180,7 @@ impl Required {
 /// Binding metadata naming principals a subject must have (Go's principal metadata
 /// on a binding, which `authorizes.Required` checks): the [`Required`] filter denies
 /// the command unless the subject has every principal of every `Requires` on the
-/// binding, as well as the filter's own.
+/// binding, as well as the filter's own. [`Requires::parse`] takes them as text.
 ///
 /// ```
 /// use std::sync::Arc;
@@ -222,6 +223,33 @@ impl Requires {
         Requires::principals(roles.into_iter().map(Role::new))
     }
 
+    /// Requires the principals listed in `text`, such as `"role:admin, group:ops"` (see
+    /// [`parse_principals`]). It is meant for literals in metadata, where Go declares
+    /// principals in struct tags; parse other text with [`FromStr`], which returns the
+    /// error.
+    ///
+    /// # Panics
+    ///
+    /// If `text` is not a list of principals. In metadata that is when the handler is
+    /// registered, not when it is called.
+    ///
+    /// ```
+    /// use miruken::handles;
+    /// use miruken::security::Requires;
+    ///
+    /// struct Shutdown;
+    ///
+    /// #[handles]
+    /// #[meta(Requires::parse("role:admin, group:ops"))]
+    /// fn shutdown(_cmd: &Shutdown) {}
+    /// ```
+    pub fn parse(text: &str) -> Self {
+        match text.parse() {
+            Ok(requires) => requires,
+            Err(e) => panic!("{e}"),
+        }
+    }
+
     /// Also requires `principal`.
     pub fn principal(mut self, principal: impl Principal) -> Self {
         self.principals.push(Arc::new(principal));
@@ -231,6 +259,17 @@ impl Requires {
     /// The required principals.
     pub fn required(&self) -> &[Arc<dyn Principal>] {
         &self.principals
+    }
+}
+
+impl FromStr for Requires {
+    type Err = Error;
+
+    /// Parses a list of principals; see [`parse_principals`].
+    fn from_str(text: &str) -> Result<Self, Error> {
+        Ok(Requires {
+            principals: parse_principals(text)?,
+        })
     }
 }
 

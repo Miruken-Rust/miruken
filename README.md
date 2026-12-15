@@ -75,7 +75,7 @@ assert_eq!(reply, "Hello World");
 | `security/jwt` and `security/jwt/jwks`: JWT login module, JWKS documents over http(s) | Done (`jwt`, `jwks` features) |
 | `api/http` (`miruken-http` crate): server `/process` and `/publish` with mapped error status codes; client router for `http(s)` routes with policies; request-scoped contexts; Basic/Bearer authentication and 401/403 for access denied; OpenAPI 3.1 document and Swagger UI | Done (`security`, `openapi` features) |
 
-There are 794 integration tests: 707 in `miruken` (556 with the default features; one of them runs the compile-fail cases) and 87 in `miruken-http` (54 without its `security` and `openapi` features). There are 68 doctests: 61 in `miruken` (41 with the default features; 5 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 802 integration tests: 715 in `miruken` (556 with the default features; one of them runs the compile-fail cases) and 87 in `miruken-http` (54 without its `security` and `openapi` features). There are 71 doctests: 64 in `miruken` (41 with the default features; 5 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -1129,7 +1129,9 @@ let balance: Money = request.request(&TransferFunds { amount: 20_000 }).await?;
   `authenticated()` is true once it has either. Principals are equal when they have the same concrete type
   and name; the standard ones are `Id`, `User`, `Email`, `Role`, `Group` and `Entitlement`, and any
   `Debug + Send + Sync` type can implement `Principal`. Helpers: `has_all`, `has_any`, `first::<P>()`,
-  `find::<P>()`, `credential::<C>()`. `Subject::system()` is a shared, immutable subject whose only principal
+  `find::<P>()`, `credential::<C>()`. `parse_principal("role:admin")` and
+  `parse_principals("role:admin, group:ops")` read the standard kinds (and `scope` with the `jwt` feature) from
+  text, failing with `Error::InvalidPrincipal`. `Subject::system()` is a shared, immutable subject whose only principal
   is `System`; mutating it panics.
 - **Authorization.** `Authorizes` is a contravariant policy. `ctx.authorize(&action)` returns the answer
   of the first `#[policy(Authorizes)]` method (sync or `async`) for the action's type. When none answers
@@ -1144,8 +1146,9 @@ let balance: Money = request.request(&TransferFunds { amount: 20_000 }).await?;
   `stage::AUTHORIZATION` (`security::FILTER_ORDER`, between logging and validation) and is `required`, so `skip_filters` keeps
   it. Without a resolvable subject the binding is not handled; a subject with the `System` principal skips
   every check; otherwise the subject must have the filter's principals and those of every `Requires` in
-  the binding's metadata (`#[meta(Requires::roles(["admin"]))]`, `Requires::principals([..])`, Go's
-  principal metadata), and the policy must grant the command, or it fails with `Error::AccessDenied { action }` (displayed as `access denied: "<type>"`).
+  the binding's metadata (`#[meta(Requires::roles(["admin"]))]`, `Requires::principals([..])` or
+  `Requires::parse("role:admin, group:ops")`, which panics on a bad literal when the handler is registered;
+  Go's principal metadata), and the policy must grant the command, or it fails with `Error::AccessDenied { action }` (displayed as `access denied: "<type>"`).
   `.require_policy()` denies commands no policy answers. `security::filter()` is the global form for
   `Setup::filter_spec`: then every command needs a subject.
 - **Login.** `security::login::Module` is an `async fn` trait (`login` / `logout` given the subject and the
@@ -1634,7 +1637,7 @@ ctx.shutdown().await?;
 | `security.Subject` interface with `NewSubject(WithPrincipals(..))` | `Subject` struct with `Subject::new().with_principal(..)`, `&self` mutators behind a mutex | shared as `Arc<Subject>` |
 | `principal.All(subject, ps...)` / `principal.First[T]` | `subject.has_all(&[..])` / `subject.first::<T>()` | methods on the type |
 | Principals compared with `==` on string kinds | same concrete type and same `name()` | trait objects have no `==` |
-| `principal.Parse`, `InitWithTag` on principals | not ported | no struct tags |
+| `principal.Parse[T](claim)`, `InitWithTag` on principals (`name:"admin"`) | `parse_principal("role:admin")`, `parse_principals("a:b, c:d")`, `#[meta(Requires::parse("role:admin"))]` | text names the kind, where Go takes it from the type parameter or the tagged field |
 | `authorizes.Access(h, action)` returns `(bool, *Promise, error)`; options read from the handler | `ctx.authorize(&action)` is async; options from `authorize_with` or `AuthorizeOptions` options (a stored one is still read for one release) | native async |
 | `authorizes.Access(h, action, "fast")` (constraints) | `ctx.with_constraint(Named::new("fast")).authorize(&action)` | constraints are a layer, not variadic arguments |
 | `authorizes.Required` reads principals from binding metadata | `Requires` metadata (`#[meta(Requires::roles([..]))]`), plus `Required::principals([..])` on the filter instance | metadata is type-erased, so principals travel in a `Requires` value rather than as bare principals |
@@ -1763,7 +1766,7 @@ ctx.shutdown().await?;
 | `tests/logs.rs` (19) | `logs` feature: "handling"/"completed" inside a `miruken.handle` span with the handler and callback fields, "failed" with the error, handler events nested in the span, no span for `provides`, configurable span level, nothing without the feature installed; port of the rest of Go's log test (`Logger` in constructors, methods, async methods and functions; Suppressed), nested handlers' own loggers, verbosity levels, errors, logger spans, `Verbosity` metadata over the handler's over the feature's, failures always logged |
 | `tests/config.rs` (18) | `config` feature, port of Go's koanf provider test over `ValueProvider`: load (resolve, constructor, method with a nested command, validation), partial (path, array index, flat, method with `Flat` and `Path` metadata), flattening, caching per type/path/flatness and across `Load` parameters, unknown paths and `Option`, no feature installed, `convert_slices` (Go's Nothing, Simple, Sparse, Nested, plus mixed keys) |
 | `tests/config_rs.rs` (4) | `config-rs` feature: an environment source with a `__` separator, Go's `Env` scenario with indexed arrays, a json file overridden by the environment with a `Load` provider and flat loading, missing paths |
-| `tests/security.rs` (38) | `security` feature: port of Go's subject test (principals and credentials added distinct, removed, the immutable system subject), `has_all`/`has_any`/`first`/`find`, port of Go's authorizes test (default, require policy (also per call and as root options), granted, denied without role, granted with role, async policy, constrained policy; a constraint no policy declares still reads stored options), the `Required` filter (no subject, granted, denied, role requirements, system subject, global filter, `require_policy`; `Requires` metadata on methods and the handler, with the filter's own principals), login flow validation and json, name/password callbacks, a login module prompting through the composer |
+| `tests/security.rs` (46) | `security` feature: port of Go's subject test (principals and credentials added distinct, removed, the immutable system subject), `has_all`/`has_any`/`first`/`find`, port of Go's authorizes test (default, require policy (also per call and as root options), granted, denied without role, granted with role, async policy, constrained policy; a constraint no policy declares still reads stored options), the `Required` filter (no subject, granted, denied, role requirements, system subject, global filter, `require_policy`; `Requires` metadata on methods and the handler, with the filter's own principals), parsing principals (each kind, lists, bad text, `Requires::parse` metadata and its panic at registration), login flow validation and json, name/password callbacks, a login module prompting through the composer |
 | `tests/login.rs` (17) | `security` feature, the login context (S5): rollback in reverse order, logout order, cached subject and modules, unknown module, factory errors, invalid flow; port of Go's login test (S6): succeed, fail, recover, no modules, logout, login required; with `config`: flows and configurations from a file and the environment, a configured flow, a missing flow, an empty path |
 | `tests/password.rs` (9) | `security` + `config` features, port of Go's password login test: json and environment configurations, success and failure (with logout), missing username and password, invalid `credentials` options, `Credentials` verification and redacted `Debug`, provided verifiers, the module on its own |
 | `tests/jwt.rs` (16) | `jwt` feature: principals and claims from a token, expired token, wrong audience, wrong issuer, wrong signature, key choice by `kid`, a `Token` credential with `login_with`, missing and empty tokens, a module over a `DecodingKey`, invalid options; with `jwks`, against a local http server: key by `kid` and caching, refetch for an unknown `kid`, refetch after the ttl, an unreachable url, login with `jwks.uri` |
@@ -3782,6 +3785,25 @@ reader).
     the rest when the filter is suppressed; here they are still logged as errors.
 - **Not ported:** Go's "Build" case resolves a logger from the context. `Logger::of` and `Logger::named` need none.
 - **Verification:** the five CI commands pass. 12 new tests in `tests/logs.rs` and 3 doctests.
+
+### 64. S10: `security`: principal parsing and principal metadata
+
+- **Request.** TASKS.md S10: parse principals from text, and declare required principals in metadata that way.
+- **Decisions.**
+  - **The `kind:name` text is the port's own.** The task describes Go's `principal.Parse("role:admin")`, but Go's
+    `Parse[T](val)` turns a claim (a string or a list) into principals of one type `T`, and the tag is
+    `name:"admin"` on a typed field. The claim form already exists in the `jwt` module; elsewhere it is
+    `names.map(Role::new)`.
+  - The name is everything after the first colon, so scopes such as `orders:read` work. `scope` is a kind only
+    with the `jwt` feature, which defines `Scope`. `System` has no kind, so text can't name the principal that
+    bypasses security.
+  - **Mistakes fail closed.** An empty name (an error in Go's `InitWithTag` too), an unknown kind, an empty list
+    and a stray comma are all the new `Error::InvalidPrincipal`, never a shorter list.
+  - **`Requires::parse` panics** on bad text, since `#[meta(expr)]` takes a value, not a `Result`. It happens
+    when the handler is registered, so a misspelled literal can't leave a method unprotected. `Requires`
+    implements `FromStr` for text that isn't a literal.
+- **Verification:** the five CI commands pass. Go has no tests of `Parse`, so the 8 new tests in
+  `tests/security.rs` cover its one-or-several behaviour and the port's syntax, with 3 doctests.
 
 ### Possible next steps
 
