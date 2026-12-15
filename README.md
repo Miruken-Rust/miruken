@@ -61,7 +61,7 @@ assert_eq!(reply, "Hello World");
 | Custom policies; built-in `Maps` (formats with direction, params and rules; `map_into`, `map_all`) and `Creates` (by type or string keys); greedy `request_all` | Done (pattern formats: `regex` feature) |
 | Effects and cascades; background (`Async`) and concurrent (`Group`) effects | Done (`tokio` feature for the tokio spawner) |
 | Batching, with completion results | Done |
-| Validation (`validates`); adapters for the `validator` and `garde` crates | Done (`validator`, `garde` features) |
+| Validation (`validates`), with self-validating types and outcomes kept on the source; adapters for the `validator` and `garde` crates | Done (`validator`, `garde` features) |
 | Role attributes on free functions (`#[handles]`, `#[provides]`, `#[maps]`, `#[validates]`, ..) | Done |
 | Inference for handler types (Go's `infer.go`): bindings indexed by policy and key, every resolved instance dispatched; `without_inference` | Done |
 | Link-time discovery (Go's `go:generate miruken`) | Done (`discover` feature) |
@@ -971,6 +971,40 @@ Setup::new()....filter_spec(validates::filter()).build();            // or filte
 - The filter validates each command's input before the handler runs, and with `filter_output()` the result
   as well. If validation fails, the request fails with `Error::Validation(outcome)`.
 
+**Self-validating types.** A type can hold its own rules by implementing `ValidateMe`, and keep the outcome of
+its validation by implementing `ValidationAware`:
+
+```rust
+#[derive(Implements)]
+#[implements(dyn ValidationAware)]
+struct CreateTeam { name: String, outcome: Mutex<Option<Outcome>> }
+
+impl ValidateMe for CreateTeam {
+    fn validate(&self, it: &Validation) {
+        if self.name == "Breakaway" { it.add_error("Name", "\"Breakaway\" is a reserved name"); }
+    }
+}
+
+impl ValidationAware for CreateTeam {
+    fn set_validation_outcome(&self, outcome: Outcome) { /* store it in self.outcome */ }
+}
+
+Setup::new()
+    .validate_me::<CreateTeam>()   // runs ValidateMe
+    .implements::<CreateTeam>()    // declares ValidationAware (or Setup::discover())
+    .filter_spec(validates::filter())
+    .build();
+```
+
+- `validate_me::<T>()` runs alongside `T`'s `#[validates]` methods. It has no group, so it always runs; check
+  `it.in_group("..")` for rules that belong to one.
+- To cover every self-validating type with one validator, as Go's `OpenValidator` does, declare
+  `dyn ValidateMe` on the types and write `#[validates] fn open(target: &dyn ValidateMe, it: &Validation)
+  { target.validate(it) }`. Use one way or the other: with both, the rules run twice.
+- The outcome is set by every validation (`validate`, `validate_groups`, the filter's input and output),
+  valid or not, and before the handler runs. It isn't set when a validator fails with an error, or when the
+  type doesn't declare `dyn ValidationAware`.
+
 **Derived rules (`validator` and `garde` features).** Types that `#[derive(validator::Validate)]` or
 `#[derive(garde::Validate)]` can be validated by registering an adapter per type (Rust can't discover the
 trait at runtime):
@@ -1561,12 +1595,10 @@ ctx.shutdown().await?;
 | Reflection over method signatures and struct tags | `#[handler]` attributes, checked at compile time | Rust has no runtime reflection |
 | Implicit interface satisfaction | Declare it once: `#[derive(Implements)] #[implements(dyn Trait)]` + `Setup::implements::<T>()`, `Setup::assignable(upcast!(T => dyn Trait))`, or `#[handler(implements(dyn Trait))]` for handlers | Rust can't test trait impls at runtime |
 | Assignability decides variance (`AssignableTo` in `MatchesKey`): interface handlers, interface requests, implied resolution | the same three, through declared `Upcast`s: `&dyn Trait` handlers, providers of declared types answering `dyn Trait`, stored/layered values answering their traits | declarations are per `Setup` and not transitive; `maps` pairs match exactly; constructors answer for traits through `implements` |
-| `OpenValidator` finding `ValidateMe` at runtime | A one-line validator per self-validating type | same |
 | Multiple return values `(T, *cascade.Messages)` | `Effects<T>` wrapper | tuples are already ordinary results |
 | `promise.Promise[T]` | `async fn` / `Future`; `Deferred<T>` for batching | native async |
 | `effect.Async(ctx, e)` returns a promise the callback still waits for | `effect::Async` on an `rt::Spawn` service; the call doesn't wait, failures go to `on_error` | awaited effects are already async; the core has no runtime to spawn on |
 | `effect.Ensure(any)` fails at runtime | `effect::ensure(e)` for an `impl Effect`; anything else is a compile error | |
-| `SetValidationOutcome` on the source | outcome returned (or carried in `Error::Validation`) | sources are shared references |
 | govalidator / play-validator adapters | `validates::validator` and `validates::garde` adapters (features), registered per type | Rust's validation crates are `validator` and `garde`; traits can't be detected at runtime |
 | `Context.End(reason any)`, `Unwind(reason)`, `Children()` | `end_with(EndReason)`, `unwind()` (always `Unwound`), `children()` | a reason is an enum with a `Custom` case; children are held weakly, so a dropped child leaves the list (Go keeps them until they end); `NewChild` on an ended context starts the child ended instead of panicking |
 | `Context.Observe(observer) Disposable`, `EndingObserver` and the other observer interfaces | `observe(impl ContextObserver) -> Subscription` (drop to unsubscribe), one trait with four default-empty methods, and `on_ending(|ctx, r| ..)` and friends for closures | Go panics when observing a context that is not active; the port tells the observer `AlreadyEnded` at once. Observers are released when the context ends |
@@ -1754,7 +1786,7 @@ ctx.shutdown().await?;
 | `tests/creates.rs` (8) | port of Go's creates test (Invariant, Key, InferKey, MultipleKeys, MultipleKeyCallbacks); a keyed binding answering only its key, repeated keys on `#[provides]`, `Scheduler`'s api types (Go's `Scheduler.New`) |
 | `tests/effects.rs` (20) | ports of Go's cascade test (reservations, also through `send` and `post`) and effect test (single, multiple, errors); groups (concurrent, first failure after all finish), `ensure` mixing types; `Async` (runs after the call, what it sees of it, `on_error`, services, no spawner); publish, custom effects, skipping, failures, provider cascades, `Cascade::with_handler` |
 | `tests/batch.rs` (17) | port of Go's batch test, completion results (order, tags, none when the batch fails), deferred results, failures, no batch after completion, await-inside guard, `no_batch`, batch tags, batchers that are also handlers |
-| `tests/validates.rs` (14) | port of Go's validates test: `Outcome` paths and formatting, groups, the filter, output validation |
+| `tests/validates.rs` (20) | port of Go's validates test: `Outcome` paths and formatting, groups, the filter, output validation, the outcome set on the source, self-validating types (`validate_me`, an open validator on `&dyn ValidateMe`) |
 | `tests/validates_validator.rs` (6) | `validator` adapter (feature): field, nested and list paths, message/code, alongside `#[validates]`, a failure stops later validators, other types ignored, the filter |
 | `tests/validates_garde.rs` (6) | `garde` adapter (feature): the same cases as `validates_validator.rs` |
 | `tests/api.rs` (31) | port of Go's api tests: post/send/publish (panics, publish to all), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access; not created implicitly; the same by key, injected with `#[key]`), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes and their `RouteReply`s) |
@@ -3804,6 +3836,23 @@ reader).
     implements `FromStr` for text that isn't a literal.
 - **Verification:** the five CI commands pass. Go has no tests of `Parse`, so the 8 new tests in
   `tests/security.rs` cover its one-or-several behaviour and the port's syntax, with 3 doctests.
+
+### 65. V3: validation: outcome on the source, and self-validating types
+
+- **Request.** TASKS.md V3: Go's `SetValidationOutcome`, and validating any type that implements `ValidateMe`.
+- **Decisions.**
+  - **The outcome is set by every validation**, not only by the filter as the task says: Go sets it in
+    `Constraints`, which explicit validations use too, and its "Default" and "Group" tests check that.
+  - `ValidationAware` is found through the type's declared `Upcast`. It receives a clone of the outcome,
+    since the caller and `Error::Validation` need it as well (Go shares a pointer).
+  - `validate_me::<T>()` registers a raw handler for `T`, like the `validator` and `garde` adapters, so it
+    also works with `without_inference`. Unlike them it doesn't stop later validators, as in Go.
+  - `OpenValidator` is in Go's tests, not its library. With A1 the same validator can be written over
+    `&dyn ValidateMe`, so the port has a test and a Guide note for it rather than a type.
+- **Not ported:** Go's "Cannot add path outcome directly" panic. Errors are messages here, so an `Outcome`
+  can't be added as a nested one that way. A comment in `tests/validates.rs` says so.
+- **Verification:** the five CI commands pass. 6 new tests in `tests/validates.rs`, outcome assertions in the
+  ported ones, and 2 doctests.
 
 ### Possible next steps
 

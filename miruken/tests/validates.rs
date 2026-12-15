@@ -1,9 +1,14 @@
 //! Validation. Ports miruken-go `validates/test/validates_test.go`.
+//!
+//! Not applicable: "Cannot add path outcome directly". Go panics when an `Outcome` is
+//! added as an error; here errors are messages, and nested outcomes are only made by
+//! paths, `require_path` and `merge`.
 
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
 
-use miruken::validates::{self, Outcome, Validation};
-use miruken::{block_on, handler, Error, Setup};
+use miruken::validates::{Outcome, ValidateMe, Validation, ValidationAware};
+use miruken::{block_on, handler, handles, validates, Error, Implements, Setup};
 
 // --- Outcome ---------------------------------------------------------------------------
 
@@ -95,8 +100,24 @@ fn outcome_merges() {
 
 // --- validators ------------------------------------------------------------------------
 
+/// Go's `Model`, embedded by the sources that keep their validation outcome.
 #[derive(Default)]
+struct Model(Mutex<Option<Outcome>>);
+
+impl Model {
+    fn set(&self, outcome: Outcome) {
+        *self.0.lock().unwrap() = Some(outcome);
+    }
+
+    fn outcome(&self) -> Option<Outcome> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+#[derive(Default, Implements)]
+#[implements(dyn ValidationAware)]
 struct Player {
+    model: Model,
     first_name: &'static str,
     last_name: &'static str,
     /// Go uses a DOB and `age.Age`; an age keeps the test deterministic.
@@ -117,19 +138,40 @@ struct Team {
     coach: Option<Coach>,
 }
 
-#[derive(Default)]
+#[derive(Default, Implements)]
+#[implements(dyn ValidationAware)]
 struct CreateTeam {
+    model: Model,
     team: Team,
 }
 
-#[derive(Default)]
+#[derive(Default, Implements)]
+#[implements(dyn ValidationAware)]
 struct RemoveTeam {
+    model: Model,
     team: Team,
 }
 
-impl CreateTeam {
-    /// Go: `func (c *CreateTeam) ValidateMe(it *validates.It)`.
-    fn validate_me(&self, it: &Validation) {
+impl ValidationAware for Player {
+    fn set_validation_outcome(&self, outcome: Outcome) {
+        self.model.set(outcome);
+    }
+}
+
+impl ValidationAware for CreateTeam {
+    fn set_validation_outcome(&self, outcome: Outcome) {
+        self.model.set(outcome);
+    }
+}
+
+impl ValidationAware for RemoveTeam {
+    fn set_validation_outcome(&self, outcome: Outcome) {
+        self.model.set(outcome);
+    }
+}
+
+impl ValidateMe for CreateTeam {
+    fn validate(&self, it: &Validation) {
         if self.team.name == "Breakaway" {
             it.add_error("Name", r#""Breakaway" is a reserved name"#);
         }
@@ -205,13 +247,6 @@ impl TeamValidator {
             it.add_error("Id", r#""Id" must be greater than 0"#);
         }
     }
-
-    /// Go's `OpenValidator` calls `ValidateMe` on any source that has it; Rust has
-    /// no runtime interface checks, so the self-validating type is listed here.
-    #[validates]
-    fn self_validating(create: &CreateTeam, it: &Validation) {
-        create.validate_me(it);
-    }
 }
 
 #[derive(Default)]
@@ -242,6 +277,10 @@ fn setup() -> Setup {
         .handler::<PlayerValidator>()
         .handler::<TeamValidator>()
         .handler::<TeamHandler>()
+        .validate_me::<CreateTeam>()
+        .implements::<Player>()
+        .implements::<CreateTeam>()
+        .implements::<RemoveTeam>()
 }
 
 #[test]
@@ -254,6 +293,7 @@ fn validates_default() {
         };
         let outcome = ctx.validate(&player).await.unwrap();
         assert!(!outcome.is_valid());
+        assert_eq!(player.model.outcome().as_ref(), Some(&outcome));
         assert_eq!(outcome.fields(), ["FirstName", "LastName"]);
         assert_eq!(
             outcome.to_string(),
@@ -270,11 +310,13 @@ fn validates_group() {
             first_name: "Matthew",
             last_name: "Dudley",
             age: Some(17),
+            ..Player::default()
         };
         let outcome = ctx
             .validate_groups(&player, ["Recreational"])
             .await
             .unwrap();
+        assert_eq!(player.model.outcome().as_ref(), Some(&outcome));
         assert_eq!(outcome.fields(), ["DOB"]);
         assert_eq!(
             outcome.to_string(),
@@ -283,6 +325,11 @@ fn validates_group() {
         assert!(
             ctx.validate(&player).await.unwrap().is_valid(),
             "group not requested"
+        );
+        assert_eq!(
+            player.model.outcome(),
+            Some(Outcome::default()),
+            "the latest outcome replaces the last"
         );
         assert!(!ctx
             .validate_groups(&player, ["*"])
@@ -328,8 +375,10 @@ fn filter_accepts_command() {
                 }),
                 ..Team::default()
             },
+            ..CreateTeam::default()
         };
         let team: Team = ctx.request(&create).await.unwrap();
+        assert_eq!(create.model.outcome(), Some(Outcome::default()));
         assert_eq!(team.id, 1);
         assert!(team.active);
         assert_eq!(team.coach.unwrap().first_name, "Zinedine");
@@ -340,13 +389,12 @@ fn filter_accepts_command() {
 fn filter_rejects_command() {
     block_on(async {
         let ctx = filtered();
-        let err = ctx
-            .request::<Team>(&CreateTeam::default())
-            .await
-            .unwrap_err();
+        let create = CreateTeam::default();
+        let err = ctx.request::<Team>(&create).await.unwrap_err();
         assert_eq!(err.to_string(), r#"Name: "Name" is required"#);
         let outcome = outcome_of(err);
         assert_eq!(outcome.fields(), ["Name"]);
+        assert_eq!(create.model.outcome(), Some(outcome));
         let handler = ctx.require::<TeamHandler>().await.unwrap();
         assert_eq!(handler.0.load(Ordering::SeqCst), 0, "handler never ran");
     })
@@ -356,14 +404,11 @@ fn filter_rejects_command() {
 fn filter_rejects_another_command() {
     block_on(async {
         let ctx = filtered();
-        let err = ctx
-            .request::<Team>(&RemoveTeam::default())
-            .await
-            .unwrap_err();
-        assert_eq!(
-            outcome_of(err).to_string(),
-            r#"Id: "Id" must be greater than 0"#
-        );
+        let remove = RemoveTeam::default();
+        let err = ctx.request::<Team>(&remove).await.unwrap_err();
+        let outcome = outcome_of(err);
+        assert_eq!(outcome.to_string(), r#"Id: "Id" must be greater than 0"#);
+        assert_eq!(remove.model.outcome(), Some(outcome));
     })
 }
 
@@ -380,9 +425,155 @@ fn filter_uses_self_validation() {
                 }),
                 ..Team::default()
             },
+            ..CreateTeam::default()
         };
         let err = ctx.request::<Team>(&create).await.unwrap_err();
         assert_eq!(err.to_string(), r#"Name: "Breakaway" is a reserved name"#);
+        assert_eq!(create.model.outcome(), Some(outcome_of(err)));
+    })
+}
+
+// --- self-validating and outcome-aware types ----------------------------------------------
+
+/// A self-validating type that declares its traits, as `OpenValidator` needs.
+#[derive(Default, Implements)]
+#[implements(dyn ValidateMe, dyn ValidationAware)]
+struct Rename {
+    model: Model,
+    name: &'static str,
+}
+
+impl ValidateMe for Rename {
+    fn validate(&self, it: &Validation) {
+        if self.name.is_empty() {
+            it.add_error("Name", "required");
+        }
+        if it.in_group("Strict") && self.name.len() < 3 {
+            it.add_error("Name", "too short");
+        }
+    }
+}
+
+impl ValidationAware for Rename {
+    fn set_validation_outcome(&self, outcome: Outcome) {
+        self.model.set(outcome);
+    }
+}
+
+#[test]
+fn validate_me_is_registered_once_per_type() {
+    block_on(async {
+        let ctx = Setup::new()
+            .validate_me::<Rename>()
+            .validate_me::<Rename>()
+            .validate_me::<CreateTeam>()
+            .build();
+        let rename = Rename::default();
+        let outcome = ctx.validate(&rename).await.unwrap();
+        assert_eq!(outcome.to_string(), "Name: required");
+        assert!(ctx.command(&rename).await.is_err(), "not a command handler");
+        assert_eq!(rename.model.outcome(), None, "ValidationAware not declared");
+    })
+}
+
+#[test]
+fn validate_me_sees_the_groups() {
+    block_on(async {
+        let ctx = Setup::new().validate_me::<Rename>().build();
+        let rename = Rename {
+            name: "ab",
+            ..Rename::default()
+        };
+        assert!(ctx.validate(&rename).await.unwrap().is_valid());
+        let strict = ctx.validate_groups(&rename, ["Strict"]).await.unwrap();
+        assert_eq!(strict.to_string(), "Name: too short");
+    })
+}
+
+#[test]
+fn validate_me_works_without_inference() {
+    block_on(async {
+        let ctx = Setup::new()
+            .without_inference()
+            .validate_me::<Rename>()
+            .build();
+        assert!(!ctx.validate(&Rename::default()).await.unwrap().is_valid());
+    })
+}
+
+/// Go's `OpenValidator`: one validator for every type declaring `dyn ValidateMe`.
+#[validates]
+fn open_validator(target: &dyn ValidateMe, it: &Validation) {
+    target.validate(it);
+}
+
+#[test]
+fn open_validator_validates_declared_types() {
+    block_on(async {
+        let ctx = Setup::new()
+            .handler::<open_validator>()
+            .implements::<Rename>()
+            .build();
+        let rename = Rename::default();
+        let outcome = ctx.validate(&rename).await.unwrap();
+        assert_eq!(outcome.to_string(), "Name: required");
+        assert_eq!(rename.model.outcome(), Some(outcome));
+        // `CreateTeam` is self-validating but doesn't declare it.
+        let create = CreateTeam {
+            team: Team {
+                name: "Breakaway",
+                ..Team::default()
+            },
+            ..CreateTeam::default()
+        };
+        assert!(ctx.validate(&create).await.unwrap().is_valid());
+    })
+}
+
+#[validates]
+fn broken_validator(_rename: &Rename, _it: &Validation) -> Result<(), Error> {
+    Err(Error::Invalid("rules not loaded".into()))
+}
+
+#[test]
+fn failed_validation_sets_no_outcome() {
+    block_on(async {
+        let ctx = Setup::new()
+            .handler::<broken_validator>()
+            .implements::<Rename>()
+            .build();
+        let rename = Rename::default();
+        let err = ctx.validate(&rename).await.unwrap_err();
+        assert_eq!(err.to_string(), "rules not loaded");
+        assert_eq!(rename.model.outcome(), None);
+    })
+}
+
+#[handles]
+fn rename(_create: &CreateTeam) -> Rename {
+    Rename {
+        name: "Liverpool",
+        ..Rename::default()
+    }
+}
+
+#[test]
+fn output_validation_sets_the_outcome_on_the_result() {
+    block_on(async {
+        let setup = || {
+            Setup::new()
+                .handler::<rename>()
+                .implements::<Rename>()
+                .validate_me::<Rename>()
+        };
+        let create = CreateTeam::default();
+        let ctx = setup().filter_spec(validates::filter_output()).build();
+        let renamed: Rename = ctx.request(&create).await.unwrap();
+        assert_eq!(renamed.model.outcome(), Some(Outcome::default()));
+
+        let ctx = setup().filter_spec(validates::filter()).build();
+        let renamed: Rename = ctx.request(&create).await.unwrap();
+        assert_eq!(renamed.model.outcome(), None, "only the input is validated");
     })
 }
 
@@ -414,6 +605,7 @@ fn filter_validates_output() {
                 active: true,
                 ..Team::default()
             },
+            ..RemoveTeam::default()
         };
         let err = ctx.request::<Team>(&remove).await.unwrap_err();
         assert_eq!(err.to_string(), "Active: team must be active");

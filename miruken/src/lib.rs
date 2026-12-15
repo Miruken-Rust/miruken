@@ -97,7 +97,9 @@
 //!
 //! The [`mod@validates`] module ports Go's `validates` package: `#[validates]` methods,
 //! structured [`validates::Outcome`]s with field paths, validation groups, and
-//! [`validates::filter`] to reject invalid commands with [`Error::Validation`].
+//! [`validates::filter`] to reject invalid commands with [`Error::Validation`]. Types
+//! can validate themselves ([`validates::ValidateMe`]) and keep their outcome
+//! ([`validates::ValidationAware`]).
 //!
 //! # Logging
 //!

@@ -51,11 +51,12 @@ use std::any::Any;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::marker::PhantomData;
 use std::sync::{Mutex, MutexGuard};
 
 use crate::{
-    Callback, Composer, Error, Filter, FilterSpec, HandleContext, Handles, Key, Next,
-    Outcome as BindingOutcome, Policy, PolicyRef, Variance,
+    Callback, Composer, Error, Filter, FilterSpec, HandleContext, HandleResult, Handler, Handles,
+    Key, Next, Outcome as BindingOutcome, Policy, PolicyRef, Variance,
 };
 
 /// The validation policy (Go's `validates.It`): contravariant on the validated
@@ -301,6 +302,112 @@ impl fmt::Display for Outcome {
 
 impl std::error::Error for Outcome {}
 
+/// A source that keeps the [`Outcome`] of its validation (Go's
+/// `SetValidationOutcome`).
+///
+/// Declare it with `#[implements(dyn ValidationAware)]` (see
+/// [`Upcast`](crate::Upcast)) and register the type with
+/// [`Setup::implements`](crate::Setup::implements): without the declaration the
+/// outcome is not set. Every validation then sets it, valid or not:
+/// [`Composer::validate`], [`Composer::validate_groups`] and the [`filter`], before
+/// the handler runs. A validation that fails with an [`Error`] doesn't.
+///
+/// ```
+/// use std::sync::Mutex;
+/// use miruken::{block_on, validates, Implements, Setup};
+/// use miruken::validates::{Outcome, Validation, ValidationAware};
+///
+/// #[derive(Default, Implements)]
+/// #[implements(dyn ValidationAware)]
+/// struct Player {
+///     name: String,
+///     outcome: Mutex<Option<Outcome>>,
+/// }
+///
+/// impl ValidationAware for Player {
+///     fn set_validation_outcome(&self, outcome: Outcome) {
+///         *self.outcome.lock().unwrap() = Some(outcome);
+///     }
+/// }
+///
+/// #[validates]
+/// fn must_have_name(player: &Player, it: &Validation) {
+///     if player.name.is_empty() {
+///         it.add_error("Name", "required");
+///     }
+/// }
+///
+/// let ctx = Setup::new()
+///     .implements::<Player>()
+///     .handler::<must_have_name>()
+///     .build();
+/// let player = Player::default();
+/// let outcome = block_on(ctx.validate(&player))?;
+/// assert_eq!(player.outcome.lock().unwrap().as_ref(), Some(&outcome));
+/// # Ok::<(), miruken::Error>(())
+/// ```
+pub trait ValidationAware: Send + Sync {
+    /// Receives the outcome, replacing that of an earlier validation. Sources are
+    /// shared while they are validated and handled, so store it behind a `Mutex`.
+    fn set_validation_outcome(&self, outcome: Outcome);
+}
+
+/// A type that validates itself (Go's `ValidateMe`), registered with
+/// [`Setup::validate_me`](crate::Setup::validate_me).
+///
+/// ```
+/// use miruken::{block_on, Setup};
+/// use miruken::validates::{ValidateMe, Validation};
+///
+/// struct CreateTeam { name: String }
+///
+/// impl ValidateMe for CreateTeam {
+///     fn validate(&self, it: &Validation) {
+///         if self.name == "Breakaway" {
+///             it.add_error("Name", "\"Breakaway\" is a reserved name");
+///         }
+///     }
+/// }
+///
+/// let ctx = Setup::new().validate_me::<CreateTeam>().build();
+/// let outcome = block_on(ctx.validate(&CreateTeam { name: "Breakaway".into() }))?;
+/// assert_eq!(outcome.to_string(), r#"Name: "Breakaway" is a reserved name"#);
+/// # Ok::<(), miruken::Error>(())
+/// ```
+pub trait ValidateMe: Send + Sync {
+    /// Records the errors of `self` in `it`.
+    fn validate(&self, it: &Validation);
+}
+
+/// Runs [`ValidateMe`] for `T`: [`Setup::validate_me`](crate::Setup::validate_me).
+pub(crate) struct SelfValidator<T>(PhantomData<fn() -> T>);
+
+impl<T> SelfValidator<T> {
+    pub(crate) fn new() -> Self {
+        SelfValidator(PhantomData)
+    }
+}
+
+impl<T: ValidateMe + Any> Handler for SelfValidator<T> {
+    async fn handle(
+        &self,
+        cb: &mut Callback<'_>,
+        _greedy: bool,
+        _composer: &Composer,
+    ) -> HandleResult {
+        if !cb.policy().is::<Validates>() {
+            return HandleResult::NOT_HANDLED;
+        }
+        let (Some(source), Some(validation)) = (cb.input::<T>(), cb.attachment::<Validation>())
+        else {
+            return HandleResult::NOT_HANDLED;
+        };
+        source.validate(validation);
+        HandleResult::HANDLED
+    }
+}
+
+/// Validates `source` and, if it is [`ValidationAware`], gives it the outcome.
 async fn run(
     composer: &Composer,
     key: Key,
@@ -318,7 +425,13 @@ async fn run(
     };
     match result.error() {
         Some(e) => Err(e.clone()),
-        None => Ok(validation.into_outcome()),
+        None => {
+            let outcome = validation.into_outcome();
+            if let Some(aware) = composer.upcasts().cast_ref::<dyn ValidationAware>(source) {
+                aware.set_validation_outcome(outcome.clone());
+            }
+            Ok(outcome)
+        }
     }
 }
 

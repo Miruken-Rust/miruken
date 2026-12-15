@@ -7,6 +7,7 @@ use crate::binding::{BindingKind, Source};
 use crate::composer::DynHandler;
 use crate::layer::Layer;
 use crate::upcast::Upcasts;
+use crate::validates::{SelfValidator, ValidateMe};
 use crate::{
     Binding, Callback, Composer, Context, Describe, DynFeature, Error, Feature, Filter, FilterSpec,
     HandleResult, Handler, HandlerDescriptor, Implements, Instance, Key, Options, PolicyRef,
@@ -110,6 +111,17 @@ impl Setup {
     pub fn raw(mut self, handler: impl Handler) -> Self {
         self.entries.push(Entry::Raw(Box::new(handler)));
         self
+    }
+
+    /// Validates `T` with its own [`ValidateMe`] rules, alongside its `#[validates]`
+    /// methods (Go's `OpenValidator`, which finds such types at runtime). It has no
+    /// group, so it always runs. Registering a type again does nothing.
+    pub fn validate_me<T: ValidateMe + 'static>(mut self) -> Self {
+        if self.types.insert(TypeId::of::<SelfValidator<T>>()) {
+            self.raw(SelfValidator::<T>::new())
+        } else {
+            self
+        }
     }
 
     /// A filter applied to every `#[handles]` binding, resolved through the composer.
