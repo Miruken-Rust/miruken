@@ -221,6 +221,35 @@ fn publishes_to_every_handler() {
     })
 }
 
+/// The Go test's own calls: `api.Send` and `api.Post` cascade as `request` and `command` do.
+#[test]
+fn cascades_through_send_and_post() {
+    block_on(async {
+        let ctx = reservation_ctx();
+        let reservation: Reservation = ctx
+            .send(&ReserveSeats {
+                flight_no: "UA 123",
+                count: 5,
+            })
+            .await
+            .unwrap();
+        let inventory = ctx.require::<SeatInventory>().await.unwrap();
+        // Seats are filed by reservation id, so this also checks Go's `ReservationId`s.
+        let seats = inventory.get(reservation.id);
+        assert_eq!(seats.len(), 5);
+
+        let new_seat = new_id();
+        ctx.post(&ChangeReservedSeat {
+            reservation_id: reservation.id,
+            old_seat_id: seats[0].seat_id,
+            new_seat_id: new_seat,
+        })
+        .await
+        .unwrap();
+        assert_eq!(inventory.get(reservation.id)[0].seat_id, new_seat);
+    })
+}
+
 #[test]
 fn effects_are_skipped_when_the_handler_fails() {
     block_on(async {

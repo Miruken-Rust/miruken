@@ -53,7 +53,7 @@ impl StashFrame {
     }
 }
 
-fn get_key(composer: &Composer, key: &Key) -> Option<Instance> {
+fn lookup_key(composer: &Composer, key: &Key) -> Option<Instance> {
     match StashFrame::lookup(composer.stash_frame().map(|f| &**f), key) {
         Lookup::Found(instance) => Some(instance),
         Lookup::Hidden => None,
@@ -61,7 +61,7 @@ fn get_key(composer: &Composer, key: &Key) -> Option<Instance> {
     }
 }
 
-fn put_key(composer: &Composer, key: Key, value: Option<Instance>) {
+fn store_key(composer: &Composer, key: Key, value: Option<Instance>) {
     match (composer.stash_frame(), value) {
         (Some(frame), value) => {
             frame.values().insert(key, value);
@@ -73,7 +73,38 @@ fn put_key(composer: &Composer, key: Key, value: Option<Instance>) {
     }
 }
 
+/// Removes `key` from the nearest stash only; whether it was there.
+fn drop_key(composer: &Composer, key: &Key) -> bool {
+    match composer.stash_frame() {
+        Some(frame) => frame.values().remove(key).is_some(),
+        None => composer.scope().remove(key),
+    }
+}
+
 /// The stash seen by a composer: [`Composer::stash`].
+///
+/// Values are keyed by their type, or by a [`Key`] of your own with the `*_key`
+/// methods, so one stash can hold several values of a type. A value under a name is
+/// injected into `#[key("name")]` parameters:
+///
+/// ```
+/// use std::sync::Arc;
+/// use miruken::{block_on, handles, Setup};
+///
+/// struct Total;
+///
+/// #[handles]
+/// fn total(_: &Total, #[key("price")] price: Arc<u32>, #[key("tax")] tax: Arc<u32>) -> u32 {
+///     *price + *tax
+/// }
+///
+/// let ctx = Setup::new().handler::<total>().build();
+/// ctx.stash().put_key("price", 100u32);
+/// ctx.stash().put_key("tax", 8u32);
+/// assert_eq!(ctx.stash().get_key::<u32>("tax").as_deref(), Some(&8));
+/// assert_eq!(block_on(ctx.request::<u32>(&Total))?, 108);
+/// # Ok::<(), miruken::Error>(())
+/// ```
 #[derive(Clone, Copy)]
 pub struct Stash<'c> {
     composer: &'c Composer,
@@ -105,28 +136,24 @@ impl Stash<'_> {
 
     /// Stashes a shared value; `T` may be a trait object.
     pub fn put_shared<T: ?Sized + Send + Sync + 'static>(&self, value: Arc<T>) {
-        put_key(self.composer, Key::of::<T>(), Some(Instance::of(value)));
+        store_key(self.composer, Key::of::<T>(), Some(Instance::of(value)));
     }
 
     /// The nearest stashed `T` (Go's `api.StashGet`).
     pub fn get<T: ?Sized + Send + Sync + 'static>(&self) -> Option<Arc<T>> {
-        get_key(self.composer, &Key::of::<T>())?.get::<T>()
+        lookup_key(self.composer, &Key::of::<T>())?.get::<T>()
     }
 
     /// Hides any `T` stashed further out, for the rest of this call (Go's
     /// `api.StashPut[T](handler, nil)`).
     pub fn hide<T: ?Sized + 'static>(&self) {
-        put_key(self.composer, Key::of::<T>(), None);
+        store_key(self.composer, Key::of::<T>(), None);
     }
 
     /// Removes `T` from the nearest stash; returns whether it was there (Go's
     /// `api.StashDrop`).
     pub fn remove<T: ?Sized + 'static>(&self) -> bool {
-        let key = Key::of::<T>();
-        match self.composer.stash_frame() {
-            Some(frame) => frame.values().remove(&key).is_some(),
-            None => self.composer.scope().remove(&key),
-        }
+        drop_key(self.composer, &Key::of::<T>())
     }
 
     /// The stashed `T`, or `value` after stashing it (Go's `api.StashGetOrPut`).
@@ -145,6 +172,74 @@ impl Stash<'_> {
         match self.get::<T>() {
             Some(value) => Ok(value),
             None => Ok(self.put(make().await?)),
+        }
+    }
+
+    /// Stashes `value` under `key` (Go's `api.StashPutKey`).
+    pub fn put_key<T: Send + Sync + 'static>(&self, key: impl Into<Key>, value: T) -> Arc<T> {
+        let value = Arc::new(value);
+        self.put_key_shared(key, value.clone());
+        value
+    }
+
+    /// Stashes a shared value under `key`; `T` may be a trait object.
+    pub fn put_key_shared<T: ?Sized + Send + Sync + 'static>(
+        &self,
+        key: impl Into<Key>,
+        value: Arc<T>,
+    ) {
+        store_key(self.composer, key.into(), Some(Instance::of(value)));
+    }
+
+    /// The nearest value stashed under `key` (Go's `api.StashGetKey`); `None` when
+    /// there is none or it isn't a `T`.
+    pub fn get_key<T: ?Sized + Send + Sync + 'static>(
+        &self,
+        key: impl Into<Key>,
+    ) -> Option<Arc<T>> {
+        lookup_key(self.composer, &key.into())?.get::<T>()
+    }
+
+    /// Hides any value stashed under `key` further out, for the rest of this call
+    /// (Go's `api.StashPutKey(handler, key, nil)`).
+    pub fn hide_key(&self, key: impl Into<Key>) {
+        store_key(self.composer, key.into(), None);
+    }
+
+    /// Removes `key` from the nearest stash; returns whether it was there (Go's
+    /// `api.StashDropKey`).
+    pub fn remove_key(&self, key: impl Into<Key>) -> bool {
+        drop_key(self.composer, &key.into())
+    }
+
+    /// The `T` stashed under `key`, or `value` after stashing it (Go's
+    /// `api.StashGetOrPutKey`). A value of another type under `key` is replaced.
+    pub fn get_or_put_key<T: Send + Sync + 'static>(
+        &self,
+        key: impl Into<Key>,
+        value: T,
+    ) -> Arc<T> {
+        let key = key.into();
+        self.get_key::<T>(key.clone())
+            .unwrap_or_else(|| self.put_key(key, value))
+    }
+
+    /// The `T` stashed under `key`, or the result of `make` after stashing it (Go's
+    /// `api.StashGetOrPutKeyFunc`). A value of another type under `key` is replaced.
+    pub async fn get_or_put_key_with<T, F, Fut>(
+        &self,
+        key: impl Into<Key>,
+        make: F,
+    ) -> Result<Arc<T>, Error>
+    where
+        T: Send + Sync + 'static,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T, Error>>,
+    {
+        let key = key.into();
+        match self.get_key::<T>(key.clone()) {
+            Some(value) => Ok(value),
+            None => Ok(self.put_key(key, make().await?)),
         }
     }
 }

@@ -1,11 +1,16 @@
 //! The api package. Ports miruken-go `api/test/{message,stash,schedule,route}_test.go`.
+//!
+//! Not ported: `feature_test.go` has no cases (it is the generated list of handlers, which
+//! each `*_ctx` function below registers itself), and `message_test.go`'s "Success" and
+//! "Failure" test `either.FlatMap`/`Match`, which are `Result::and_then` and `match` here.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use miruken::api::{self, Message, RouteReply, Routed, Routes};
 use miruken::{
-    block_on, handler, Deferred, Error, Filter, HandleContext, Instance, Next, Outcome, Setup,
+    block_on, handler, handles, Deferred, Error, Filter, HandleContext, Instance, Key, Next,
+    Outcome, Setup,
 };
 
 // ===================================================================== messages
@@ -289,6 +294,123 @@ fn stash_access_from_filter() {
             ctx.stash().get::<Order>().is_none(),
             "the call's stash is gone afterwards"
         );
+    })
+}
+
+/// Go's "Unmanaged": nothing creates a stash implicitly.
+#[test]
+fn stash_is_not_created() {
+    let ctx = stash_ctx();
+    let err = block_on(ctx.create::<api::Stash<'static>>()).unwrap_err();
+    assert!(matches!(err, Error::NotHandled { .. }), "{err:?}");
+}
+
+// Go's stash test has no keyed cases; these repeat the typed ones above by name.
+
+#[test]
+fn stash_keys_are_independent() {
+    let ctx = stash_ctx();
+    let stash = ctx.stash();
+    let first = stash.put_key("first", Order::new(1));
+    let second = stash.put_key(String::from("second"), Order::new(2));
+    assert!(Arc::ptr_eq(&first, &stash.get_key("first").unwrap()));
+    assert!(Arc::ptr_eq(&second, &stash.get_key("second").unwrap()));
+    assert!(stash.get::<Order>().is_none(), "names aren't types");
+    assert!(stash.get_key::<Order>("third").is_none());
+    assert!(stash.get_key::<String>("first").is_none(), "another type");
+
+    // The type itself is a key too.
+    stash.put(Order::new(3));
+    assert_eq!(stash.get_key::<Order>(Key::of::<Order>()).unwrap().id, 3);
+
+    let replaced = stash.put_key("first", Order::new(4));
+    assert!(Arc::ptr_eq(&replaced, &stash.get_key("first").unwrap()));
+
+    let shared: Arc<dyn std::fmt::Debug + Send + Sync> = Arc::new(5);
+    stash.put_key_shared("debug", shared);
+    let shared = stash.get_key::<dyn std::fmt::Debug + Send + Sync>("debug");
+    assert_eq!(format!("{:?}", shared.unwrap()), "5");
+}
+
+#[test]
+fn stash_get_or_put_key() {
+    block_on(async {
+        let ctx = stash_ctx();
+        let stash = ctx.stash();
+        let order = stash.get_or_put_key("order", Order::new(1));
+        assert!(Arc::ptr_eq(
+            &order,
+            &stash.get_or_put_key("order", Order::new(2))
+        ));
+        assert_eq!(stash.get_or_put_key("other", Order::new(3)).id, 3);
+
+        let err = stash
+            .get_or_put_key_with::<String, _, _>("made", || async {
+                Err(Error::Invalid("not yet".into()))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "not yet");
+        assert!(stash.get_key::<String>("made").is_none());
+        let made = stash
+            .get_or_put_key_with("made", || async { Ok(String::from("made")) })
+            .await
+            .unwrap();
+        let again = stash
+            .get_or_put_key_with::<String, _, _>("made", || async {
+                unreachable!("already stashed")
+            })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&made, &again));
+    })
+}
+
+#[test]
+fn stash_keys_cascade_hide_and_drop() {
+    let ctx = Setup::new().handler::<StashProbe>().build();
+    let order = ctx.stash().put_key("order", Order::new(1));
+    with_child_stash(&ctx, move |child| {
+        let stash = child.stash();
+        let get = || stash.get_key::<Order>("order");
+        assert!(Arc::ptr_eq(&order, &get().unwrap()));
+        assert!(!stash.remove_key("order"), "only from the nearest stash");
+        stash.put_key("order", Order::new(2));
+        assert_eq!(get().unwrap().id, 2);
+        assert!(stash.remove_key("order"));
+        assert_eq!(get().unwrap().id, 1);
+        stash.hide_key("order");
+        assert!(get().is_none());
+    });
+    assert_eq!(ctx.stash().get_key::<Order>("order").unwrap().id, 1);
+    assert!(ctx.stash().remove_key("order"));
+    assert!(!ctx.stash().remove_key("order"));
+    assert!(ctx.stash().get_key::<Order>("order").is_none());
+}
+
+struct CompareOrders;
+
+#[handles]
+fn compare_orders(
+    _: &CompareOrders,
+    #[key("old")] old: Arc<Order>,
+    #[key("new")] new: Option<Arc<Order>>,
+) -> (u32, Option<u32>) {
+    (old.id, new.map(|o| o.id))
+}
+
+#[test]
+fn stash_keys_are_injected() {
+    block_on(async {
+        let ctx = Setup::new().handler::<compare_orders>().build();
+        ctx.stash().put_key("old", Order::new(1));
+        let ids: (u32, Option<u32>) = ctx.send(&CompareOrders).await.unwrap();
+        assert_eq!(ids, (1, None));
+        ctx.stash().put_key("new", Order::new(2));
+        let ids: (u32, Option<u32>) = ctx.send(&CompareOrders).await.unwrap();
+        assert_eq!(ids, (1, Some(2)));
+        let old = ctx.resolve_key::<Order>("old").await.unwrap();
+        assert_eq!(old.unwrap().id, 1);
     })
 }
 

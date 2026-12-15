@@ -58,6 +58,25 @@ impl Key {
     }
 }
 
+/// A string key: `"total".into()` is `Key::name("total")`.
+impl From<&'static str> for Key {
+    fn from(name: &'static str) -> Self {
+        Key::name(name)
+    }
+}
+
+impl From<String> for Key {
+    fn from(name: String) -> Self {
+        Key::name(name)
+    }
+}
+
+impl From<Cow<'static, str>> for Key {
+    fn from(name: Cow<'static, str>) -> Self {
+        Key::Name(name)
+    }
+}
+
 impl PartialEq for Key {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {

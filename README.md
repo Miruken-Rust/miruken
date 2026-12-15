@@ -131,6 +131,7 @@ miruken-rs/
 │   │   ├── lifestyle.rs    custom lifestyles (Go's LifestyleProvider): LifestyleProvider, Create
 │   │   ├── options.rs      Options, Composer::with_options/options/options_into, FromOptions
 │   │   ├── error.rs        Error, HandleResult
+│   │   ├── timespan.rs     Timespan: a Duration as [d.]hh:mm:ss.ffffff
 │   │   └── rt.rs           re-exports of futures' BoxFuture/block_on; the single/scoped/rooted instance cell
 │   └── tests/              one file per feature area (see "Tests")
 ├── miruken-macros/         the #[handler] proc-macro (syn 2 / quote)
@@ -1183,6 +1184,7 @@ let responses = ctx.sequential(requests).await?;         // stops after the firs
 // each response: Result<Instance, Error>; responses[0]?.get::<Quote>()
 
 ctx.stash().put(Order::new(1));                           // the nearest stash
+ctx.stash().put_key("old", Order::new(2));                // by name: #[key("old")] old: Arc<Order>
 let reply = ctx.send_routed(&Routed::new(GetQuote("A"), "pass-through")).await?.await?;
 ```
 
@@ -1194,6 +1196,9 @@ let reply = ctx.send_routed(&Routed::new(GetQuote("A"), "pass-through")).await?.
   Values stashed during a call, for
   example by a filter, are visible to that call's handlers and are **injected as dependencies**. Lookups
   fall back to enclosing stashes and then to the `Context`, which acts as the root stash.
+  The `*_key` methods (`put_key/put_key_shared/get_key/get_or_put_key/get_or_put_key_with/hide_key/remove_key`)
+  do the same under a name, or any other `Key`, so a stash can hold several values of one type; a
+  `#[key("name")]` parameter receives a named one. `get_key::<T>` is `None` when the value isn't a `T`.
 - **Scheduling:** `ConcurrentBatch`, `SequentialBatch` and `Published` messages are run by the
   `Scheduler`. Concurrent requests are interleaved on the current task, so no executor is needed.
 - **Routing:** `Routed::new(msg, "trash")` wraps a message for a route. Handlers declare their schemes
@@ -1230,7 +1235,7 @@ let items: Vec<Instance> = Json::new(&ctx).decode_slice_many_any(bytes).await?; 
     return `TypeFieldInfo` to override type ids (for example .NET-style `$type`).
 - **Polymorphism:**
   - objects get `"@type"` first;
-  - arrays become `{"@type": "[]id", "@values": [..]}`;
+  - arrays become `{"@type": "[]id", "@values": [..]}`; a `Vec<json::Any>` is Go's `[]interface {}`;
   - primitives stay plain;
   - decoding accepts `@type`/`$type` and `@values`/`$values`, and rejects unknown type ids;
   - `decode_slice_many_any` decodes an array of untyped values (Go's `[]any`), plain or wrapped as
@@ -1254,6 +1259,9 @@ let items: Vec<Instance> = Json::new(&ctx).decode_slice_many_any(bytes).await?; 
   - errors ↔ `json.Error {"Message"}`, validation outcomes ↔ `json.Outcome
     [{"PropertyName","Errors","Nested"}]`. Decoded errors come back as `Error::Validation` or a failed
     `JsonError`.
+- **`Timespan(Duration)`** (Go's `miruken.Timespan`) is a json string such as `"00:01:30.250000"`, with days
+  in front when there are any (`"1.02:00:00.000000"`). `Display` and `FromStr` use the same format and need
+  no feature; `{:.0}` to `{:.9}` set the fraction digits. Json keeps microseconds.
 - **Nested polymorphic fields** (Go's `any` and interface-typed fields):
 
   ```rust
@@ -1720,13 +1728,14 @@ ctx.shutdown().await?;
 | `tests/maps.rs` (19) | port of Go's maps test: `It` (Out, Into in place, IntoPtr as a returned value replacing the target, Open with an `Instance` result, ToMap, FromMap, Format with `to`/`from` and `map_into` under a `Format` constraint, All, Invalid as invalid formats), `Format` (StartsWith, EndsWith, Pattern with the `regex` feature); direction, formats vs plain maps, params, `*` on bindings and calls, parsing, `map_into` with nothing to map, `Format::to` panicking |
 | `tests/request_all.rs` (6) | `request_all`: every response in order (several per handler, commands adding nothing), nothing handling, only commands (empty), a wrong response type, a failure (Go's `ExecuteAll` error case); `PolicyCall::request_all` for a custom policy and `Maps`, wrong variance |
 | `tests/creates.rs` (8) | port of Go's creates test (Invariant, Key, InferKey, MultipleKeys, MultipleKeyCallbacks); a keyed binding answering only its key, repeated keys on `#[provides]`, `Scheduler`'s api types (Go's `Scheduler.New`) |
-| `tests/effects.rs` (19) | ports of Go's cascade test (reservations) and effect test (single, multiple, errors); groups (concurrent, first failure after all finish), `ensure` mixing types; `Async` (runs after the call, what it sees of it, `on_error`, services, no spawner); publish, custom effects, skipping, failures, provider cascades, `Cascade::with_handler` |
+| `tests/effects.rs` (20) | ports of Go's cascade test (reservations, also through `send` and `post`) and effect test (single, multiple, errors); groups (concurrent, first failure after all finish), `ensure` mixing types; `Async` (runs after the call, what it sees of it, `on_error`, services, no spawner); publish, custom effects, skipping, failures, provider cascades, `Cascade::with_handler` |
 | `tests/batch.rs` (17) | port of Go's batch test, completion results (order, tags, none when the batch fails), deferred results, failures, no batch after completion, await-inside guard, `no_batch`, batch tags, batchers that are also handlers |
 | `tests/validates.rs` (14) | port of Go's validates test: `Outcome` paths and formatting, groups, the filter, output validation |
 | `tests/validates_validator.rs` (6) | `validator` adapter (feature): field, nested and list paths, message/code, alongside `#[validates]`, a failure stops later validators, other types ignored, the filter |
 | `tests/validates_garde.rs` (6) | `garde` adapter (feature): the same cases as `validates_validator.rs` |
-| `tests/api.rs` (26) | port of Go's api tests: post/send/publish (panics, publish to all), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes and their `RouteReply`s) |
-| `tests/json.rs` (36) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding, untyped arrays into `Vec<Instance>`), the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes), nested `json::Any`/`Poly<T>` fields (exact round trips, `$type`/`$values`, unknown ids, unregistered types, wrong ids, inside a message payload, outside the codec) and `Poly<dyn Trait>` fields (round trip with trait calls, a type without the cast, an unregistered concrete type); type ids from `#[creates]` `JsonType`s (several keys, `*id`, `[]id`, `$type`, nested, in messages, ids nothing creates); Go's primitive ids round-tripping |
+| `tests/api.rs` (31) | port of Go's api tests: post/send/publish (panics, publish to all), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access; not created implicitly; the same by key, injected with `#[key]`), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes and their `RouteReply`s) |
+| `tests/json.rs` (36) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding, untyped arrays into `Vec<Instance>`), the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes), nested `json::Any`/`Poly<T>` fields (exact round trips, `$type`/`$values`, unknown ids, unregistered types, wrong ids, inside a message payload, outside the codec) and `Poly<dyn Trait>` fields (round trip with trait calls, a type without the cast, an unregistered concrete type); type ids from `#[creates]` `JsonType`s (several keys, `*id`, `[]id`, `$type`, nested, in messages, ids nothing creates); Go's primitive ids round-tripping; `Vec<json::Any>` as `[]interface {}` |
+| `tests/timespan.rs` (6) | Go's log format both ways, days, precision, shorter forms, rejected text, json |
 | `tests/tokio.rs` (7) | tokio multi-threaded runtime: an `Async` effect on `TokioSpawn` (`tokio` feature); handlers awaiting tokio timers, a `single` built once across 32 spawned tasks, batch `Deferred`s awaited after the batch, the await-inside-batch guard after the task may have moved threads, overlapping `concurrent` requests |
 | `tests/functions.rs` (8) | role attributes on free functions: handles with injection, provides with `single`, async, `#[maps]`, `#[validates]`, `#[filter]` stacking, calling the function through its type, discovery |
 | `tests/stateless.rs` (6) | methods without `&self`: handles, provides, `#[maps]` and `#[creates]`, async, and the same construction and `single` lifestyle behaviour as with `&self` |
@@ -3687,6 +3696,49 @@ reader).
 - **Verification (U1 to U4):** the five CI commands pass. 29 new tests in `tests/setup.rs` (Go's
   `setup_test.go`, plus partial startup failures, `end()` with and without a spawner, and install order), one
   each in `tests/tokio.rs`, `tests/jwt.rs` and `miruken-http/tests/feature.rs`, and 6 doctests.
+
+### 60. N1: stash entries keyed by name
+
+- **Request.** TASKS.md N1: Go's `StashPutKey`, `StashGetKey`, `StashGetOrPutKey(Func)` and `StashDropKey`.
+- **Decisions.**
+  - The `*_key` methods on `Stash` take `impl Into<Key>`. `Key` gained `From` for `&'static str`, `String` and
+    `Cow<'static, str>`, which make names.
+  - `get_key` is typed, where Go returns `any`: a value of another type is `None`, and `get_or_put_key`
+    replaces it. `hide_key` is Go's `StashPutKey(h, key, nil)`.
+  - Injection needed no change: `#[key("..")]` already looks in the stash first.
+- **Verification:** see N3. Go's `stash_test.go` has no keyed cases, so the tests repeat its typed ones by name.
+
+### 61. N2: `Timespan`
+
+- **Request.** TASKS.md N2: Go's `Timespan`, with `Display`, `FromStr` and serde.
+- **Decisions.**
+  - The task describes a .NET-style wire type, but Go's `Timespan` only has `Format(layout)`, and only `logs`
+    uses it, with `15:04:05.000000`. `Display` writes that format. Go's clock starts over after 24 hours,
+    which can't round-trip, so days go in front as in .NET's `TimeSpan`.
+  - Precision (`{:.3}`) stands in for Go's layout argument; other layouts aren't supported.
+  - The fraction is cut to six digits by default, in json too. .NET reads at most seven, so nine would
+    break it.
+  - `logs` keeps its numeric `duration_us` (entry 27).
+  - Parse failures are the new `Error::InvalidTimespan`.
+- **Verification:** see N3.
+
+### 62. N3: the remaining `api` and json tests
+
+- **Request.** TASKS.md N3: a Rust equivalent, or a reason, for every case in Go's `api/test`,
+  `api/json/stdjson/test` and `cascade/test`.
+- **Decisions.**
+  - Most cases were already ported. Added: the stash "Unmanaged" case, the cascade test's calls through
+    `send` and `post`, `[]any` holding a typed value, the camelCase writer, decoding into a map, and
+    polymorphic decoding of an untyped object.
+  - Not applicable: `message_test.go` "Success" and "Failure" (the `either` monad, which is `Result` here),
+    and both `feature_test.go` files (generated handler lists without cases). Comments in `tests/api.rs` and
+    `tests/json.rs` say so.
+- **Problem.** The `[]any` case found a bug: polymorphic json wrote a `Vec<json::Any>` with its Rust type name
+  instead of `[]interface {}`. The type is now registered under that id. Decoding the id still gives a
+  `Vec<Value>`; `decode_slice_many_any` gives the typed elements.
+- **Verification (N1 to N3):** the five CI commands pass. 12 new tests: 5 in `tests/api.rs`, 1 in
+  `tests/effects.rs` and 6 in `tests/timespan.rs`, plus new assertions in `tests/json.rs` and doctests on
+  `Stash` and `Timespan`.
 
 ### Possible next steps
 

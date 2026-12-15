@@ -232,6 +232,7 @@ pub mod rt;
 #[cfg(feature = "security")]
 pub mod security;
 mod setup;
+mod timespan;
 mod upcast;
 pub mod validates;
 
@@ -257,6 +258,7 @@ pub use options::{FromOptions, Options};
 pub use policy::{Creates, Handles, Maps, Policy, PolicyRef, Provides, Variance};
 pub use rt::{block_on, BoxFuture};
 pub use setup::Setup;
+pub use timespan::Timespan;
 pub use upcast::{Implements, Upcast};
 
 pub use miruken_macros::{

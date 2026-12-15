@@ -1,8 +1,13 @@
 //! JSON. Ports miruken-go `api/json/stdjson/test/mapper_test.go`, plus the api
 //! surrogates from `api/json` and `api/json/stdjson`.
+//!
+//! Go's `feature_test.go` has no cases: it is the generated list of handlers, which `ctx`
+//! registers here. Go decodes into pointers or values (`*TeamData`, `TeamData`); both are
+//! a `TeamData` here. Its `io.Reader` and `*bytes.Buffer` sources are any `impl Read`.
 
 #![cfg(feature = "json")]
 
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -216,6 +221,23 @@ fn to_json_typed_array() {
             poly.to_string(&vec![breakaway(9)]).await.unwrap(),
             format!(r#"{{"@type":"[]test.TeamData","@values":[{{{BREAKAWAY}}}]}}"#)
         );
+        // Go's `[]any{TeamData{..}}`: the elements carry their own type info.
+        let any = vec![json::Any::new(breakaway(9)), json::Any::new(())];
+        let text = poly.to_string(&any).await.unwrap();
+        assert_eq!(
+            text,
+            format!(
+                r#"{{"@type":"[]interface {{}}","@values":[{{"@type":"test.TeamData",{BREAKAWAY}}},null]}}"#
+            )
+        );
+        let back = poly.decode_slice_many_any(text.as_bytes()).await.unwrap();
+        assert_eq!(*back[0].get::<TeamData>().unwrap(), breakaway(9));
+        assert!(back[1].is::<()>());
+        // The same array inside an untyped value, which decodes as plain json.
+        let nested = poly.to_vec_any(&Instance::new(any)).await.unwrap();
+        assert_eq!(s(nested), text);
+        let plain = poly.decode_slice_any(text.as_bytes()).await.unwrap();
+        assert!(plain.is::<Vec<Value>>());
     })
 }
 
@@ -302,6 +324,17 @@ fn to_json_writer() {
                 BREAKAWAY.replace("\"Id\":9", "\"Id\":15")
             )
         );
+
+        let mut out = Vec::new();
+        Json::new(&ctx)
+            .camel_case()
+            .to_writer(&breakaway(15), &mut out)
+            .await
+            .unwrap();
+        assert_eq!(
+            s(out),
+            "{\"id\":15,\"name\":\"Breakaway\",\"players\":[{\"id\":1,\"name\":\"Sean Rose\"},{\"id\":4,\"name\":\"Mark Kingston\"},{\"id\":8,\"name\":\"Michael Binder\"}]}\n"
+        );
     })
 }
 
@@ -344,6 +377,12 @@ fn from_json_plain() {
             .await
             .unwrap();
         assert_eq!(map["Age"], 84);
+        let map: HashMap<String, Value> =
+            json::from_slice(&ctx, br#"{"Name":"Ralph Hall","Age":84}"#)
+                .await
+                .unwrap();
+        assert_eq!(map["Age"], 84);
+        assert_eq!(map["Name"], "Ralph Hall");
         let reader = Cursor::new(r#"{"Name":"Ralph Hall","Age":84}"#);
         let person: Person = Json::new(&ctx).decode_reader(reader).await.unwrap();
         assert_eq!(person.age, 84);
@@ -452,6 +491,14 @@ fn from_json_late() {
 #[test]
 fn from_json_without_type_info() {
     let ctx = ctx();
+    // Go decodes an `any` without type info as a map.
+    let any: Value = block_on(
+        Json::new(&ctx)
+            .polymorphic()
+            .decode_slice(br#"{"Id":19,"Name":"Wolves"}"#),
+    )
+    .unwrap();
+    assert_eq!(any, js!({"Id": 19, "Name": "Wolves"}));
     let team: TeamData = block_on(
         Json::new(&ctx)
             .polymorphic()

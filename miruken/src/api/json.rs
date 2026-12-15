@@ -330,6 +330,8 @@ impl TypeRegistry {
             Vec<f64> => "[]float64";
             Vec<f32> => "[]float32";
             Vec<String> => "[]string";
+            // Both write Go's `[]any`; the last one decodes it.
+            Vec<Any> => "[]interface {}";
             Vec<Value> => "[]interface {}";
         }
         // Go's api surrogates (api/json, api/json/stdjson).

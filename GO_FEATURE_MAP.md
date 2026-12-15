@@ -30,7 +30,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | `Composition`, `CompositionScope` | none | ➖ | no composite handlers; the context chain replaces them | — |
 | `Resolves` callback | `Registry::infer` | ✅ | internal (see inference) | [`setup.rs`](miruken/src/setup.rs#L535) |
 | `Key` / `DiKey` | `Key` (`of::<T>()`, `name`, `Pair`, `Any`) | ✅ | | [`key.rs`](miruken/src/key.rs#L13) |
-| `Timespan` (.NET-style durations in json) | none | ❌ | Nothing in the port needed it. Use `std::time::Duration` with serde helpers. | — |
+| `Timespan` (a duration formatted with a time layout) | `Timespan(Duration)`: `Display`, `FromStr`, serde as a string (`json` feature) | ✅ | Go's one use is the `logs` layout `15:04:05.000000`, the default here; `{:.N}` sets the fraction digits. Other layouts aren't supported. Days go in front (`1.02:00:00.000000`) where Go's clock wraps. | [`timespan.rs`](miruken/src/timespan.rs) |
 | `Predicate`, `CombinePredicates` | none | ❌ | It was only used by `ExcludeSpecs`, which isn't ported. | — |
 
 ## 2. Policies: `handles`, `provides`, `creates`, `maps`
@@ -213,7 +213,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 |---|---|---|---|---|
 | `api.Post/Send/Publish(h, m)` | `ctx.post/send/publish(&m)`, `*_message` variants | ✅ | Methods instead of free functions. | [`api.rs`](miruken/src/api.rs#L160) |
 | `Message`, `Published`, `Late` | `Message`, `Published`, `json` `Late` | ✅ | | [`api.rs`](miruken/src/api.rs#L66)<br>[`api/schedule.rs`](miruken/src/api/schedule.rs#L20)<br>[`api/json.rs`](miruken/src/api/json.rs#L24) |
-| Stash: `StashPut/Get/Drop/GetOrPut[Func]`, keyed variants | `ctx.stash().put/get/hide/remove/get_or_put/get_or_put_with` | ⚠️ | The `*Key` variants keyed by name (`StashPutKey`, `StashGetKey`, ..) aren't public; the stash is keyed by type. | [`api/stash.rs`](miruken/src/api/stash.rs#L78) |
+| Stash: `StashPut/Get/Drop/GetOrPut[Func]`, keyed variants | `ctx.stash().put/get/hide/remove/get_or_put/get_or_put_with`, and `put_key/get_key/hide_key/remove_key/get_or_put_key/get_or_put_key_with` | ✅ | Keys are `Key`s: names or types, not any Go value. | [`api/stash.rs`](miruken/src/api/stash.rs#L129) |
 | `Scheduler`, `ConcurrentBatch`, `SequentialBatch`, `ScheduledResult` | `Scheduler`, concurrent/sequential scheduling, `ScheduledResult` | ✅ | | [`api/schedule.rs`](miruken/src/api/schedule.rs#L31)<br>[`api/schedule.rs`](miruken/src/api/schedule.rs#L24) |
 | `Scheduler.New` | `Scheduler`'s `#[creates(key = "api.ConcurrentBatch", ..)]`: `create_key::<ConcurrentBatch>("api.ConcurrentBatch")` | ✅ | Fresh, empty values of the four api types. | [`api/schedule.rs`](miruken/src/api/schedule.rs#L73) |
 | `Routed`, `RouteTo`, `Routes` filter, `PassThroughRouter` | `Routed::new`, `send_routed`, `Routes::scheme(s)`, `PassThroughRouter` | ✅ | | [`api/route.rs`](miruken/src/api/route.rs#L28)<br>[`api/route.rs`](miruken/src/api/route.rs#L69)<br>[`api/route.rs`](miruken/src/api/route.rs#L126) |
@@ -300,12 +300,12 @@ port**), written as idiomatic Rust. Once a task lands, update its rows here.
 | Filter stages, `FilteredScope` (`AddFilters`/`RemoveFilters`), `PipeComposer`, `Abort`/`Fail` | F1 (done) |
 | `effect.Async`/`Group`/`Ensure`; batch completion results, `RouteReply` | E1, E2 (done) |
 | Fallible features, `FeatureFunc`, `FeatureSet`, `DependsOn`, `Tag`, `AfterInstall`, `Bootstrap`, `ExcludeSpecs`, observers | U1, U2, U3, U4 (done) |
-| Keyed stash, `Timespan` | N1, N2 |
+| Keyed stash, `Timespan` | N1, N2 (done) |
 | Per-handler logger and verbosity | L3 |
 | `principal.Parse`, principals in metadata | S10 |
 | `SetValidationOutcome`, `OpenValidator`/`ValidateMe` | V3 |
 | `ListenAndServe`/`Config`, `H`/`M`/`Use`, `Accept` negotiation and multipart, OpenAPI from bindings, `servers`, OAuth, bundled UI | W1, W2, W3, W4 |
-| Remaining Go test cases | N3, T1, T2, then T3 reconciles this map |
+| Remaining Go test cases | N3 (done), T1, T2, then T3 reconciles this map |
 
 Out of scope, because Rust can't express it or makes it moot (➖):
 - promises and `either` (native `async` and `Result`)

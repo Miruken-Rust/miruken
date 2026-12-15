@@ -170,9 +170,9 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] U2 | Feature dependencies, install-once and overrides | U1 |
 | [x] U3 | After-install hooks and bootstrap | U1 |
 | [x] U4 | Excluding specs and observing bindings | — |
-| [ ] N1 | Stash entries keyed by name | — |
-| [ ] N2 | `Timespan` | — |
-| [ ] N3 | Port the remaining `api` and json tests | E2, N1, Q5 |
+| [x] N1 | Stash entries keyed by name | — |
+| [x] N2 | `Timespan` | — |
+| [x] N3 | Port the remaining `api` and json tests | E2, N1, Q5 |
 | [ ] L3 | `logs`: per-handler logger and verbosity | D3 |
 | [ ] S10 | `security`: principal parsing and principal metadata | D3 |
 | [ ] V3 | Validation: outcome on the source, self-validating types | A1 |

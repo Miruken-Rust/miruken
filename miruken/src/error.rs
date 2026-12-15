@@ -54,6 +54,8 @@ pub enum Error {
     /// A [`maps::Format`](crate::maps::Format) could not be parsed: an empty name, or
     /// an invalid pattern.
     InvalidFormat { format: String, reason: String },
+    /// A [`Timespan`](crate::Timespan) could not be parsed from this text.
+    InvalidTimespan(String),
     /// A [`Deferred`](crate::Deferred) whose [`Fulfill`](crate::Fulfill) was dropped
     /// without settling it.
     Unsettled,
@@ -195,6 +197,10 @@ impl fmt::Display for Error {
             Error::InvalidFormat { format, reason } => {
                 write!(f, "invalid format {format:?}: {reason}")
             }
+            Error::InvalidTimespan(text) => write!(
+                f,
+                "invalid timespan {text:?}: expected [d.]hh:mm[:ss[.fffffffff]]"
+            ),
             Error::WrongVariance {
                 policy,
                 variance,
