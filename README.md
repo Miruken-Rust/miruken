@@ -75,7 +75,7 @@ assert_eq!(reply, "Hello World");
 | `security/jwt` and `security/jwt/jwks`: JWT login module, JWKS documents over http(s) | Done (`jwt`, `jwks` features) |
 | `api/http` (`miruken-http` crate): server `/process` and `/publish` with mapped error status codes; client router for `http(s)` routes with policies; request-scoped contexts; Basic/Bearer authentication and 401/403 for access denied; OpenAPI 3.1 document and Swagger UI | Done (`security`, `openapi` features) |
 
-There are 782 integration tests: 695 in `miruken` (556 with the default features; one of them runs the compile-fail cases) and 87 in `miruken-http` (54 without its `security` and `openapi` features). There are 63 doctests: 56 in `miruken` (39 with the default features; 5 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 794 integration tests: 707 in `miruken` (556 with the default features; one of them runs the compile-fail cases) and 87 in `miruken-http` (54 without its `security` and `openapi` features). There are 68 doctests: 61 in `miruken` (41 with the default features; 5 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -106,7 +106,8 @@ miruken-rs/
 │   │   ├── validates/
 │   │   │   ├── validator.rs adapter for the validator crate (validator feature)
 │   │   │   └── garde.rs    adapter for the garde crate (garde feature)
-│   │   ├── logs.rs         Emit filter and Feature: tracing spans per handled callback (logs feature)
+│   │   ├── logs.rs         Emit filter and Feature: tracing spans per handled callback; Logger, Verbosity (logs feature)
+│   │   ├── logs/callsite.rs  tracing callsites with a runtime target, for Logger
 │   │   ├── config.rs       Provider, Settings, Load<T>, ConfigFactory, Feature (config feature)
 │   │   ├── config/
 │   │   │   └── config_rs.rs ConfigRsProvider over the config crate (config-rs feature)
@@ -153,7 +154,7 @@ Dependencies:
 - `inventory` (optional, default `discover` feature);
 - `serde` and `serde_json` with `preserve_order` (optional, default `json` feature);
 - `validator` 0.21 and `garde` 0.23 (optional, `validator` and `garde` features);
-- `tracing` 0.1 (optional, `logs` feature);
+- `tracing` 0.1 and `tracing-core` 0.1 (optional, `logs` feature);
 - `config` 0.15 (optional, `config-rs` feature; renamed `config_rs`, without default features, with the
   `json` and `toml` formats);
 - the `security` feature uses `serde` and `serde_json` (for login flow configuration) and nothing else;
@@ -1007,6 +1008,7 @@ let ctx = Setup::new()
     .handler::<Orders>()
     .install(logs::Feature::new())                       // spans at INFO
     // .install(logs::Feature::new().level(tracing::Level::DEBUG))
+    // .install(logs::Feature::new().verbosity(1))       // spans and events at DEBUG
     .build();
 ```
 
@@ -1016,8 +1018,27 @@ let ctx = Setup::new()
 - Inside the span the filter emits `debug!("handling")` before the handler, then `info!(duration_us,
   "completed")` or `error!(error = %e, duration_us, "failed")`. The level passed to `Feature::level` is the
   span's level; the events keep theirs.
-- A handler's own `tracing` events nest inside the span, so there is no logger to inject: this replaces Go's
-  `logr.Logger` named after the handler type.
+- A handler's own `tracing` events nest inside the span.
+- **`logs::Logger`** (Go's injected `logr.Logger`) is a dependency of any method or constructor, named after
+  the handler that declares it:
+
+  ```rust
+  #[handles]
+  fn ship(cmd: &Ship, logger: Logger) {
+      logger.log("shipping");                               // INFO, with the target my_app::Orders
+      logger.v(1).log(format_args!("order {}", cmd.id));    // DEBUG
+      logger.span().in_scope(|| tracing::info!(cmd.id, "structured"));
+  }
+  ```
+
+  The handler's type name is the events' `tracing` target, so a subscriber can filter by handler
+  (`my_app::Orders=debug`). `logger.error(e, "message")` logs at `ERROR` whatever the verbosity. Events carry
+  only a message; for structured fields use `tracing` macros inside `logger.span()`. `Logger` doesn't need the
+  `Feature` installed, and `Logger::of::<T>()` makes one anywhere.
+- **`logs::Verbosity(n)`** maps to levels: 0 is `INFO`, 1 `DEBUG`, 2 and up `TRACE`. As metadata
+  (`#[meta(logs::Verbosity(2))]` on a method, `#[handler(meta(logs::Verbosity(2)))]` on a handler) it makes the
+  filter's span and its "handling" and "completed" events at least that verbose, so busy handlers stay out of
+  the log. `Feature::verbosity(n)` is the default for the others. "failed" always stays an `ERROR`.
 - The filter (`logs::Emit`) runs at `stage::LOGGING` (`logs::FILTER_ORDER`), outside validation, so a
   command rejected by validation is logged as failed. Install a `tracing` subscriber (for example
   `tracing-subscriber`'s `fmt`) to see the output; without one the filter costs almost nothing.
@@ -1643,7 +1664,7 @@ ctx.shutdown().await?;
 | `http.Options` from `miruken.BuildUp(h, http.Format(..))` | `HttpOptions` options (paths, timeout, pipeline) via `with_options`; a stored one is still read for one release | |
 | `openapi.Feature` builds OpenAPI 3.0 documents with kin-openapi from every exported handler binding, one per Go module, with an operation per message at `/process/<name>` | `ApiSchema` lists the messages explicitly (`register::<Req, Res>(id)`) and builds one OpenAPI 3.1 `serde_json::Value`; `/process` and `/publish` take a `oneOf` of the messages | Rust has no runtime reflection over handler bindings or types; schemas come from `schemars` |
 | `openapi.Handler` sets `servers` from the request's host and scheme; `ui.Handler` serves a bundled Swagger UI with OAuth (`openapi.Config`) | `docs_router(ctx)`: `/openapi.json` without `servers` (Swagger UI uses the page's origin) and `/docs` loading Swagger UI from a CDN; no OAuth settings | keeps the crate free of bundled assets |
-| `logs.Feature(logr.Logger)`: a `logr.Logger` provided per handler, named after its type, with `verbosity` | `logs::Feature` installs a filter that opens a `tracing` span per handled callback; handlers log with `tracing` macros and their events nest in the span; `.level(..)` sets the span level | `tracing` spans are the Rust idiom for contextual loggers |
+| `logs.Feature(logr.Logger)`: a `logr.Logger` provided per handler, named after its type, with `verbosity` | `logs::Feature` installs a filter that opens a `tracing` span per handled callback; `logs::Logger` is a dependency whose events have the handler's type name as target; `Verbosity` maps to `INFO`/`DEBUG`/`TRACE`, per binding with `#[meta(logs::Verbosity(n))]`. Failures are logged whatever the verbosity; no `WithName`/`WithValues` (use spans) | `tracing` has a global subscriber, so there is no root logger to pass; spans are its contextual loggers |
 
 ## Known limitations
 
@@ -1739,7 +1760,7 @@ ctx.shutdown().await?;
 | `tests/tokio.rs` (7) | tokio multi-threaded runtime: an `Async` effect on `TokioSpawn` (`tokio` feature); handlers awaiting tokio timers, a `single` built once across 32 spawned tasks, batch `Deferred`s awaited after the batch, the await-inside-batch guard after the task may have moved threads, overlapping `concurrent` requests |
 | `tests/functions.rs` (8) | role attributes on free functions: handles with injection, provides with `single`, async, `#[maps]`, `#[validates]`, `#[filter]` stacking, calling the function through its type, discovery |
 | `tests/stateless.rs` (6) | methods without `&self`: handles, provides, `#[maps]` and `#[creates]`, async, and the same construction and `single` lifestyle behaviour as with `&self` |
-| `tests/logs.rs` (7) | `logs` feature: "handling"/"completed" inside a `miruken.handle` span with the handler and callback fields, "failed" with the error, handler events nested in the span, no span for `provides`, configurable span level, nothing without the feature installed |
+| `tests/logs.rs` (19) | `logs` feature: "handling"/"completed" inside a `miruken.handle` span with the handler and callback fields, "failed" with the error, handler events nested in the span, no span for `provides`, configurable span level, nothing without the feature installed; port of the rest of Go's log test (`Logger` in constructors, methods, async methods and functions; Suppressed), nested handlers' own loggers, verbosity levels, errors, logger spans, `Verbosity` metadata over the handler's over the feature's, failures always logged |
 | `tests/config.rs` (18) | `config` feature, port of Go's koanf provider test over `ValueProvider`: load (resolve, constructor, method with a nested command, validation), partial (path, array index, flat, method with `Flat` and `Path` metadata), flattening, caching per type/path/flatness and across `Load` parameters, unknown paths and `Option`, no feature installed, `convert_slices` (Go's Nothing, Simple, Sparse, Nested, plus mixed keys) |
 | `tests/config_rs.rs` (4) | `config-rs` feature: an environment source with a `__` separator, Go's `Env` scenario with indexed arrays, a json file overridden by the environment with a `Load` provider and flat loading, missing paths |
 | `tests/security.rs` (38) | `security` feature: port of Go's subject test (principals and credentials added distinct, removed, the immutable system subject), `has_all`/`has_any`/`first`/`find`, port of Go's authorizes test (default, require policy (also per call and as root options), granted, denied without role, granted with role, async policy, constrained policy; a constraint no policy declares still reads stored options), the `Required` filter (no subject, granted, denied, role requirements, system subject, global filter, `require_policy`; `Requires` metadata on methods and the handler, with the filter's own principals), login flow validation and json, name/password callbacks, a login module prompting through the composer |
@@ -3739,6 +3760,28 @@ reader).
 - **Verification (N1 to N3):** the five CI commands pass. 12 new tests: 5 in `tests/api.rs`, 1 in
   `tests/effects.rs` and 6 in `tests/timespan.rs`, plus new assertions in `tests/json.rs` and doctests on
   `Stash` and `Timespan`.
+
+### 63. L3: `logs`: a per-handler logger and verbosity
+
+- **Request.** TASKS.md L3: Go's logger per handler, named after its type, and a verbosity the filter honours.
+- **Decisions.**
+  - **The handler's name comes from the parameter's `DepSpec`**, which `#[handler]` now fills in
+    (`DepSpec::for_handler`, read with `DepSpec::handler()`). The task proposed the frame stack or
+    `HandleContext`, but only `provides` calls push frames, so a `#[handles]` method called while something is
+    being resolved would get the resolving handler's name, and a `Dependency` isn't given the `HandleContext`.
+  - **Runtime targets.** The `tracing` macros need a constant target, so `logs/callsite.rs` builds callsites on
+    first use, one per target and level, with `tracing-core` (now a direct optional dependency; it was already
+    in the tree). They are leaked, which `tracing` requires of callsites, so the number is bounded by the
+    handlers. A disabled level returns before any of that.
+  - **`Logger` doesn't hold a span**, as the task suggested: one kept by a `single` would keep its parent open
+    forever. `Logger::span()` makes one on demand.
+  - **`Logger` works without `logs::Feature`.** In Go the feature supplies the root logger; here the subscriber
+    is global.
+  - **Verbosity.** A binding's `Verbosity` metadata, else `Feature::verbosity`, sets the span's level and lowers
+    "handling" and "completed" to it. `Feature::level` still sets only the span's. Go drops failures along with
+    the rest when the filter is suppressed; here they are still logged as errors.
+- **Not ported:** Go's "Build" case resolves a logger from the context. `Logger::of` and `Logger::named` need none.
+- **Verification:** the five CI commands pass. 12 new tests in `tests/logs.rs` and 3 doctests.
 
 ### Possible next steps
 

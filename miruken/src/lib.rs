@@ -103,6 +103,7 @@
 //!
 //! With the `logs` feature, installing `logs::Feature` wraps every handled callback in
 //! a `tracing` span and logs when it starts, completes and fails (Go's `logs` package).
+//! Handlers can take a `logs::Logger` named after their type.
 //!
 //! # Configuration
 //!

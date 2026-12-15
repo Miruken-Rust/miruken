@@ -992,7 +992,8 @@ fn gen_dependencies(params: &[ParamInfo], prefix: &str, args: &mut Args) {
             .iter()
             .map(|c| quote_spanned!(c.span()=> .constraint(#c)));
         args.setup.push(quote_spanned! {p.span=>
-            let #spec = ::std::sync::Arc::new(::miruken::DepSpec::new(#name) #key #named #(#constraints)* #strict #(#meta)*);
+            let #spec = ::std::sync::Arc::new(::miruken::DepSpec::new(#name)
+                .for_handler(::core::any::type_name::<Self>()) #key #named #(#constraints)* #strict #(#meta)*);
         });
         args.captures.push(spec.clone());
         if let (Type::Reference(r), None) = (&p.ty, &p.resolver) {

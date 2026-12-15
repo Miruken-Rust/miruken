@@ -17,7 +17,7 @@ validator = ["dep:validator"]
 # Validation adapter for types that `#[derive(garde::Validate)]`.
 garde = ["dep:garde"]
 # Logs handled callbacks as `tracing` spans and events (Go's `logs` package).
-logs = ["dep:tracing"]
+logs = ["dep:tracing", "dep:tracing-core"]
 # Configuration loaded into typed settings (Go's `config` package), on serde_json.
 config = ["json"]
 # A `config::Provider` over the `config` crate (files, environment): Go's `config/koanf`.
@@ -44,6 +44,8 @@ serde_json = { version = "1.0.114", features = ["preserve_order"], optional = tr
 validator = { version = "0.21", optional = true, features = ["derive"] }
 garde = { version = "0.23", optional = true, features = ["derive"] }
 tracing = { version = "0.1", optional = true }
+# Callsites named at runtime, for `logs::Logger`.
+tracing-core = { version = "0.1", optional = true, default-features = false, features = ["std"] }
 mime = { version = "0.3", optional = true }
 multer = { version = "3", optional = true }
 bytes = { version = "1", optional = true }

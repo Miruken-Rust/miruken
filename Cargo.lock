@@ -1174,6 +1174,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "tracing-core",
  "tracing-subscriber",
  "trybuild",
  "validator",

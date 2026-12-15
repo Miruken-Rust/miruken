@@ -237,8 +237,8 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 
 | Go | Rust | Status | Notes | Source |
 |---|---|---|---|---|
-| `logs.Feature(logr.Logger)`, a logger per handler named after its type, `Verbosity`, `SetVerbosity` | `logs::Feature`: a `tracing` span per handled callback, `.level(..)` | ⚠️ | No logger is injected. Handlers use the `tracing` macros, and their events nest in the span. That is the idiomatic Rust replacement. | [`logs.rs`](miruken/src/logs.rs#L131) |
-| `NewContextLogger`, `Factory` | none | ➖ | `tracing` carries the context | — |
+| `logs.Feature(logr.Logger)`, a logger per handler named after its type, `Verbosity`, `SetVerbosity` | `logs::Feature`: a `tracing` span per handled callback, `.level(..)`, `.verbosity(n)`; `logs::Logger` dependency; `#[meta(logs::Verbosity(n))]` | ✅ | The handler's type name is the target of the logger's events. Failures are logged whatever the verbosity. | [`logs.rs`](miruken/src/logs.rs#L323)<br>[`logs.rs`](miruken/src/logs.rs#L118) |
+| `NewContextLogger`, `Factory` | `Logger::of::<T>()`, `Logger::named(name)` | ✅ | No factory or root logger: the `tracing` subscriber is global. | [`logs.rs`](miruken/src/logs.rs#L128) |
 
 ## 18. Configuration (`config`, `config/koanf`)
 
@@ -301,7 +301,7 @@ port**), written as idiomatic Rust. Once a task lands, update its rows here.
 | `effect.Async`/`Group`/`Ensure`; batch completion results, `RouteReply` | E1, E2 (done) |
 | Fallible features, `FeatureFunc`, `FeatureSet`, `DependsOn`, `Tag`, `AfterInstall`, `Bootstrap`, `ExcludeSpecs`, observers | U1, U2, U3, U4 (done) |
 | Keyed stash, `Timespan` | N1, N2 (done) |
-| Per-handler logger and verbosity | L3 |
+| Per-handler logger and verbosity | L3 (done) |
 | `principal.Parse`, principals in metadata | S10 |
 | `SetValidationOutcome`, `OpenValidator`/`ValidateMe` | V3 |
 | `ListenAndServe`/`Config`, `H`/`M`/`Use`, `Accept` negotiation and multipart, OpenAPI from bindings, `servers`, OAuth, bundled UI | W1, W2, W3, W4 |

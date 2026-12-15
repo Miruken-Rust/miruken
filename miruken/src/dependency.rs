@@ -13,6 +13,7 @@ use crate::{Composer, Error, Key};
 #[must_use]
 pub struct DepSpec {
     name: &'static str,
+    handler: Option<&'static str>,
     key: Option<Cow<'static, str>>,
     /// Constraints the resolution requires (`#[named]`, `#[constraint]`).
     constraints: Vec<Arc<dyn Constraint>>,
@@ -24,11 +25,19 @@ impl DepSpec {
     pub fn new(name: &'static str) -> Self {
         DepSpec {
             name,
+            handler: None,
             key: None,
             constraints: Vec::new(),
             strict: false,
             metadata: Vec::new(),
         }
+    }
+
+    /// The type name of the handler whose method or constructor takes the parameter.
+    /// `#[handler]` sets it.
+    pub fn for_handler(mut self, handler: &'static str) -> Self {
+        self.handler = Some(handler);
+        self
     }
 
     pub fn key(mut self, key: impl Into<Cow<'static, str>>) -> Self {
@@ -64,6 +73,12 @@ impl DepSpec {
 
     pub fn name(&self) -> &'static str {
         self.name
+    }
+
+    /// The type name of the handler asking for the dependency (Go's `provides.It`
+    /// owner), or `None` for a hand-written spec that doesn't say.
+    pub fn handler(&self) -> Option<&'static str> {
+        self.handler
     }
 
     pub fn is_strict(&self) -> bool {
@@ -239,6 +254,7 @@ impl fmt::Debug for DepSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DepSpec")
             .field("name", &self.name)
+            .field("handler", &self.handler)
             .field("key", &self.key)
             .field("constraints", &self.constraints)
             .field("strict", &self.strict)
