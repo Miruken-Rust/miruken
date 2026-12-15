@@ -52,7 +52,7 @@ use std::future::Future;
 
 use crate::{Callback, Composer, Error, Handles, Instance, Key, PolicyRef, Setup};
 
-pub use route::{PassThroughRouter, Routed, Routes};
+pub use route::{PassThroughRouter, RouteReply, Routed, Routes};
 pub use schedule::{ConcurrentBatch, Published, ScheduledResult, Scheduler, SequentialBatch};
 pub use stash::Stash;
 

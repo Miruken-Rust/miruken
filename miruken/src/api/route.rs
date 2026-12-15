@@ -12,12 +12,13 @@
 //! Sending a `Routed` always answers with a [`Deferred<Instance>`](Deferred):
 //! settled right away normally, or when the batch completes inside
 //! [`Composer::batch`](Composer::batch), where routed messages are grouped
-//! per route and sent as one [`ConcurrentBatch`] each.
+//! per route and sent as one [`ConcurrentBatch`] each. The batch's result for them is a
+//! `Vec<RouteReply>` ([`Composer::batch_with_results`]).
 
 use std::sync::Mutex;
 
 use super::schedule::ScheduledResult;
-use super::{flatten, ConcurrentBatch, Message, Published};
+use super::{flatten, ConcurrentBatch, Message, Published, Response};
 use crate::{
     handler, Batcher, Composer, Deferred, Error, Filter, Fulfill, HandleContext, Instance, Next,
     Outcome,
@@ -138,6 +139,22 @@ impl PassThroughRouter {
     }
 }
 
+/// The responses to the messages a batch sent to one route (Go's `api.RouteReply`), one
+/// `Vec<RouteReply>` per batch, with the routes in the order they were first used:
+///
+/// ```ignore
+/// let (_, results) = ctx.batch_with_results(|batch| ..).await?;
+/// let replies = results.iter().find_map(|r| r.get::<Vec<RouteReply>>());
+/// ```
+#[derive(Clone, Debug)]
+pub struct RouteReply {
+    /// The route the messages were sent to.
+    pub uri: String,
+    /// One response (or failure) per message, in order. Shorter, even empty, when the
+    /// route answered fewer.
+    pub responses: Vec<Response>,
+}
+
 type Pending = (Message, Fulfill<Instance>);
 
 /// Collects routed messages during a batch, one group per route.
@@ -171,7 +188,9 @@ fn missing() -> Error {
 }
 
 impl Batcher for BatchRouter {
-    async fn complete(&self, composer: &Composer) -> Result<(), Error> {
+    type Output = Vec<RouteReply>;
+
+    async fn complete(&self, composer: &Composer) -> Result<Vec<RouteReply>, Error> {
         let groups = std::mem::take(
             &mut *self
                 .groups
@@ -179,11 +198,12 @@ impl Batcher for BatchRouter {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         let mut first_error = None;
+        let mut replies = Vec::with_capacity(groups.len());
         for (route, group) in groups {
             let (messages, fulfills): (Vec<_>, Vec<_>) = group.into_iter().unzip();
             let routed = Routed {
                 message: Message::new(ConcurrentBatch { requests: messages }),
-                route,
+                route: route.clone(),
             };
             let reply = match composer.send_routed(&routed).await {
                 Ok(pending) => pending.await,
@@ -191,15 +211,22 @@ impl Batcher for BatchRouter {
             };
             match reply {
                 Ok(reply) => {
-                    let responses = reply.get::<ScheduledResult>();
-                    let mut responses = responses.as_ref().map(|r| r.responses.iter());
+                    let responses = reply
+                        .get::<ScheduledResult>()
+                        .map(|result| result.responses.clone())
+                        .unwrap_or_default();
+                    let mut settled = responses.iter().cloned();
                     for fulfill in fulfills {
-                        match responses.as_mut().and_then(Iterator::next) {
-                            Some(Ok(value)) => fulfill.resolve(value.clone()),
-                            Some(Err(e)) => fulfill.reject(e.clone()),
+                        match settled.next() {
+                            Some(Ok(value)) => fulfill.resolve(value),
+                            Some(Err(e)) => fulfill.reject(e),
                             None => fulfill.reject(missing()),
                         }
                     }
+                    replies.push(RouteReply {
+                        uri: route,
+                        responses,
+                    });
                 }
                 Err(e) => {
                     for fulfill in fulfills {
@@ -209,6 +236,6 @@ impl Batcher for BatchRouter {
                 }
             }
         }
-        first_error.map_or(Ok(()), Err)
+        first_error.map_or(Ok(replies), Err)
     }
 }

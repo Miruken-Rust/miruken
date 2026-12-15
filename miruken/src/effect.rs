@@ -1,8 +1,15 @@
+//! Effects: what a handler asks to be done after it succeeds (Go's `effect.go` and
+//! `effect` package).
+//!
+//! Return them with [`Effects`]. [`Async`] runs one in the background, [`Group`] runs
+//! several at the same time, and [`ensure`] erases an effect's type.
+
 use std::any::Any;
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 
+use crate::rt::Spawn;
 use crate::{BoxFuture, Composer, Error, HandleContext};
 
 /// An action performed after a handler method succeeds (Go's `miruken.Effect`):
@@ -30,6 +37,11 @@ use crate::{BoxFuture, Composer, Error, HandleContext};
 /// }
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` is not an effect",
+    label = "not an `Effect`",
+    note = "implement `miruken::Effect` for it, or send it as a command with `Effects::command`"
+)]
 pub trait Effect: Send + Sync + 'static {
     fn apply(&self, ctx: &HandleContext<'_>) -> impl Future<Output = Result<(), Error>> + Send;
 }
@@ -42,6 +54,30 @@ trait DynEffect: Send + Sync {
 impl<E: Effect> DynEffect for E {
     fn dyn_apply<'a>(&'a self, ctx: &'a HandleContext<'a>) -> BoxFuture<'a, Result<(), Error>> {
         Box::pin(self.apply(ctx))
+    }
+}
+
+/// An effect whose type is erased, made by [`ensure`]. Clones share the effect.
+#[derive(Clone)]
+#[must_use = "effects only run when returned from a handler method"]
+pub struct AnyEffect(Arc<dyn DynEffect>);
+
+/// Erases the type of `effect`, so different effects fit in one collection, such as the
+/// items of [`Effects::group`] (Go's `effect.Ensure`). Go checks at runtime whether a
+/// value can be an effect; here a value that can't doesn't compile.
+pub fn ensure(effect: impl Effect) -> AnyEffect {
+    AnyEffect(Arc::new(effect))
+}
+
+impl Effect for AnyEffect {
+    async fn apply(&self, ctx: &HandleContext<'_>) -> Result<(), Error> {
+        self.0.dyn_apply(ctx).await
+    }
+}
+
+impl fmt::Debug for AnyEffect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AnyEffect").finish_non_exhaustive()
     }
 }
 
@@ -113,6 +149,12 @@ impl<T> Effects<T> {
     /// Cascades several commands of one type, in order.
     pub fn commands<C: Any + Send + Sync>(self, commands: impl IntoIterator<Item = C>) -> Self {
         self.effect(Cascade::new().commands(commands))
+    }
+
+    /// Adds effects that run at the same time, as one [`Group`]. [`ensure`] effects of
+    /// different types.
+    pub fn group<E: Effect>(self, effects: impl IntoIterator<Item = E>) -> Self {
+        self.effect(effects.into_iter().fold(Group::new(), Group::effect))
     }
 
     pub fn len(&self) -> usize {
@@ -239,5 +281,137 @@ impl fmt::Debug for Cascade {
             .field("greedy", &self.greedy)
             .field("handler", &self.handler.is_some())
             .finish()
+    }
+}
+
+/// Several effects as one (Go's `effect.Group`). They start in order and run
+/// concurrently on the current task; the group finishes when all of them have, and then
+/// fails with the first failure in the order they were added.
+///
+/// Effects added to [`Effects`] directly run one after the other instead.
+///
+/// ```
+/// use miruken::effect::Group;
+/// use miruken::{Cascade, Effects};
+///
+/// struct Audit;
+/// struct Notify;
+///
+/// let effects = Effects::new(42).effect(
+///     Group::new()
+///         .effect(Cascade::new().command(Audit))
+///         .effect(Cascade::new().command(Notify)),
+/// );
+/// assert_eq!(effects.len(), 1);
+/// ```
+#[derive(Default)]
+#[must_use = "effects only run when returned from a handler method"]
+pub struct Group {
+    effects: Vec<Box<dyn DynEffect>>,
+}
+
+impl Group {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds an effect.
+    pub fn effect(mut self, effect: impl Effect) -> Self {
+        self.effects.push(Box::new(effect));
+        self
+    }
+}
+
+impl Effect for Group {
+    async fn apply(&self, ctx: &HandleContext<'_>) -> Result<(), Error> {
+        let running = self.effects.iter().map(|effect| effect.dyn_apply(ctx));
+        futures::future::join_all(running)
+            .await
+            .into_iter()
+            .collect()
+    }
+}
+
+impl fmt::Debug for Group {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Group")
+            .field("effects", &self.effects.len())
+            .finish()
+    }
+}
+
+type OnError = Arc<dyn Fn(Error) + Send + Sync>;
+
+/// Runs an effect in the background: the callback finishes without waiting for it
+/// (Go's `effect.Async`).
+///
+/// It needs a [`Spawn`] service, such as `rt::TokioSpawn` (`tokio` feature); without
+/// one the callback fails with [`Error::NoSpawner`].
+///
+/// The effect outlives the call, so it gets a copy of the [`HandleContext`] whose
+/// callback has no input or attachment, and whose composer is outside any batch. Put
+/// what it needs in the effect itself. It also can't fail the callback: handle its
+/// failure with [`on_error`](Async::on_error). Otherwise the `logs` feature logs it,
+/// and without that feature it is dropped.
+///
+/// ```ignore
+/// Effects::new(id).effect(Async::new(SendEmail { to }).on_error(|e| eprintln!("{e}")))
+/// ```
+#[derive(Clone)]
+#[must_use = "effects only run when returned from a handler method"]
+pub struct Async {
+    effect: AnyEffect,
+    on_error: Option<OnError>,
+}
+
+impl Async {
+    pub fn new(effect: impl Effect) -> Self {
+        Async {
+            effect: ensure(effect),
+            on_error: None,
+        }
+    }
+
+    /// Calls `handler` if the effect fails.
+    pub fn on_error(mut self, handler: impl Fn(Error) + Send + Sync + 'static) -> Self {
+        self.on_error = Some(Arc::new(handler));
+        self
+    }
+
+    fn failed(&self, error: Error) {
+        if let Some(handler) = &self.on_error {
+            return handler(error);
+        }
+        #[cfg(feature = "logs")]
+        tracing::error!(error = %error, "async effect failed");
+    }
+}
+
+impl Effect for Async {
+    async fn apply(&self, ctx: &HandleContext<'_>) -> Result<(), Error> {
+        let composer = ctx.composer().detached().with_batch(None);
+        let spawner = composer
+            .resolve::<dyn Spawn>()
+            .await?
+            .ok_or(Error::NoSpawner)?;
+        let this = self.clone();
+        let callback = ctx.callback().detached();
+        let binding = ctx.binding().detached();
+        let (handler, greedy) = (ctx.handler(), ctx.greedy());
+        spawner.spawn(Box::pin(async move {
+            let ctx = HandleContext::new(&callback, &binding, handler, &composer, greedy);
+            if let Err(e) = this.effect.apply(&ctx).await {
+                this.failed(e);
+            }
+        }));
+        Ok(())
+    }
+}
+
+impl fmt::Debug for Async {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Async")
+            .field("on_error", &self.on_error.is_some())
+            .finish_non_exhaustive()
     }
 }

@@ -469,6 +469,8 @@ impl StopBatcher {
 }
 
 impl miruken::Batcher for StopBatcher {
+    type Output = ();
+
     async fn complete(&self, _composer: &miruken::Composer) -> Result<(), Error> {
         Ok(())
     }

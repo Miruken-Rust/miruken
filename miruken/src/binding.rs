@@ -102,6 +102,25 @@ impl Binding {
         }
     }
 
+    /// A copy describing this binding that can't be invoked, for work that outlives
+    /// the call.
+    pub(crate) fn detached(&self) -> Binding {
+        Binding {
+            kind: self.kind,
+            lifestyle: self.lifestyle,
+            strict: self.strict,
+            skip_filters: self.skip_filters,
+            constraints: self.constraints.clone(),
+            filters: self.filters.clone(),
+            metadata: self.metadata.clone(),
+            hooks: self.hooks,
+            custom: self.custom.clone(),
+            ..Binding::new(self.policy, self.key.clone(), self.name, |_| {
+                Box::pin(std::future::ready(Ok(Outcome::NotHandled)))
+            })
+        }
+    }
+
     pub fn kind(mut self, kind: BindingKind) -> Self {
         self.kind = kind;
         self

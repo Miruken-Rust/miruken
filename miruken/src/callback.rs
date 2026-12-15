@@ -186,6 +186,18 @@ impl<'a> Callback<'a> {
         }
     }
 
+    /// A copy without what the callback borrows (input, attachment, target) and
+    /// without results, for work that outlives the call.
+    pub(crate) fn detached(&self) -> Callback<'static> {
+        Callback {
+            many: self.many,
+            constraints: self.constraints.clone(),
+            groups: self.groups.clone(),
+            explicit: self.explicit,
+            ..Callback::new(self.policy, self.key.clone())
+        }
+    }
+
     /// Collect every result instead of stopping at the first.
     pub fn many(mut self) -> Self {
         self.many = true;

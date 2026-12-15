@@ -177,22 +177,22 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 
 | Go | Rust | Status | Notes | Source |
 |---|---|---|---|---|
-| Multiple returns `(T, *cascade.Messages)`; `Effect`, `MakeEffect` | `Effects<T>` (`.command`, `.publish`, `.commands`, `.effect`) | ✅ | | [`effect.rs`](miruken/src/effect.rs#L75)<br>[`effect.rs`](miruken/src/effect.rs#L33) |
-| `cascade.Post/Publish`, `Messages`, `WithHandler`, `Greedy` | `Cascade::new().command(..)`, `.greedy()`, `.with_handler(..)` | ✅ | | [`effect.rs`](miruken/src/effect.rs#L188) |
-| `effect.Async`, `effect.Group`, `effect.Ensure` | none | ❌ | Effects already run in order and are awaited. | — |
+| Multiple returns `(T, *cascade.Messages)`; `Effect`, `MakeEffect` | `Effects<T>` (`.command`, `.publish`, `.commands`, `.effect`) | ✅ | | [`effect.rs`](miruken/src/effect.rs#L111)<br>[`effect.rs`](miruken/src/effect.rs#L45) |
+| `cascade.Post/Publish`, `Messages`, `WithHandler`, `Greedy` | `Cascade::new().command(..)`, `.greedy()`, `.with_handler(..)` | ✅ | | [`effect.rs`](miruken/src/effect.rs#L230) |
+| `effect.Async`, `effect.Group`, `effect.Ensure` | `effect::Async` on an `rt::Spawn` service (`rt::TokioSpawn`, `tokio` feature), `effect::Group` / `Effects::group`, `effect::ensure` | ✅ | `Async` isn't awaited; its failure goes to `on_error`. `ensure` is checked at compile time. | [`effect.rs`](miruken/src/effect.rs#L362)<br>[`effect.rs`](miruken/src/effect.rs#L309)<br>[`rt.rs`](miruken/src/rt.rs#L41) |
 
 ## 12. Batching (`batch.go`)
 
 | Go | Rust | Status | Notes | Source |
 |---|---|---|---|---|
-| `Batch`, `BatchAsync`, `BatchTag`, `GetBatch`, `CompleteBatch`, `NoBatch`, `CanBatch` | `batch`, tags, batchers that are also handlers, `Deferred<T>` | ✅ | | [`batch.rs`](miruken/src/batch.rs#L209)<br>[`batch.rs`](miruken/src/batch.rs#L305) |
-| `Batch` returning batcher completion results (`RouteReply` lists) | `batch` returns the closure's value | ⚠️ | This is deliberately simpler and typed. | [`batch.rs`](miruken/src/batch.rs#L209) |
+| `Batch`, `BatchAsync`, `BatchTag`, `GetBatch`, `CompleteBatch`, `NoBatch`, `CanBatch` | `batch`, tags, batchers that are also handlers, `Deferred<T>` | ✅ | | [`batch.rs`](miruken/src/batch.rs#L225)<br>[`batch.rs`](miruken/src/batch.rs#L389) |
+| `Batch` returning batcher completion results (`RouteReply` lists) | `batch_with_results`, `batch_tagged_with_results`; `Batcher::Output` | ✅ | One `Instance` per batcher, next to the closure's value. | [`batch.rs`](miruken/src/batch.rs#L288) |
 
 ## 13. Async (`promise`, `either`)
 
 | Go | Rust | Status | Notes | Source |
 |---|---|---|---|---|
-| `promise.Promise[T]` (`Then`, `Catch`, `All`, `Race`, `Delay`, `Defer`, ..) | `async fn` / `Future`; `Deferred<T>` for batching | ➖ | native async | [`rt.rs`](miruken/src/rt.rs)<br>[`batch.rs`](miruken/src/batch.rs#L305) |
+| `promise.Promise[T]` (`Then`, `Catch`, `All`, `Race`, `Delay`, `Defer`, ..) | `async fn` / `Future`; `Deferred<T>` for batching | ➖ | native async | [`rt.rs`](miruken/src/rt.rs)<br>[`batch.rs`](miruken/src/batch.rs#L389) |
 | Transparent value-or-promise results | always `async` | ➖ | | — |
 | `either.Monad`, `Left`/`Right`, `Fold`, .. | `Result<T, Error>` | ➖ | | [`api.rs`](miruken/src/api.rs#L61) |
 
@@ -216,7 +216,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | `Scheduler`, `ConcurrentBatch`, `SequentialBatch`, `ScheduledResult` | `Scheduler`, concurrent/sequential scheduling, `ScheduledResult` | ✅ | | [`api/schedule.rs`](miruken/src/api/schedule.rs#L31)<br>[`api/schedule.rs`](miruken/src/api/schedule.rs#L24) |
 | `Scheduler.New` | `Scheduler`'s `#[creates(key = "api.ConcurrentBatch", ..)]`: `create_key::<ConcurrentBatch>("api.ConcurrentBatch")` | ✅ | Fresh, empty values of the four api types. | [`api/schedule.rs`](miruken/src/api/schedule.rs#L73) |
 | `Routed`, `RouteTo`, `Routes` filter, `PassThroughRouter` | `Routed::new`, `send_routed`, `Routes::scheme(s)`, `PassThroughRouter` | ✅ | | [`api/route.rs`](miruken/src/api/route.rs#L28)<br>[`api/route.rs`](miruken/src/api/route.rs#L69)<br>[`api/route.rs`](miruken/src/api/route.rs#L126) |
-| `RouteReply`, `RouteBatch` replies | none | ⚠️ | Batches return the closure's value. | [`batch.rs`](miruken/src/batch.rs#L209) |
+| `RouteReply`, `RouteBatch` replies | `api::RouteReply { uri, responses }`, a `Vec` of them as the router's batch result | ✅ | Responses are `Result`s. | [`api/route.rs`](miruken/src/api/route.rs#L150) |
 | `Surrogate`, `GoPolymorphism` (`Static`/`Dynamic` type info), `TypeFieldInfo`, `UnknownTypeIdError` | json registry ids (`json::Feature::register`, Go's static names built in), `std::any::type_name` fallback, `@type`; ids the registry lacks come from `#[creates(key = "id")]` methods returning a `json::JsonType` (`[]id` and `*id` ask for `id`) | ✅ | There's no reflection, so a handler supplies a `JsonType` (how to decode) where Go supplies a prototype value. | [`api/json.rs`](miruken/src/api/json.rs#L450)<br>[`api/json.rs`](miruken/src/api/json.rs#L1492) |
 | `Content`, `Part`, `PartContainer`, part builders, `ParseMediaType`/`FormatMediaType` | `Content` trait, `Part`/`PartContainer` structs, builders returning `Result` | ✅ | `content` feature | [`api/content.rs`](miruken/src/api/content.rs#L50)<br>[`api/content.rs`](miruken/src/api/content.rs#L207)<br>[`api/content.rs`](miruken/src/api/content.rs#L73) |
 | `MultipartMapper` | `write_multipart` / `read_multipart` | ⚠️ | These are functions, not `#[maps]` to `io.Reader`/`io.Writer`. The whole body is read into memory. A non-json main part stays as bytes. | [`api/content/multipart.rs`](miruken/src/api/content/multipart.rs#L58)<br>[`api/content/multipart.rs`](miruken/src/api/content/multipart.rs#L192) |
@@ -297,7 +297,7 @@ port**), written as idiomatic Rust. Once a task lands, update its rows here.
 | `Contextual`, deterministic disposal (`Disposable`) | X5, X6 (done) |
 | Rooted and `Lazy` captive checks; custom lifestyles, `ErrScopeInactiveContext` | Y1, Y2 |
 | Filter stages, `FilteredScope` (`AddFilters`/`RemoveFilters`), `PipeComposer`, `Abort`/`Fail` | F1 (done) |
-| `effect.Async`/`Group`/`Ensure`; batch completion results, `RouteReply` | E1, E2 |
+| `effect.Async`/`Group`/`Ensure`; batch completion results, `RouteReply` | E1, E2 (done) |
 | Fallible features, `FeatureFunc`, `FeatureSet`, `DependsOn`, `Tag`, `AfterInstall`, `Bootstrap`, `ExcludeSpecs`, observers | U1, U2, U3, U4 |
 | Keyed stash, `Timespan` | N1, N2 |
 | Per-handler logger and verbosity | L3 |

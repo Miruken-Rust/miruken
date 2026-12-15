@@ -1,4 +1,5 @@
-//! Effects and cascades. Ports miruken-go `cascade/test/cascade_test.go`.
+//! Effects and cascades. Ports miruken-go `cascade/test/cascade_test.go` and
+//! `test/effect_test.go`.
 
 #![allow(clippy::disallowed_names)]
 
@@ -9,7 +10,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use common::*;
-use miruken::{block_on, handler, Cascade, Effect, Effects, Error, HandleContext, Setup};
+use miruken::effect::{ensure, Async, Group};
+use miruken::rt::Spawn;
+use miruken::{
+    block_on, handler, handles, provides, BoxFuture, Cascade, Composer, Effect, Effects, Error,
+    HandleContext, Setup,
+};
 
 // --- the Go cascade test: reservations and seat inventory --------------------------------
 
@@ -425,4 +431,432 @@ fn cascades_can_target_another_composer() {
         assert_eq!(ctx_b.require::<BarCounter>().await.unwrap().0.count(), 1);
         assert_eq!(ctx_a.require::<BarCounter>().await.unwrap().0.count(), 0);
     })
+}
+
+// --- Go's `test/effect_test.go`: accounts --------------------------------------------------
+
+#[derive(Default)]
+struct Database(Mutex<HashMap<u32, String>>);
+
+#[handler(single)]
+impl Database {}
+
+impl Database {
+    async fn new_account(&self, id: u32, name: &str) -> Result<(), Error> {
+        match name {
+            "Fail" => return Err(Error::Invalid("database is unavailable".into())),
+            "FailAsync" => {
+                yield_once().await;
+                return Err(Error::Invalid("database is busy".into()));
+            }
+            _ => {}
+        }
+        self.0.lock().unwrap().insert(id, name.into());
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Mailer(Mutex<HashMap<String, String>>);
+
+#[handler(single)]
+impl Mailer {}
+
+/// Lets other futures run once.
+async fn yield_once() {
+    let mut yielded = false;
+    std::future::poll_fn(|cx| {
+        if yielded {
+            return std::task::Poll::Ready(());
+        }
+        yielded = true;
+        cx.waker().wake_by_ref();
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+struct NewEntity {
+    id: u32,
+    name: String,
+}
+
+impl Effect for NewEntity {
+    async fn apply(&self, ctx: &HandleContext<'_>) -> Result<(), Error> {
+        let database = ctx.composer().require::<Database>().await?;
+        database.new_account(self.id, &self.name).await
+    }
+}
+
+struct SendMail {
+    to: String,
+    msg: String,
+}
+
+impl Effect for SendMail {
+    async fn apply(&self, ctx: &HandleContext<'_>) -> Result<(), Error> {
+        let mailer = ctx.composer().require::<Mailer>().await?;
+        mailer
+            .0
+            .lock()
+            .unwrap()
+            .insert(self.to.clone(), self.msg.clone());
+        Ok(())
+    }
+}
+
+struct CreateAccount(&'static str, &'static str);
+struct ConfirmAccount(&'static str, &'static str);
+struct RecordTransaction(String);
+
+#[derive(Default)]
+struct AccountHandler {
+    next_id: AtomicU64,
+    transactions: Mutex<Vec<String>>,
+}
+
+#[handler(single)]
+impl AccountHandler {
+    #[handles]
+    fn create(&self, create: &CreateAccount) -> Effects<u32> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst) as u32 + 1;
+        Effects::new(id)
+            .effect(NewEntity {
+                id,
+                name: create.0.into(),
+            })
+            .effect(SendMail {
+                to: create.1.into(),
+                msg: format!("Welcome {}", create.0),
+            })
+            .command(RecordTransaction(format!("{} created", create.1)))
+    }
+
+    #[handles]
+    async fn confirm(&self, confirm: &ConfirmAccount) -> Effects<String> {
+        Effects::new(confirm.1.to_string())
+            .effect(SendMail {
+                to: confirm.1.into(),
+                msg: format!("Confirm your account {}", confirm.0),
+            })
+            .command(RecordTransaction(format!("{} confirmed", confirm.1)))
+    }
+
+    #[handles]
+    fn record(&self, record: &RecordTransaction) {
+        self.transactions.lock().unwrap().push(record.0.clone());
+    }
+}
+
+fn account_ctx() -> miruken::Context {
+    Setup::new()
+        .handler::<Database>()
+        .handler::<Mailer>()
+        .handler::<AccountHandler>()
+        .build()
+}
+
+#[test]
+fn single_effect() {
+    block_on(async {
+        let ctx = account_ctx();
+        let email: String = ctx
+            .request(&ConfirmAccount("John Doe", "jd@gmail.com"))
+            .await
+            .unwrap();
+        assert_eq!(email, "jd@gmail.com");
+        let mailer = ctx.require::<Mailer>().await.unwrap();
+        assert_eq!(
+            mailer.0.lock().unwrap()["jd@gmail.com"],
+            "Confirm your account John Doe"
+        );
+    })
+}
+
+#[test]
+fn multiple_effects() {
+    block_on(async {
+        let ctx = account_ctx();
+        let id: u32 = ctx
+            .request(&CreateAccount("John Doe", "jd@gmail.com"))
+            .await
+            .unwrap();
+        let database = ctx.require::<Database>().await.unwrap();
+        assert_eq!(database.0.lock().unwrap()[&id], "John Doe");
+        let mailer = ctx.require::<Mailer>().await.unwrap();
+        assert_eq!(mailer.0.lock().unwrap()["jd@gmail.com"], "Welcome John Doe");
+        let accounts = ctx.require::<AccountHandler>().await.unwrap();
+        assert_eq!(
+            *accounts.transactions.lock().unwrap(),
+            ["jd@gmail.com created"]
+        );
+    })
+}
+
+#[test]
+fn effect_errors() {
+    block_on(async {
+        let ctx = account_ctx();
+        for (name, message) in [
+            ("Fail", "database is unavailable"),
+            ("FailAsync", "database is busy"),
+        ] {
+            let err = ctx
+                .request::<u32>(&CreateAccount(name, "fail@gmail.com"))
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), message);
+        }
+        // Effects after the failed one didn't run.
+        let mailer = ctx.require::<Mailer>().await.unwrap();
+        assert!(mailer.0.lock().unwrap().is_empty());
+    })
+}
+
+// --- groups ----------------------------------------------------------------------------------
+
+type Log = Arc<Mutex<Vec<String>>>;
+
+/// Logs its start, yields, logs its end, then maybe fails.
+struct Step(&'static str, Log, bool);
+
+impl Effect for Step {
+    async fn apply(&self, _ctx: &HandleContext<'_>) -> Result<(), Error> {
+        self.1.lock().unwrap().push(format!("{} start", self.0));
+        yield_once().await;
+        self.1.lock().unwrap().push(format!("{} end", self.0));
+        if self.2 {
+            return Err(Error::Invalid(format!("{} failed", self.0)));
+        }
+        Ok(())
+    }
+}
+
+struct RunGroup(Log, bool);
+
+#[handles]
+fn run_group(cmd: &RunGroup) -> Effects {
+    let step = |name, fails| Step(name, cmd.0.clone(), fails);
+    Effects::none()
+        .effect(step("first", false))
+        .effect(
+            Group::new()
+                .effect(step("a", cmd.1))
+                .effect(Cascade::new().command(Baz::default()))
+                .effect(step("b", cmd.1)),
+        )
+        .effect(step("last", false))
+}
+
+#[handles]
+fn ignore_baz(_baz: &Baz) {}
+
+#[test]
+fn groups_run_their_effects_at_the_same_time() {
+    let ctx = Setup::new()
+        .handler::<run_group>()
+        .handler::<ignore_baz>()
+        .build();
+    let log = Log::default();
+    block_on(ctx.command(&RunGroup(log.clone(), false))).unwrap();
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            "first start",
+            "first end",
+            "a start",
+            "b start",
+            "a end",
+            "b end",
+            "last start",
+            "last end"
+        ]
+    );
+}
+
+#[test]
+fn a_failing_group_finishes_then_fails_with_the_first_error() {
+    let ctx = Setup::new()
+        .handler::<run_group>()
+        .handler::<ignore_baz>()
+        .build();
+    let log = Log::default();
+    let err = block_on(ctx.command(&RunGroup(log.clone(), true))).unwrap_err();
+    assert_eq!(err.to_string(), "a failed");
+    let log = log.lock().unwrap();
+    assert_eq!(log[log.len() - 2..], ["a end", "b end"]);
+}
+
+struct Mixed(Log);
+
+#[handles]
+fn mixed(cmd: &Mixed) -> Effects {
+    Effects::none()
+        .group([
+            ensure(Step("a", cmd.0.clone(), false)),
+            ensure(Cascade::new().command(Baz::default())),
+        ])
+        .group(Vec::<Step>::new())
+}
+
+#[test]
+fn ensure_mixes_effect_types() {
+    let log = Log::default();
+    let ctx = Setup::new()
+        .handler::<mixed>()
+        .handler::<ignore_baz>()
+        .build();
+    block_on(ctx.command(&Mixed(log.clone()))).unwrap();
+    assert_eq!(*log.lock().unwrap(), ["a start", "a end"]);
+    // The cascade in the group runs too: without a handler for it, the call fails.
+    let ctx = Setup::new().handler::<mixed>().build();
+    let err = block_on(ctx.command(&Mixed(log))).unwrap_err();
+    assert!(err.to_string().contains("not handled"), "{err}");
+}
+
+// --- async effects ---------------------------------------------------------------------------
+
+/// Holds spawned futures until the test runs them.
+#[derive(Default)]
+struct Queue(Mutex<Vec<BoxFuture<'static, ()>>>);
+
+impl Queue {
+    fn run(&self) -> usize {
+        let queued = std::mem::take(&mut *self.0.lock().unwrap());
+        let count = queued.len();
+        queued.into_iter().for_each(block_on);
+        count
+    }
+}
+
+impl Spawn for Queue {
+    fn spawn(&self, future: BoxFuture<'static, ()>) {
+        self.0.lock().unwrap().push(future);
+    }
+}
+
+struct SpawnQueue(Arc<Queue>);
+
+#[handler(no_constructor)]
+impl SpawnQueue {
+    #[provides]
+    fn spawn(&self) -> Arc<dyn Spawn> {
+        self.0.clone()
+    }
+}
+
+struct Audit(&'static str);
+
+/// Records what an async effect sees of its call.
+struct Snapshot(Log);
+
+impl Effect for Snapshot {
+    async fn apply(&self, ctx: &HandleContext<'_>) -> Result<(), Error> {
+        let mut log = self.0.lock().unwrap();
+        log.push(ctx.binding().name().into());
+        log.push(ctx.key().to_string());
+        log.push(ctx.binding().metadata::<Audit>().unwrap().0.into());
+        log.push(format!("input={}", ctx.callback().input_any().is_some()));
+        log.push(format!("batching={}", ctx.composer().is_batching()));
+        Ok(())
+    }
+}
+
+struct Background(Log);
+
+#[handles]
+#[meta(Audit("audited"))]
+fn background(cmd: &Background) -> Effects<&'static str> {
+    Effects::new("done").effect(Async::new(Snapshot(cmd.0.clone())))
+}
+
+#[test]
+fn async_effects_run_after_the_call() {
+    let queue = Arc::new(Queue::default());
+    let ctx = Setup::new()
+        .handler::<background>()
+        .instance(SpawnQueue(queue.clone()))
+        .build();
+    let log = Log::default();
+    let reply: &str = block_on(ctx.batch(|batch| {
+        let cmd = Background(log.clone());
+        async move { batch.request(&cmd).await }
+    }))
+    .unwrap()
+    .unwrap();
+    assert_eq!(reply, "done");
+    assert!(log.lock().unwrap().is_empty());
+
+    assert_eq!(queue.run(), 1);
+    let log = log.lock().unwrap();
+    assert_eq!(log[0], "background");
+    assert!(log[1].contains("Background"), "{log:?}");
+    assert_eq!(log[2..], ["audited", "input=false", "batching=false"]);
+}
+
+struct FailLater(Log);
+
+#[handles]
+fn fail_later(cmd: &FailLater) -> Effects {
+    let errors = cmd.0.clone();
+    Effects::none()
+        .effect(
+            Async::new(Step("step", Log::default(), true))
+                .on_error(move |e| errors.lock().unwrap().push(e.to_string())),
+        )
+        .effect(Async::new(Step("unobserved", Log::default(), true)))
+}
+
+#[test]
+fn async_effects_report_failures_to_on_error() {
+    let queue = Arc::new(Queue::default());
+    let ctx = Setup::new()
+        .handler::<fail_later>()
+        .instance(SpawnQueue(queue.clone()))
+        .build();
+    let errors = Log::default();
+    block_on(ctx.command(&FailLater(errors.clone()))).unwrap();
+    assert_eq!(queue.run(), 2);
+    assert_eq!(*errors.lock().unwrap(), ["step failed"]);
+}
+
+#[test]
+fn async_effects_need_a_spawner() {
+    let ctx = Setup::new().handler::<background>().build();
+    let err = block_on(ctx.request::<&str>(&Background(Log::default()))).unwrap_err();
+    assert!(matches!(err, Error::NoSpawner), "{err:?}");
+    assert!(err.to_string().contains("TokioSpawn"), "{err}");
+}
+
+/// An async effect can use services through its composer.
+#[handles]
+fn confirm_later(confirm: &ConfirmAccount) -> Effects {
+    Effects::none().effect(Async::new(SendMail {
+        to: confirm.1.into(),
+        msg: confirm.0.into(),
+    }))
+}
+
+#[provides(single)]
+fn thread_spawner() -> Arc<dyn Spawn> {
+    struct Threads;
+    impl Spawn for Threads {
+        fn spawn(&self, future: BoxFuture<'static, ()>) {
+            std::thread::spawn(|| block_on(future)).join().unwrap();
+        }
+    }
+    Arc::new(Threads)
+}
+
+#[test]
+fn async_effects_resolve_services() {
+    let ctx = Setup::new()
+        .handler::<confirm_later>()
+        .handler::<thread_spawner>()
+        .handler::<Mailer>()
+        .build();
+    let composer: &Composer = &ctx;
+    block_on(composer.command(&ConfirmAccount("hi", "a@b.c"))).unwrap();
+    let mailer = block_on(ctx.require::<Mailer>()).unwrap();
+    assert_eq!(mailer.0.lock().unwrap()["a@b.c"], "hi");
 }

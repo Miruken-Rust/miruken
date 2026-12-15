@@ -104,6 +104,8 @@ impl ConfirmBatcher {
 }
 
 impl Batcher for ConfirmBatcher {
+    type Output = ();
+
     async fn complete(&self, _composer: &Composer) -> Result<(), Error> {
         let pending = std::mem::take(&mut *self.pending.lock().unwrap());
         sleep(Duration::from_millis(5)).await;
@@ -201,4 +203,53 @@ async fn concurrent_requests_overlap() {
     );
     // Sequential would take 300ms; overlapping takes about 150ms.
     assert!(elapsed < Duration::from_millis(280), "took {elapsed:?}");
+}
+
+// --- async effects on `rt::TokioSpawn` -----------------------------------------------
+
+#[cfg(feature = "tokio")]
+mod spawn {
+    use super::*;
+    use miruken::effect::Async;
+    use miruken::{handles, rt, Effect, Effects, HandleContext};
+    use tokio::sync::Notify;
+
+    /// Waits for `start`, counts, then signals `done`.
+    struct Signal {
+        start: Arc<Notify>,
+        done: Arc<Notify>,
+        count: Arc<AtomicUsize>,
+    }
+
+    impl Effect for Signal {
+        async fn apply(&self, _ctx: &HandleContext<'_>) -> Result<(), Error> {
+            self.start.notified().await;
+            self.count.fetch_add(1, Ordering::SeqCst);
+            self.done.notify_one();
+            Ok(())
+        }
+    }
+
+    struct Go(Arc<Notify>, Arc<Notify>, Arc<AtomicUsize>);
+
+    #[handles]
+    fn go(cmd: &Go) -> Effects {
+        Effects::none().effect(Async::new(Signal {
+            start: cmd.0.clone(),
+            done: cmd.1.clone(),
+            count: cmd.2.clone(),
+        }))
+    }
+
+    #[tokio::test]
+    async fn async_effects_run_on_tokio() {
+        let ctx = Setup::new().install(rt::TokioSpawn).handler::<go>().build();
+        let cmd = Go(Arc::default(), Arc::default(), Arc::default());
+        // The effect waits for `start`, so this would hang if the call awaited it.
+        ctx.command(&cmd).await.unwrap();
+        assert_eq!(cmd.2.load(Ordering::SeqCst), 0);
+        cmd.0.notify_one();
+        cmd.1.notified().await;
+        assert_eq!(cmd.2.load(Ordering::SeqCst), 1);
+    }
 }

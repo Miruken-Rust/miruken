@@ -205,7 +205,7 @@ pub mod constraint;
 mod context;
 mod contextual;
 mod dependency;
-mod effect;
+pub mod effect;
 mod error;
 pub mod filter;
 mod graph;
@@ -218,7 +218,7 @@ pub mod logs;
 pub mod maps;
 mod options;
 mod policy;
-mod rt;
+pub mod rt;
 #[cfg(feature = "security")]
 pub mod security;
 mod setup;

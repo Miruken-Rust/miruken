@@ -63,6 +63,9 @@ pub enum Error {
     AwaitedInBatch,
     /// A batched route request got no response.
     MissingResponse,
+    /// An [`effect::Async`](crate::effect::Async) effect found no
+    /// [`Spawn`](crate::rt::Spawn) service to run on.
+    NoSpawner,
     /// A batched route failed, so its requests were canceled.
     BatchCanceled(Box<Error>),
     /// Json encoding or decoding failed.
@@ -181,6 +184,10 @@ impl fmt::Display for Error {
                  closure and await it after the batch completes",
             ),
             Error::MissingResponse => f.write_str("missing batch response"),
+            Error::NoSpawner => f.write_str(
+                "no `rt::Spawn` service to run an async effect; install `rt::TokioSpawn` \
+                 (`tokio` feature) or provide a `dyn Spawn`",
+            ),
             Error::BatchCanceled(cause) => write!(f, "batch canceled: {cause}"),
             #[cfg(feature = "json")]
             Error::Json(e) => write!(f, "{e}"),

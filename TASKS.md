@@ -164,8 +164,8 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] Y1 | Captive checks Go has and the port lacks | — |
 | [x] Y2 | Custom lifestyles | — |
 | [x] F1 | Filter stages, filtered scopes and `Next` helpers | — |
-| [ ] E1 | `effect::Async`, `effect::Group`, `effect::ensure` | — |
-| [ ] E2 | Batch completion results and `RouteReply` | — |
+| [x] E1 | `effect::Async`, `effect::Group`, `effect::ensure` | — |
+| [x] E2 | Batch completion results and `RouteReply` | — |
 | [ ] U1 | Fallible features, feature closures and feature sets | — |
 | [ ] U2 | Feature dependencies, install-once and overrides | U1 |
 | [ ] U3 | After-install hooks and bootstrap | U1 |

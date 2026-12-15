@@ -97,8 +97,11 @@ impl EmailBatcher {
 }
 
 impl Batcher for EmailBatcher {
-    /// Go: `CompleteBatch(composer)`: settle the promises and send one aggregate.
-    async fn complete(&self, composer: &Composer) -> Result<(), Error> {
+    /// Go: `CompleteBatch(composer)`: settle the promises, send one aggregate and
+    /// report it.
+    type Output = Vec<String>;
+
+    async fn complete(&self, composer: &Composer) -> Result<Vec<String>, Error> {
         let mut failed = None;
         for (fulfill, outcome) in std::mem::take(&mut *self.confirms.lock().unwrap()) {
             match outcome {
@@ -110,8 +113,8 @@ impl Batcher for EmailBatcher {
             }
         }
         let messages = std::mem::take(&mut *self.messages.lock().unwrap());
-        composer.command(&DeliverEmails(messages)).await?;
-        failed.map_or(Ok(()), |e| Err(Error::Invalid(e)))
+        composer.command(&DeliverEmails(messages.clone())).await?;
+        failed.map_or(Ok(messages), |e| Err(Error::Invalid(e)))
     }
 }
 
@@ -420,6 +423,8 @@ impl QuoteBatcher {
 }
 
 impl Batcher for QuoteBatcher {
+    type Output = ();
+
     async fn complete(&self, _composer: &Composer) -> Result<(), Error> {
         let quotes = std::mem::take(&mut *self.quotes.lock().unwrap());
         self.completed.lock().unwrap().extend(quotes);
@@ -482,5 +487,98 @@ fn batch_handlers_share_greedy_commands_and_skip_no_batch() {
         })
         .await
         .unwrap();
+    })
+}
+
+// --- completion results (Go's `Batch` returning `[]any`) --------------------------------
+
+#[test]
+fn batch_returns_completion_results() {
+    block_on(async {
+        let ctx = setup();
+        // Go's "Batch".
+        let (queued, results) = ctx
+            .batch_with_results(|batch| async move {
+                batch.request::<Sent>(&SendEmail("hello")).await.unwrap()
+            })
+            .await
+            .unwrap();
+        assert_eq!(queued, Sent(None));
+        assert_eq!(results.len(), 1);
+        assert_eq!(*results[0].get::<Vec<String>>().unwrap(), ["hello batch"]);
+
+        // Go's "Batch Async".
+        let (pending, results) = ctx
+            .batch_with_results(|batch| async move {
+                batch
+                    .request::<Deferred<String>>(&ConfirmSend("hello"))
+                    .await
+                    .unwrap()
+            })
+            .await
+            .unwrap();
+        assert_eq!(pending.await.unwrap(), "hello batch");
+        assert_eq!(results.len(), 1);
+        assert_eq!(*results[0].get::<Vec<String>>().unwrap(), ["hello"]);
+
+        // No batcher, no results.
+        let ((), results) = ctx.batch_with_results(|_| async {}).await.unwrap();
+        assert!(results.is_empty());
+    })
+}
+
+#[test]
+fn completion_results_follow_the_order_batchers_were_used() {
+    block_on(async {
+        let ctx = setup();
+        let ((), results) = ctx
+            .batch_with_results(|batch| async move {
+                batch.batcher::<QuoteBatcher>().unwrap();
+                batch.batcher::<EmailBatcher>().unwrap().send("a");
+                batch.batcher::<QuoteBatcher>().unwrap();
+            })
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results[0].is::<()>());
+        assert_eq!(*results[1].get::<Vec<String>>().unwrap(), ["a batch"]);
+    })
+}
+
+#[test]
+fn a_failed_batch_has_no_results() {
+    block_on(async {
+        let ctx = setup();
+        let mut quotes = None;
+        let slot = &mut quotes;
+        let result = ctx
+            .batch_with_results(|batch| async move {
+                batch.batcher::<EmailBatcher>().unwrap().fail("x");
+                let batcher = batch.batcher::<QuoteBatcher>().unwrap();
+                batcher.quotes.lock().unwrap().push("q".into());
+                *slot = Some(batcher);
+            })
+            .await;
+        assert_eq!(result.unwrap_err().to_string(), "can't send message");
+        // The other batcher still completed.
+        assert_eq!(*quotes.unwrap().completed.lock().unwrap(), ["q"]);
+    })
+}
+
+#[test]
+fn tagged_batches_return_completion_results() {
+    block_on(async {
+        let ctx = tagged_setup();
+        let ((), results) = ctx
+            .batch_tagged_with_results(["email"], |batch| async move {
+                for (channel, message) in [("email", "a"), ("sms", "b")] {
+                    let _: Deferred<String> =
+                        batch.request(&Notify { channel, message }).await.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(*results[0].get::<Vec<String>>().unwrap(), ["a"]);
     })
 }

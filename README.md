@@ -59,8 +59,8 @@ assert_eq!(reply, "Hello World");
 | Per-call builders (Go's `BuildUp`): `with`, `with_handler(s)`, mutable handler lists, call semantics (`broadcast`, `best_effort`, `notify`), options (`#[derive(Options)]`, `with_options`, `FromOptions`), per-call filters and interceptors | Done |
 | Open providers (`#[provides(any)]`) | Done |
 | Custom policies; built-in `Maps` (formats with direction, params and rules; `map_into`, `map_all`) and `Creates` (by type or string keys); greedy `request_all` | Done (pattern formats: `regex` feature) |
-| Effects and cascades | Done |
-| Batching | Done |
+| Effects and cascades; background (`Async`) and concurrent (`Group`) effects | Done (`tokio` feature for the tokio spawner) |
+| Batching, with completion results | Done |
 | Validation (`validates`); adapters for the `validator` and `garde` crates | Done (`validator`, `garde` features) |
 | Role attributes on free functions (`#[handles]`, `#[provides]`, `#[maps]`, `#[validates]`, ..) | Done |
 | Inference for handler types (Go's `infer.go`): bindings indexed by policy and key, every resolved instance dispatched; `without_inference` | Done |
@@ -74,7 +74,7 @@ assert_eq!(reply, "Hello World");
 | `security/jwt` and `security/jwt/jwks`: JWT login module, JWKS documents over http(s) | Done (`jwt`, `jwks` features) |
 | `api/http` (`miruken-http` crate): server `/process` and `/publish` with mapped error status codes; client router for `http(s)` routes with policies; request-scoped contexts; Basic/Bearer authentication and 401/403 for access denied; OpenAPI 3.1 document and Swagger UI | Done (`security`, `openapi` features) |
 
-There are 734 integration tests: 648 in `miruken` (511 with the default features; one of them runs the compile-fail cases) and 86 in `miruken-http` (53 without its `security` and `openapi` features). There are 54 doctests: 47 in `miruken` (30 with the default features; 3 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 750 integration tests: 664 in `miruken` (526 with the default features; one of them runs the compile-fail cases) and 86 in `miruken-http` (53 without its `security` and `openapi` features). There are 57 doctests: 50 in `miruken` (33 with the default features; 5 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -97,8 +97,8 @@ miruken-rs/
 │   │   ├── context.rs      Context (scopes, child contexts, stored values, observers)
 │   │   ├── graph.rs        Traversing, TraversingAxis (graph walks)
 │   │   ├── setup.rs        Setup builder, Registry
-│   │   ├── effect.rs       Effect, Effects<T>, Cascade
-│   │   ├── batch.rs        Composer::batch, Batcher, Deferred/Fulfill
+│   │   ├── effect.rs       Effect, Effects<T>, Cascade, Async, Group, ensure
+│   │   ├── batch.rs        Composer::batch, batch_with_results, Batcher, Deferred/Fulfill
 │   │   ├── validates.rs    Go's validates package: Validates policy, Validation, Outcome, filter
 │   │   ├── validates/
 │   │   │   ├── validator.rs adapter for the validator crate (validator feature)
@@ -157,7 +157,7 @@ Dependencies:
   backend);
 - `reqwest` 0.13 with `json` (optional, `jwks` feature; its default rustls tls);
 - `mime` 0.3, `multer` 3 and `bytes` 1 (optional, `content` feature, which also enables `json`);
-- `tokio` as a dev-dependency only, for the tests in `tests/tokio.rs` and the JWKS test server in
+- `tokio` 1 with `rt` (optional, `tokio` feature, for `rt::TokioSpawn`); also a dev-dependency, for the tests in `tests/tokio.rs` and the JWKS test server in
   `tests/jwt.rs`; `tracing` and `tracing-subscriber`
   (`registry`) as dev-dependencies for `tests/logs.rs`.
 
@@ -893,6 +893,15 @@ fn reserve(&self, cmd: &ReserveSeats) -> Effects<Reservation> {
 - Cascades go through the composer that handled the original callback. To send them somewhere else,
   build a `Cascade` and give it a composer (Go's `Cascade.WithHandler`):
   `Effects::none().effect(Cascade::new().command(cmd).with_handler(other.composer().clone()))`.
+- **At the same time** (Go's `effect.Group`): `.effect(Group::new().effect(a).effect(b))`, or `.group([..])`
+  for a collection, runs effects concurrently as one. The group waits for all of them, then fails with the
+  first failure. `effect::ensure(e)` erases an effect's type, so a collection can mix them.
+- **In the background** (Go's `effect.Async`): `.effect(Async::new(SendEmail { .. }).on_error(|e| ..))` lets
+  the call finish without waiting. It needs an `rt::Spawn` service: `Setup::install(rt::TokioSpawn)` (`tokio`
+  feature), or your own `#[provides]` returning `Arc<dyn Spawn>`; without one the call fails with
+  `Error::NoSpawner`. The effect outlives the call, so its `HandleContext` has no input and is outside any
+  batch. Its failure can't fail the call: it goes to `on_error`, else to a `tracing` error (`logs` feature),
+  else nowhere.
 
 ### Batching
 
@@ -914,6 +923,10 @@ let confirmation = pending.await?;
   `None` outside a batch or once the batch has completed.
 - `Batcher::complete` runs outside the batch when the closure ends. Every batcher completes even if one
   fails, and the batch then returns the first error.
+- **Completion results** (what Go's `Batch` returns). `complete` returns the batcher's `type Output` (`()` for
+  nothing). `ctx.batch_with_results(|batch| ..)` gives `(closure value, Vec<Instance>)`, with one result per
+  batcher in the order they were first used: `results[0].get::<Vec<String>>()`.
+  `batch_tagged_with_results` does the same for a tagged batch.
 - `no_batch()` bypasses the batch.
 - **Batchers that are also handlers** (Go's batchers implementing `Handle`): `composer.batch_handler::<B>()`
   works like `batcher::<B>()` for a `#[handler]` type `B` that is also a `Batcher`. From then on, callbacks
@@ -1184,7 +1197,8 @@ let reply = ctx.send_routed(&Routed::new(GetQuote("A"), "pass-through")).await?.
   graph. Sending a `Routed` answers with a `Deferred<Instance>`; use `ctx.send_routed(..)` and then await it.
 - **Routing inside a batch:** routed messages are grouped per route and sent as one `ConcurrentBatch` each
   when the batch completes. Each `Deferred` then settles with its own response or error. A route that gives
-  no per-message responses settles them with `Error::MissingResponse`.
+  no per-message responses settles them with `Error::MissingResponse`. With `batch_with_results`, the
+  router's result is a `Vec<RouteReply { uri, responses }>`, one per route.
 - `HandleContext::greedy` tells filters whether the message is being published.
 
 ### JSON (`api::json`, `json` feature)
@@ -1445,8 +1459,8 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `OpenValidator` finding `ValidateMe` at runtime | A one-line validator per self-validating type | same |
 | Multiple return values `(T, *cascade.Messages)` | `Effects<T>` wrapper | tuples are already ordinary results |
 | `promise.Promise[T]` | `async fn` / `Future`; `Deferred<T>` for batching | native async |
-| `Batch` returns batcher completion results | `batch` returns the closure's value | simpler, typed |
-| `effect.Async`, `effect.Group` | not ported | effects already run in order and are awaited |
+| `effect.Async(ctx, e)` returns a promise the callback still waits for | `effect::Async` on an `rt::Spawn` service; the call doesn't wait, failures go to `on_error` | awaited effects are already async; the core has no runtime to spawn on |
+| `effect.Ensure(any)` fails at runtime | `effect::ensure(e)` for an `impl Effect`; anything else is a compile error | |
 | `SetValidationOutcome` on the source | outcome returned (or carried in `Error::Validation`) | sources are shared references |
 | govalidator / play-validator adapters | `validates::validator` and `validates::garde` adapters (features), registered per type | Rust's validation crates are `validator` and `garde`; traits can't be detected at runtime |
 | `Context.End(reason any)`, `Unwind(reason)`, `Children()` | `end_with(EndReason)`, `unwind()` (always `Unwound`), `children()` | a reason is an enum with a `Custom` case; children are held weakly, so a dropped child leaves the list (Go keeps them until they end); `NewChild` on an ended context starts the child ended instead of panicking |
@@ -1481,7 +1495,6 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `api.Post/Send/Publish(handler, ..)`, `api.StashPut(handler, ..)` free functions | methods: `ctx.post(..)`, `ctx.stash().put(..)` | methods are discoverable on the type |
 | `either.Monad[error, any]` results | `Result<Instance, Error>` (`api::Response`) | native `Result` |
 | Stash added as a front handler (`AddHandlers`) | stash chain carried on the `Composer`; the `Context` is the root stash | no composite handlers in the port |
-| `BatchAsync` results include `RouteReply` lists | batch returns the closure's value | |
 | `maps.Out[[]byte](h, v, api.ToJson)` / `BuildUp(h, Options)` | `json::to_vec(&h, &v)` / `Json::new(&h).polymorphic()...` | typed serde API; options per call |
 | Type ids from Go reflection (`test.TeamData`) | registered ids (`json::Feature::register`), else `std::any::type_name` | no runtime reflection |
 | `stdjson.CamelCase` (conjson transformers) | `Json::camel_case()` (also converts `snake_case` keys) | |
@@ -1629,14 +1642,14 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `tests/maps.rs` (19) | port of Go's maps test: `It` (Out, Into in place, IntoPtr as a returned value replacing the target, Open with an `Instance` result, ToMap, FromMap, Format with `to`/`from` and `map_into` under a `Format` constraint, All, Invalid as invalid formats), `Format` (StartsWith, EndsWith, Pattern with the `regex` feature); direction, formats vs plain maps, params, `*` on bindings and calls, parsing, `map_into` with nothing to map, `Format::to` panicking |
 | `tests/request_all.rs` (6) | `request_all`: every response in order (several per handler, commands adding nothing), nothing handling, only commands (empty), a wrong response type, a failure (Go's `ExecuteAll` error case); `PolicyCall::request_all` for a custom policy and `Maps`, wrong variance |
 | `tests/creates.rs` (8) | port of Go's creates test (Invariant, Key, InferKey, MultipleKeys, MultipleKeyCallbacks); a keyed binding answering only its key, repeated keys on `#[provides]`, `Scheduler`'s api types (Go's `Scheduler.New`) |
-| `tests/effects.rs` (9) | port of Go's cascade test (reservations), publish, custom effects, skipping, failures, provider cascades, `Cascade::with_handler` |
-| `tests/batch.rs` (13) | port of Go's batch test, deferred results, failures, no batch after completion, await-inside guard, `no_batch`, batch tags, batchers that are also handlers |
+| `tests/effects.rs` (19) | ports of Go's cascade test (reservations) and effect test (single, multiple, errors); groups (concurrent, first failure after all finish), `ensure` mixing types; `Async` (runs after the call, what it sees of it, `on_error`, services, no spawner); publish, custom effects, skipping, failures, provider cascades, `Cascade::with_handler` |
+| `tests/batch.rs` (17) | port of Go's batch test, completion results (order, tags, none when the batch fails), deferred results, failures, no batch after completion, await-inside guard, `no_batch`, batch tags, batchers that are also handlers |
 | `tests/validates.rs` (14) | port of Go's validates test: `Outcome` paths and formatting, groups, the filter, output validation |
 | `tests/validates_validator.rs` (6) | `validator` adapter (feature): field, nested and list paths, message/code, alongside `#[validates]`, a failure stops later validators, other types ignored, the filter |
 | `tests/validates_garde.rs` (6) | `garde` adapter (feature): the same cases as `validates_validator.rs` |
-| `tests/api.rs` (25) | port of Go's api tests: post/send/publish (panics, publish to all), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes) |
+| `tests/api.rs` (26) | port of Go's api tests: post/send/publish (panics, publish to all), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes and their `RouteReply`s) |
 | `tests/json.rs` (36) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding, untyped arrays into `Vec<Instance>`), the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes), nested `json::Any`/`Poly<T>` fields (exact round trips, `$type`/`$values`, unknown ids, unregistered types, wrong ids, inside a message payload, outside the codec) and `Poly<dyn Trait>` fields (round trip with trait calls, a type without the cast, an unregistered concrete type); type ids from `#[creates]` `JsonType`s (several keys, `*id`, `[]id`, `$type`, nested, in messages, ids nothing creates); Go's primitive ids round-tripping |
-| `tests/tokio.rs` (5) | tokio multi-threaded runtime: handlers awaiting tokio timers, a `single` built once across 32 spawned tasks, batch `Deferred`s awaited after the batch, the await-inside-batch guard after the task may have moved threads, overlapping `concurrent` requests |
+| `tests/tokio.rs` (6) | tokio multi-threaded runtime: an `Async` effect on `TokioSpawn` (`tokio` feature); handlers awaiting tokio timers, a `single` built once across 32 spawned tasks, batch `Deferred`s awaited after the batch, the await-inside-batch guard after the task may have moved threads, overlapping `concurrent` requests |
 | `tests/functions.rs` (8) | role attributes on free functions: handles with injection, provides with `single`, async, `#[maps]`, `#[validates]`, `#[filter]` stacking, calling the function through its type, discovery |
 | `tests/stateless.rs` (6) | methods without `&self`: handles, provides, `#[maps]` and `#[creates]`, async, and the same construction and `single` lifestyle behaviour as with `&self` |
 | `tests/logs.rs` (7) | `logs` feature: "handling"/"completed" inside a `miruken.handle` span with the handler and callback fields, "failed" with the error, handler events nested in the span, no span for `provides`, configurable span level, nothing without the feature installed |
@@ -1657,7 +1670,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `miruken-http/tests/auth.rs` (14, `security` feature) | port of Go's `middleware_test` (authorize, anonymous, deny), no credentials with and without `required`, unreadable Basic credentials, no request scope (500), Bearer login and logout with a test module, a failed login's challenge, flows tried in order; access denied as 401 (anonymous, no subject) and 403 (authenticated), granted, and a `BasicAuth` client end to end |
 | `miruken-http/tests/openapi.rs` (19, `openapi` feature) | the schema registry (message and response schemas with their fields, `()` responses, replacing an id, examples, an unregistered example panics, provided by the context); the document (`/process` and `/publish` with their status codes, the request `oneOf`, the response `oneOf` with arrays as `@values`, unregistered response ids, commands only, the error surrogates, examples with their `@type`, no `ApiSchema`); `/openapi.json` and `/docs` (content types, the Swagger UI page, 404 without a schema, merged with `router`, nested under a prefix) |
 | `miruken-http/tests/poly.rs` (9) | end to end (port of Go's `poly_test` `Route` cases): a client context routing to a server on `127.0.0.1:0` with validated `CreateTeam` handlers; send (and the published `TeamCreated` seen by `GetTeamNotifications`), publish, a routed `ConcurrentBatch` with one request, one failing request and a mix, the same through `ctx.batch`, validation errors (422 → `Error::Validation`), an unknown content type (415) |
-| `tests/ui.rs` (1) | `trybuild` compile-fail cases in `tests/ui/`: `#[init]` without a receiver, `&mut self` and `self` by value on `#[handles]`, conflicting lifestyles (`lifestyle = ..` included), `#[derive(Options)]` on an enum or with an unknown option, `#[maps]` with `key`, an empty format or both `to` and `from`, `disposable` with `no_constructor`, `filters_from` given twice or naming a field that isn't a `FilterSet` |
+| `tests/ui.rs` (1) | `trybuild` compile-fail cases in `tests/ui/`: `#[init]` without a receiver, `&mut self` and `self` by value on `#[handles]`, conflicting lifestyles (`lifestyle = ..` included), `#[derive(Options)]` on an enum or with an unknown option, `#[maps]` with `key`, an empty format or both `to` and `from`, `disposable` with `no_constructor`, `filters_from` given twice or naming a field that isn't a `FilterSet`, `ensure` on a type that isn't an `Effect` |
 
 ---
 
@@ -3486,6 +3499,42 @@ reader).
   filters with the same results.
 - **Verification:** the five CI commands pass; 12 new tests in `tests/filters.rs` (now 18), 2 compile-fail
   cases and doctests on `Next::pipe_with` and `FilterSet`. The `unknown_handler_option` snapshot changed.
+
+### 54. E1: `effect::Async`, `effect::Group`, `effect::ensure`
+
+- **Request.** TASKS.md E1: Go's effect helpers, with a resolved `Spawn` service and a tokio implementation.
+- **Decisions.**
+  - `effect` and `rt` are now public modules. `rt::Spawn` is object-safe, resolved as `dyn Spawn`;
+    `rt::TokioSpawn` is a `Feature` behind the new `tokio` feature. A missing one is `Error::NoSpawner`.
+  - **The context of an `Async` effect.** `HandleContext` borrows the callback, whose input belongs to the
+    caller, so it can't outlive the call. The effect gets a copy: key, policy, constraints, groups, the
+    binding's description and metadata, and the composer without its resolution chain or batch, but no input
+    or attachment (`Callback::detached`, `Binding::detached`).
+  - Go's `Async` returns a promise that the callback awaits. The task asks for an effect that isn't awaited,
+    so a failure has no caller to go to: `on_error` gets it, else the `logs` feature logs it.
+  - `Group` waits for every effect rather than dropping the others at the first failure, which could cut I/O
+    short. Go also leaves the started ones running.
+  - Go's `Ensure` checks a value at runtime. `ensure` takes an `impl Effect` and returns a type-erased
+    `AnyEffect`; a `diagnostic::on_unimplemented` message explains what to do with a type that isn't one.
+- **Verification:** the five CI commands pass; 10 new tests in `tests/effects.rs` (now 19, including Go's
+  `effect_test.go`), one in `tests/tokio.rs`, a compile-fail case and doctests on `Group` and `Spawn`.
+
+### 55. E2: batch completion results and `RouteReply`
+
+- **Request.** TASKS.md E2: return each batcher's completion result, and the router's `RouteReply` list.
+- **Decisions.**
+  - `Batcher` gained an associated `type Output`, so `complete` stays typed and the batch erases it into an
+    `Instance`. **This breaks existing batchers:** add `type Output = ();` to keep one as it was (associated
+    types can't have defaults in stable Rust).
+  - `batch` and `batch_tagged` are unchanged; `batch_with_results` and `batch_tagged_with_results` also
+    return a `Vec<Instance>`. Every batcher has an entry, `()` included, as in Go. A failed batch
+    returns only its error, though every batcher still completes.
+  - `RouteReply.responses` holds `api::Response`s, so a failed message is an `Err` there and doesn't fail the
+    batch. It is empty when the route gave no per-message responses, as in Go. Routes are in the order they
+    were first used (Go's map order is random).
+- **Verification:** the five CI commands pass; 4 new tests in `tests/batch.rs` (now 17), one in
+  `tests/api.rs` (now 26) plus Go's result assertions in the existing route batch tests, and a doctest on
+  `batch_with_results`.
 
 ### Possible next steps
 

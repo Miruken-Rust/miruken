@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use miruken::api::{self, Message, Routed, Routes};
+use miruken::api::{self, Message, RouteReply, Routed, Routes};
 use miruken::{
     block_on, handler, Deferred, Error, Filter, HandleContext, Instance, Next, Outcome, Setup,
 };
@@ -555,8 +555,8 @@ fn route_batch_requests() {
         let ctx = route_ctx();
         let trash = ctx.require::<Trash>().await.unwrap();
         let get_quote = GetStockQuote { symbol: "GOOGL" };
-        let pending = ctx
-            .batch(|batch| {
+        let (pending, results) = ctx
+            .batch_with_results(|batch| {
                 let routed = Routed::new(get_quote.clone(), "trash");
                 async move { batch.send_routed(&routed).await.unwrap() }
             })
@@ -564,6 +564,13 @@ fn route_batch_requests() {
             .unwrap();
         let err = pending.await.unwrap_err();
         assert!(matches!(err, Error::MissingResponse), "{err:?}");
+
+        // Go: `[]any{api.RouteReply{Uri: "trash", Responses: []any{}}}`.
+        assert_eq!(results.len(), 1);
+        let replies = results[0].get::<Vec<RouteReply>>().unwrap();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].uri, "trash");
+        assert!(replies[0].responses.is_empty());
 
         // The trash received one ConcurrentBatch holding the routed request.
         let items = trash.items();
@@ -578,8 +585,9 @@ fn route_batch_requests() {
 fn route_batch_pass_through() {
     block_on(async {
         let ctx = route_ctx();
-        let (googl, appl): (Deferred<Instance>, Deferred<Instance>) = ctx
-            .batch(|batch| async move {
+        type Pair = (Deferred<Instance>, Deferred<Instance>);
+        let ((googl, appl), results): (Pair, _) = ctx
+            .batch_with_results(|batch| async move {
                 let a = batch
                     .send_routed(&Routed::new(
                         GetStockQuote { symbol: "GOOGL" },
@@ -606,6 +614,23 @@ fn route_batch_pass_through() {
             appl.await.unwrap().get::<StockQuote>().unwrap().symbol,
             "APPL"
         );
+        assert_eq!(results.len(), 1);
+        let replies = results[0].get::<Vec<RouteReply>>().unwrap();
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].uri, "pass-through");
+        let symbols: Vec<_> = replies[0]
+            .responses
+            .iter()
+            .map(|r| {
+                r.as_ref()
+                    .unwrap()
+                    .get::<StockQuote>()
+                    .unwrap()
+                    .symbol
+                    .clone()
+            })
+            .collect();
+        assert_eq!(symbols, ["GOOGL", "APPL"]);
     })
 }
 
@@ -635,5 +660,37 @@ fn route_batch_reports_individual_failures() {
             "MSFT"
         );
         assert_eq!(bad.await.unwrap_err().to_string(), "stock exchange is down");
+    })
+}
+
+#[test]
+fn route_batch_replies_per_route() {
+    block_on(async {
+        let ctx = route_ctx();
+        let ((), results) = ctx
+            .batch_with_results(|batch| async move {
+                for (symbol, route) in [
+                    ("MSFT", "pass-through"),
+                    ("GOOGL", "trash"),
+                    ("EX", "pass-through"),
+                ] {
+                    let routed = Routed::new(GetStockQuote { symbol }, route);
+                    batch.send_routed(&routed).await.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+        let replies = results[0].get::<Vec<RouteReply>>().unwrap();
+        let uris: Vec<_> = replies.iter().map(|r| r.uri.as_str()).collect();
+        assert_eq!(uris, ["pass-through", "trash"]);
+        // A failed message is a failed response, not a failed batch.
+        let [ok, bad] = &replies[0].responses[..] else {
+            panic!("{replies:?}");
+        };
+        assert!(ok.as_ref().unwrap().is::<StockQuote>());
+        assert_eq!(
+            bad.as_ref().unwrap_err().to_string(),
+            "stock exchange is down"
+        );
     })
 }

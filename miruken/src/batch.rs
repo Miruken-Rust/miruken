@@ -24,20 +24,30 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// use (with `Default`) and shared by everything in the batch. Batcher methods usually
 /// record the request and return a [`Deferred`] that `complete` settles.
 pub trait Batcher: Send + Sync + 'static {
+    /// What completing reports to [`Composer::batch_with_results`]; `()` for nothing.
+    type Output: Send + Sync + 'static;
+
     /// Flushes the collected work. `composer` is outside the batch, so callbacks sent
     /// from here are handled normally. Every batcher completes even if one fails; the
     /// batch then fails with the first error.
-    fn complete(&self, composer: &Composer) -> impl Future<Output = Result<(), Error>> + Send;
+    fn complete(
+        &self,
+        composer: &Composer,
+    ) -> impl Future<Output = Result<Self::Output, Error>> + Send;
 }
 
 /// The object-safe form of [`Batcher`] a batch stores.
 trait DynBatcher: Send + Sync {
-    fn dyn_complete<'a>(&'a self, composer: &'a Composer) -> BoxFuture<'a, Result<(), Error>>;
+    fn dyn_complete<'a>(&'a self, composer: &'a Composer)
+        -> BoxFuture<'a, Result<Instance, Error>>;
 }
 
 impl<B: Batcher> DynBatcher for B {
-    fn dyn_complete<'a>(&'a self, composer: &'a Composer) -> BoxFuture<'a, Result<(), Error>> {
-        Box::pin(self.complete(composer))
+    fn dyn_complete<'a>(
+        &'a self,
+        composer: &'a Composer,
+    ) -> BoxFuture<'a, Result<Instance, Error>> {
+        Box::pin(async move { self.complete(composer).await.map(Instance::new) })
     }
 }
 
@@ -183,6 +193,7 @@ impl Composer {
     /// # #[derive(Default)]
     /// # struct EmailBatcher(Mutex<Vec<Fulfill<String>>>);
     /// # impl Batcher for EmailBatcher {
+    /// #     type Output = ();
     /// #     async fn complete(&self, _composer: &Composer) -> Result<(), Error> {
     /// #         let pending = std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
     /// #         pending.into_iter().for_each(|fulfill| fulfill.resolve("sent".into()));
@@ -232,6 +243,70 @@ impl Composer {
         F: FnOnce(Composer) -> Fut,
         Fut: Future<Output = R>,
     {
+        let (output, _) = self.batch_tagged_with_results(tags, configure).await?;
+        Ok(output)
+    }
+
+    /// Like [`batch`](Composer::batch), also returning what each batcher's
+    /// [`complete`](Batcher::complete) returned, in the order the batchers were first
+    /// used (the results of Go's `Batch`). Read one with [`Instance::get`] for the
+    /// batcher's [`Output`](Batcher::Output).
+    ///
+    /// ```
+    /// use std::sync::atomic::{AtomicUsize, Ordering};
+    /// use miruken::{block_on, handles, Batcher, Composer, Error, Setup};
+    ///
+    /// #[derive(Default)]
+    /// struct Counter(AtomicUsize);
+    ///
+    /// impl Batcher for Counter {
+    ///     type Output = usize;
+    ///
+    ///     async fn complete(&self, _composer: &Composer) -> Result<usize, Error> {
+    ///         Ok(self.0.load(Ordering::Relaxed))
+    ///     }
+    /// }
+    ///
+    /// struct Hit;
+    ///
+    /// #[handles]
+    /// fn hit(_hit: &Hit, composer: Composer) {
+    ///     if let Some(counter) = composer.batcher::<Counter>() {
+    ///         counter.0.fetch_add(1, Ordering::Relaxed);
+    ///     }
+    /// }
+    ///
+    /// let ctx = Setup::new().handler::<hit>().build();
+    /// let (sent, results) = block_on(ctx.batch_with_results(|batch| async move {
+    ///     batch.command(&Hit).await?;
+    ///     batch.command(&Hit).await
+    /// }))?;
+    /// sent?;
+    /// assert_eq!(results[0].get::<usize>().as_deref(), Some(&2));
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub async fn batch_with_results<F, Fut, R>(
+        &self,
+        configure: F,
+    ) -> Result<(R, Vec<Instance>), Error>
+    where
+        F: FnOnce(Composer) -> Fut,
+        Fut: Future<Output = R>,
+    {
+        self.batch_tagged_with_results([], configure).await
+    }
+
+    /// [`batch_with_results`](Composer::batch_with_results) for a batch with `tags`
+    /// (see [`batch_tagged`](Composer::batch_tagged)).
+    pub async fn batch_tagged_with_results<F, Fut, R>(
+        &self,
+        tags: impl IntoIterator<Item = &'static str>,
+        configure: F,
+    ) -> Result<(R, Vec<Instance>), Error>
+    where
+        F: FnOnce(Composer) -> Fut,
+        Fut: Future<Output = R>,
+    {
         let state = BatchState::new(tags.into_iter().collect());
         let output = Configuring {
             id: state.id,
@@ -241,14 +316,18 @@ impl Composer {
         let batchers = state.close();
         let outside = self.with_batch(None);
         let mut first_error = None;
+        let mut results = Vec::with_capacity(batchers.len());
         for batcher in &batchers {
-            if let Err(e) = batcher.dyn_complete(&outside).await {
-                first_error.get_or_insert(e);
+            match batcher.dyn_complete(&outside).await {
+                Ok(result) => results.push(result),
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
             }
         }
         match first_error {
             Some(e) => Err(e),
-            None => Ok(output),
+            None => Ok((output, results)),
         }
     }
 
