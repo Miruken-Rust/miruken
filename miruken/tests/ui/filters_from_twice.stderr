@@ -1,0 +1,5 @@
+error: `filters_from` given twice; a handler has one `FilterSet` field
+ --> tests/ui/filters_from_twice.rs:9:44
+  |
+9 | #[handler(filters_from = a, filters_from = b)]
+  |                                            ^

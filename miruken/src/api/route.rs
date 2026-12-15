@@ -89,7 +89,7 @@ impl Routes {
 
 impl Filter for Routes {
     fn order(&self) -> i32 {
-        0
+        crate::filter::stage::LOGGING - 1
     }
 
     fn required(&self) -> bool {

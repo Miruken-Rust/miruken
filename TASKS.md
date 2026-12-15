@@ -163,7 +163,7 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] X6 | Deterministic disposal | X1 |
 | [x] Y1 | Captive checks Go has and the port lacks | — |
 | [x] Y2 | Custom lifestyles | — |
-| [ ] F1 | Filter stages, filtered scopes and `Next` helpers | — |
+| [x] F1 | Filter stages, filtered scopes and `Next` helpers | — |
 | [ ] E1 | `effect::Async`, `effect::Group`, `effect::ensure` | — |
 | [ ] E2 | Batch completion results and `RouteReply` | — |
 | [ ] U1 | Fallible features, feature closures and feature sets | — |

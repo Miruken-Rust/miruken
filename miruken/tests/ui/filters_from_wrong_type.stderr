@@ -1,0 +1,8 @@
+error[E0308]: mismatched types
+ --> tests/ui/filters_from_wrong_type.rs:8:26
+  |
+8 | #[handler(filters_from = a)]
+  |                          ^ expected `&FilterSet`, found `&u32`
+  |
+  = note: expected reference `&FilterSet`
+             found reference `&u32`

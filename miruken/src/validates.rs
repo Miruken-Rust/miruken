@@ -71,7 +71,7 @@ impl Policy for Validates {
 pub const ALL_GROUPS: &str = "*";
 
 /// Order of the validation [`filter`]: before filters with the default order.
-pub const FILTER_ORDER: i32 = 1_000;
+pub const FILTER_ORDER: i32 = crate::filter::stage::VALIDATION;
 
 /// The validation in progress, given to `#[validates]` methods as a `&Validation`
 /// parameter (Go passes the `*validates.It` callback).

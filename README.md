@@ -49,7 +49,7 @@ assert_eq!(reply, "Hello World");
 | Area | State |
 |---|---|
 | Handles / provides, dependency injection, constructors, `#[init]` | Done |
-| Filters (handler, method, global; ordering, `required`, `skip_filters`) | Done |
+| Filters (handler, method, global; ordering and stages, `required`, `skip_filters`; runtime `FilterSet`s; continuing with another composer) | Done |
 | What a handler can see: `&HandleContext` parameters, public callbacks and results, binding metadata (`#[meta]`) | Done |
 | Constraints: `Named`, `Metadata`, `Qualifier<Q>`, custom `Constraint`s on bindings and calls; contextual providers (`for_type`, `for_graph`); constraints on authorization | Done |
 | Variance (Go's assignability), declared once: `&dyn Trait` handlers receive declared messages, providers and stored or layered values answer for declared traits | Done |
@@ -74,7 +74,7 @@ assert_eq!(reply, "Hello World");
 | `security/jwt` and `security/jwt/jwks`: JWT login module, JWKS documents over http(s) | Done (`jwt`, `jwks` features) |
 | `api/http` (`miruken-http` crate): server `/process` and `/publish` with mapped error status codes; client router for `http(s)` routes with policies; request-scoped contexts; Basic/Bearer authentication and 401/403 for access denied; OpenAPI 3.1 document and Swagger UI | Done (`security`, `openapi` features) |
 
-There are 722 integration tests: 636 in `miruken` (499 with the default features; one of them runs the compile-fail cases) and 86 in `miruken-http` (53 without its `security` and `openapi` features). There are 52 doctests: 45 in `miruken` (28 with the default features; 3 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 734 integration tests: 648 in `miruken` (511 with the default features; one of them runs the compile-fail cases) and 86 in `miruken-http` (53 without its `security` and `openapi` features). There are 54 doctests: 47 in `miruken` (30 with the default features; 3 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -93,7 +93,7 @@ miruken-rs/
 │   │   ├── composer.rs     Composer (all async operations), PolicyCall
 │   │   ├── constraint.rs   Constraint trait; Named, Metadata, Qualifier, Group, For, ForGraph
 │   │   ├── dependency.rs   Dependency, DepSpec, Resolver, Lazy
-│   │   ├── filter.rs       Filter, Next, HandleContext, FilterSpec
+│   │   ├── filter.rs       Filter, Next, HandleContext, FilterSpec, FilterSet, stage
 │   │   ├── context.rs      Context (scopes, child contexts, stored values, observers)
 │   │   ├── graph.rs        Traversing, TraversingAxis (graph walks)
 │   │   ├── setup.rs        Setup builder, Registry
@@ -199,7 +199,7 @@ annotated methods become bindings.
 | `#[init]` | `Init(...)` | `&mut self`, runs after construction |
 | `#[filter(F, required, order = N)]`, `#[filter(instance = expr, ..)]`, `#[skip_filters]` | filter specs in the spec struct | on handles/provides/policy methods |
 
-Options on the impl block are `#[handler(single | scoped | rooted, no_constructor, disposable, contextual, implements(dyn Trait, ..), filter(F, ..))]`.
+Options on the impl block are `#[handler(single | scoped | rooted, no_constructor, disposable, contextual, implements(dyn Trait, ..), filter(F, ..), filters_from = field)]`.
 
 **The `&self` receiver is optional** for `#[handles]`, `#[provides]` and the policy attributes
 (`#[maps]`, `#[creates]`, `#[validates]`, `#[policy]`). Take `&self` when the method needs the handler's
@@ -499,9 +499,35 @@ impl Filter for LogFilter {
   method. A filter whose `Filter::required()` returns true is required when used as an instance.
 - They can be declared on a method (`#[filter(F)]`), on a handler (`#[handler(filter(F))]`), or globally
   (`Setup::filter::<F>()`).
-- `order = N` overrides `Filter::order`.
+- `order = N` overrides `Filter::order`. The built-in filters use the `filter::stage` constants, Go's
+  `FilterStage` values: `LOGGING` 10, `AUTHORIZATION` 30, `VALIDATION` 50 (`FILTER` is 0, and `Routes` runs
+  at 9). Order your own filters relative to them, such as `stage::VALIDATION + 1`. A filter without an order
+  runs inside all of these.
 - `#[skip_filters]` drops every filter that isn't `required`.
-- `return next.abort();` treats the call as not handled.
+- Besides `next.pipe()`, a filter can end with:
+  - `next.pipe_with(composer)` (Go's `PipeComposer`): continue, with the remaining filters and the handler's
+    dependencies and effects resolving through `composer`. `next.pipe_with(ctx.composer().with(value))`
+    passes a value on, like Go's `next.Pipe(value)`;
+  - `next.abort()`: the binding is treated as not handled, so the next one is tried;
+  - `next.fail(error)`: the call fails.
+- **Changing filters at runtime** (Go's `FilteredScope`). A handler names a `FilterSet` field with
+  `filters_from`, and each call runs the filters the set holds at that moment:
+
+  ```rust
+  #[derive(Default)]
+  struct Orders { filters: FilterSet }
+
+  #[handler(single, filters_from = filters)]    // a tuple field works too: filters_from = 0
+  impl Orders { .. }
+
+  let audit = FilterSpec::instance(Audit::new());
+  orders.filters.add(audit.clone());            // false if the set already has it
+  orders.filters.remove(&audit);                // or clear()
+  ```
+
+  They behave like `#[handler(filter(..))]` filters. Clones share the set, so code outside the handler can
+  keep one. The set belongs to the instance, so use it with `single` or registered handlers. A spec is the
+  same filter as another when it names the same type, or is a clone of the same `FilterSpec::instance`.
 - Filters apply to every policy except `Provides`.
 - **Binding metadata** (Go's `Binding.Metadata()`, from struct tags). `#[meta(expr)]` under a role
   attribute attaches a value to that binding (repeatable); `#[handler(meta(expr))]` attaches one to every
@@ -974,7 +1000,7 @@ let ctx = Setup::new()
   span's level; the events keep theirs.
 - A handler's own `tracing` events nest inside the span, so there is no logger to inject: this replaces Go's
   `logr.Logger` named after the handler type.
-- The filter (`logs::Emit`) runs at order 500 (`logs::FILTER_ORDER`), outside validation (1000), so a
+- The filter (`logs::Emit`) runs at `stage::LOGGING` (`logs::FILTER_ORDER`), outside validation, so a
   command rejected by validation is logged as failed. Install a `tracing` subscriber (for example
   `tracing-subscriber`'s `fmt`) to see the output; without one the filter costs almost nothing.
 
@@ -1075,8 +1101,8 @@ let balance: Money = request.request(&TransferFunds { amount: 20_000 }).await?;
   Constrained policies (Go's `authorizes.Access(h, action, "fast")`): declare
   `#[policy(Authorizes, named = "fast")]` and ask with `ctx.with_constraint(Named::new("fast"))
   .authorize(&action)`; only policy methods with a matching constraint answer.
-- **The filter.** `security::Required` authorizes `#[handles]` callbacks at order 750
-  (`security::FILTER_ORDER`, between logging and validation) and is `required`, so `skip_filters` keeps
+- **The filter.** `security::Required` authorizes `#[handles]` callbacks at
+  `stage::AUTHORIZATION` (`security::FILTER_ORDER`, between logging and validation) and is `required`, so `skip_filters` keeps
   it. Without a resolvable subject the binding is not handled; a subject with the `System` principal skips
   every check; otherwise the subject must have the filter's principals and those of every `Requires` in
   the binding's metadata (`#[meta(Requires::roles(["admin"]))]`, `Requires::principals([..])`, Go's
@@ -1441,6 +1467,10 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `args.FromOptions` | `FromOptions<T>` parameter | |
 | `FilterFunc(callback, greedy, composer, proceed)`, `Reentrant` | `Interceptor` trait with `Proceed`, `ctx.intercept(i)`, `ctx.reentrant(i)` | a closure can't return a future that borrows its arguments |
 | `UseFilters`, `ProvideFilters`, `DisableFilters`, `EnableFilters` | `use_filters([..])`, `skip_filters()`, `enable_filters()` (`FilterOptions`) | |
+| `FilteredScope` on every binding (`AddFilters`, `RemoveFilters`, `RemoveAllFilters`) | a `FilterSet` field named by `#[handler(filters_from = field)]`: `add`, `remove`, `clear` | bindings are immutable and shared; the handler instance owns what changes |
+| `next.Pipe(values...)`, `PipeComposer(h, values...)`, `PipeAwait` | `next.pipe()`, `next.pipe_with(composer)`; values with `ctx.composer().with(v)` | async; layers already pass values |
+| `next.Handle(callback, greedy, composer)` | call the composer: `ctx.composer().command(..)` / `request(..)` / `handle(..)` | no conversion to filter results needed |
+| `FilterAdapter`, and `Next`-taking methods found by reflection on filters and handlers (compound handlers) | `impl Filter`, with dependencies from the constructor or `ctx.composer()`; a handler that filters itself names itself: `#[handler(filter(Orders))] impl Orders` | no reflection over methods |
 | `SuppressDispatch` | not needed | layers never dispatch to themselves as plain instances |
 | Constraints passed to `Resolve`/`Command` (`"local"`, `map[any]any{..}`, `Doctor{}`) | `ctx.with_constraint(c)`, `resolve_named`, `#[named]` / `#[constraint(expr)]` parameters | typed values instead of `any` arguments |
 | Constraints from struct tags (`constraint.Named` with a `name` tag, embedded `Metadata`, `Qualifier[T]`) | binding options `named`, `meta(k = "v")`, `qualifier = T`, `constraint = expr` | `Metadata` holds strings (all a tag can give) |
@@ -1585,7 +1615,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `tests/handle_context.rs` (7) | `&HandleContext` parameters: `greedy()` under `command`, `command_all` and `broadcast`; callback, key and policy; a provider reading the requested key (typed and string keys); an open provider reading its binding; a constructor; a free function |
 | `tests/callbacks.rs` (17) | port of Go's callback test (`#Result` single and multiple, async results, `#ReceiveResult`): typed results, `receive` with `many`, `Unit` and `Stop`; `Callback::builder` (input, erased input, named, many, groups, attachment); not handled without an error; a hand-written handler responding |
 | `tests/metadata.rs` (5) | binding metadata: `#[meta]` on a method and on the handler (every binding, constructor included), the method's first, a filter and a handler method reading it |
-| `tests/filters.rs` (6) | order, abort, `skip_filters` + `required`, `order = N`, unresolvable filters, handler and global filters |
+| `tests/filters.rs` (18) | port of Go's filter test: order, a handler that filters itself, abort (falling through to the next binding), `skip_filters` + `required`, `order = N`, unresolvable filters, handler and global filters, merged `FilterOptions`, compound filters; `pipe_with` (later filters, dependencies and effects see the composer, earlier ones don't), `fail`, the stages of the built-in filters; `FilterSet`: add, remove and clear between and during calls, `required` and `skip_filters`, not for `Provides`, duplicates, a `single` handler with a tuple field |
 | `tests/async.rs` (7) | async methods everywhere, `Send` futures, async filters, `Lazy`, `single` across 8 threads, cancelled construction |
 | `tests/scoped.rs` (21) | per-context instances, stored values, per-request data, captive dependencies, `end()`/drop, `Context` injection, the `rooted` lifestyle (by hand and with the macro, release with the root, captive), handlers added to a context (visibility, providers, nearest first, captive, release); captives of a `rooted` holder (scoped directly and through a transient, from a child and the root; stored values, context handlers and per-call values, the root's allowed; along an axis; rooted and single dependencies allowed) and of `Lazy` (held by a `single` or `rooted`, scoped and stored, a transient's unaffected) |
 | `tests/lifestyle.rs` (10) | custom lifestyles: per thread on a handler, a constructor and a free function, across threads and child contexts; per key on a method and an open provider, seeing the binding and key; not creating (unhandled), a failed creation not reused, not captive, `Lifestyle::Custom` on the binding; `Error::ScopeInactive` for scoped and rooted instances (cached too) from ending contexts, other callbacks still handled, an ended context's `ContextEnded` |
@@ -1627,7 +1657,7 @@ let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
 | `miruken-http/tests/auth.rs` (14, `security` feature) | port of Go's `middleware_test` (authorize, anonymous, deny), no credentials with and without `required`, unreadable Basic credentials, no request scope (500), Bearer login and logout with a test module, a failed login's challenge, flows tried in order; access denied as 401 (anonymous, no subject) and 403 (authenticated), granted, and a `BasicAuth` client end to end |
 | `miruken-http/tests/openapi.rs` (19, `openapi` feature) | the schema registry (message and response schemas with their fields, `()` responses, replacing an id, examples, an unregistered example panics, provided by the context); the document (`/process` and `/publish` with their status codes, the request `oneOf`, the response `oneOf` with arrays as `@values`, unregistered response ids, commands only, the error surrogates, examples with their `@type`, no `ApiSchema`); `/openapi.json` and `/docs` (content types, the Swagger UI page, 404 without a schema, merged with `router`, nested under a prefix) |
 | `miruken-http/tests/poly.rs` (9) | end to end (port of Go's `poly_test` `Route` cases): a client context routing to a server on `127.0.0.1:0` with validated `CreateTeam` handlers; send (and the published `TeamCreated` seen by `GetTeamNotifications`), publish, a routed `ConcurrentBatch` with one request, one failing request and a mix, the same through `ctx.batch`, validation errors (422 → `Error::Validation`), an unknown content type (415) |
-| `tests/ui.rs` (1) | `trybuild` compile-fail cases in `tests/ui/`: `#[init]` without a receiver, `&mut self` and `self` by value on `#[handles]`, conflicting lifestyles (`lifestyle = ..` included), `#[derive(Options)]` on an enum or with an unknown option, `#[maps]` with `key`, an empty format or both `to` and `from`, `disposable` with `no_constructor` |
+| `tests/ui.rs` (1) | `trybuild` compile-fail cases in `tests/ui/`: `#[init]` without a receiver, `&mut self` and `self` by value on `#[handles]`, conflicting lifestyles (`lifestyle = ..` included), `#[derive(Options)]` on an enum or with an unknown option, `#[maps]` with `key`, an empty format or both `to` and `from`, `disposable` with `no_constructor`, `filters_from` given twice or naming a field that isn't a `FilterSet` |
 
 ---
 
@@ -1793,9 +1823,10 @@ detail in the source before relying on it for something subtle.
       - the composer then **pushes a frame** (key, lifestyle, open flag) onto the resolution stack.
    3. `Single`/`Scoped`/`Rooted` bindings lock their `InstanceCell` (an async mutex) and return the cached
       outcome if present. `Rooted` uses the root scope's cell (`Scope::root`). The lock is held while constructing.
-   4. Filters are created: global and handler-level ones for every policy except `Provides`, plus the
-      binding's own. `skip_filters` drops the non-required ones. They are sorted by `order`.
-   5. `Next::pipe` runs the filters and then the generated binding closure. For a `Custom` lifestyle,
+   4. Filters are created: global and handler-level ones (then a snapshot of the instance's `FilterSet`)
+      for every policy except `Provides`, plus the binding's own. `skip_filters` drops the non-required ones. They are sorted by `order`.
+   5. `Next::pipe` runs the filters and then the generated binding closure, with an `Invocation` built from
+      the last `HandleContext` (so `Next::pipe_with` can replace the composer). For a `Custom` lifestyle,
       steps 4 to 6 are the `Create` future handed to the binding's `LifestyleProvider`, which decides
       whether to await it.
    6. Open-provider results are type-checked. A handled outcome is cached for `Single`/`Scoped`/`Rooted`.
@@ -1867,7 +1898,8 @@ The macro is in `miruken-macros/src/lib.rs`:
      `gen_inits`. A method with several `key = ".."` options gets one binding per key.
    - `binding_modifiers` emits builder calls such as `.single()`, `.named(..)`, `.group(..)`,
      `.filter(..)` and `.meta(..)`; `#[handler(meta(..))]` becomes `HandlerDescriptor::meta`, which adds
-     the value to every binding.
+     the value to every binding, and `filters_from = field` becomes `HandlerDescriptor::filters_from`, with a
+     closure borrowing the field.
    - `MethodInfo::has_receiver` records whether the method takes `&self`. `finish_method` always resolves
      the handler, then calls `__this.method(..)` or, with no receiver, `Self::method(..)`.
 3. **The binding closure.** `gen_binding` emits `Binding::new(policy, key, name, move |__inv| { ..
@@ -1907,8 +1939,8 @@ The macro is in `miruken-macros/src/lib.rs`:
     `skip_filters`;
   - ship it globally with `FilterSpec::instance(..)` through `Setup::filter_spec`, or per method with
     `#[filter(instance = expr)]`;
-  - order bands in use: `Routes` 0, validation 1000, default `i32::MAX / 2`. TASKS.md plans logging at 500
-    and authorization at 750.
+  - orders in use are `filter::stage`: logging 10 (`Routes` just before, at 9), authorization 30,
+    validation 50; the default is `i32::MAX / 2`.
 - **Erased dispatch** (sending a value whose type is only known at runtime): use
   `Callback::with_input_any(PolicyRef::of::<P>(), key, &dyn Any)`. Add `.attach(&ctx)` to pass context to
   methods, and `.group(..)` to select grouped bindings. Then call `composer.dispatch_callback(cb,
@@ -1975,6 +2007,7 @@ The macro is in `miruken-macros/src/lib.rs`:
 | `maps.Into(h, v, &t)` / `maps.All[T](h, vs)` | `ctx.map_into(&v, &mut t)` / `ctx.map_all::<T, _>(&vs)` |
 | `handles.RequestAll[T](h, r)` | `ctx.request_all::<T>(&r)` |
 | `FilterProvider` + `Filter` | `Filter` + `FilterSpec` |
+| `next.PipeComposer(h)` / `next.Abort()` / `next.Fail(err)` | `next.pipe_with(composer)` / `next.abort()` / `next.fail(error)` |
 | `setup.Feature` / `Installer` | `Feature` trait + `Setup::install` |
 | `context.AddHandlers` / `Store` | `Context::add_handler` / `Context::store` |
 | a handler of an interface, `Resolve[Interface]` | `fn f(e: &dyn Event)` / `resolve::<dyn Event>()`, with the implementors declared (`#[derive(Implements)]`, `upcast!`) |
@@ -3430,6 +3463,29 @@ reader).
   `unknown_handler_option` trybuild snapshots changed; the conflict case gained a custom lifestyle.
 - **Verification:** the five CI commands pass; 10 tests in `tests/lifestyle.rs` and a doctest on
   `LifestyleProvider`.
+
+### 53. F1: filter stages, filtered scopes and `Next` helpers
+
+- **Request.** TASKS.md F1: Go's stage constants used by the built-in filters, filters a handler changes at
+  runtime, `Next::pipe_with`, `abort` and `fail`, and the rest of `filter_test.go`.
+- **Decisions.**
+  - `filter` is now a public module, with `filter::stage::{FILTER, LOGGING, AUTHORIZATION, VALIDATION}` at
+    Go's values. The `FILTER_ORDER` constants stay, as aliases. **The built-in orders changed**: logging 500
+    → 10, authorization 750 → 30, validation 1000 → 50, `Routes` 0 → 9. Their relative order is the same,
+    but a filter with an explicit order between the old and new values now runs on the other side of them.
+  - `Next` holds the pieces of the invocation instead of a closure bound to one composer, and builds the
+    `Invocation` when it reaches the method. `pipe_with` continues with a new `HandleContext`. The filters
+    of a call are chosen before it starts, so options on the new composer affect nested calls only, as in Go.
+  - `abort` existed already. `fail` takes an `Error`, so a foreign one goes through `Error::failed`.
+  - Go puts a `FilteredScope` on each binding; here bindings are immutable and shared, so a `FilterSet`
+    (a shared `RwLock`) lives in the handler, and `#[handler(filters_from = field)]` generates
+    `HandlerDescriptor::filters_from`. Each call takes a snapshot. Go compares providers by identity;
+    `FilterSpec::is_same` compares the filter type, or the shared instance.
+- **Tests already covered elsewhere:** `Skip Pipeline` in `tests/builders.rs`, the `single` error and panic
+  cases in `tests/results.rs`. Go's compound handlers (reflection over `Next` methods) are ported as plain
+  filters with the same results.
+- **Verification:** the five CI commands pass; 12 new tests in `tests/filters.rs` (now 18), 2 compile-fail
+  cases and doctests on `Next::pipe_with` and `FilterSet`. The `unknown_handler_option` snapshot changed.
 
 ### Possible next steps
 

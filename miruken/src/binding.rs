@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use crate::composer::{FrameOwner, Reentry};
 use crate::constraint::{self, Constraint, Group, Named};
 use crate::context::ScopedHooks;
-use crate::filter::{HandleContext, Next};
+use crate::filter::{FilterSet, HandleContext, Next};
 use crate::lifestyle::{Create, DynLifestyle};
 use crate::rt::InstanceCell;
 use crate::{
@@ -275,6 +275,11 @@ impl Binding {
                 .variant(cb.policy().variance(), &self.key, cb.key())
     }
 
+    /// Runs the method, without filters.
+    pub(crate) fn call<'a>(&'a self, inv: Invocation<'a>) -> BoxFuture<'a, Result<Outcome, Error>> {
+        (self.invoke)(inv)
+    }
+
     fn single_cell(&self, key: &Key) -> InstanceCell {
         self.cache
             .lock()
@@ -328,6 +333,18 @@ pub struct Invocation<'a> {
 }
 
 impl<'a> Invocation<'a> {
+    /// The invocation of the binding `ctx` describes, on `source`.
+    pub(crate) fn new(source: &'a Source, ctx: &HandleContext<'a>) -> Self {
+        Invocation {
+            source,
+            callback: ctx.callback(),
+            composer: ctx.composer(),
+            binding: ctx.binding(),
+            handler: ctx.handler(),
+            greedy: ctx.greedy(),
+        }
+    }
+
     pub fn composer(&self) -> &'a Composer {
         self.composer
     }
@@ -413,6 +430,8 @@ impl<'a> Invocation<'a> {
     }
 }
 
+type ReadFilters = Box<dyn Fn(&Instance) -> Vec<FilterSpec> + Send + Sync>;
+
 /// Everything known about a handler type. Built by the `#[handler]` macro
 /// (Go builds the equivalent `HandlerInfo` by reflecting over method signatures).
 #[must_use]
@@ -421,6 +440,8 @@ pub struct HandlerDescriptor {
     type_id: TypeId,
     bindings: Vec<Binding>,
     filters: Vec<FilterSpec>,
+    /// Reads the current filters of a handler instance's [`FilterSet`].
+    filter_set: Option<ReadFilters>,
     metadata: Vec<Arc<dyn Any + Send + Sync>>,
     /// The keys of its `implements` bindings, for [`For`](crate::constraint::For).
     implements: Arc<[Key]>,
@@ -433,6 +454,7 @@ impl HandlerDescriptor {
             type_id: TypeId::of::<T>(),
             bindings: Vec::new(),
             filters: Vec::new(),
+            filter_set: None,
             metadata: Vec::new(),
             implements: Arc::from([]),
         }
@@ -464,6 +486,19 @@ impl HandlerDescriptor {
     /// A filter applied to every `#[handles]` binding of this handler.
     pub fn filter(mut self, spec: FilterSpec) -> Self {
         self.filters.push(spec);
+        self
+    }
+
+    /// Also applies the filters `field` holds at the time of each call, after the
+    /// handler's other filters (`#[handler(filters_from = field)]`). `T` is the
+    /// handler type.
+    pub fn filters_from<T: Send + Sync + 'static>(mut self, field: fn(&T) -> &FilterSet) -> Self {
+        self.filter_set = Some(Box::new(move |instance| {
+            instance
+                .get::<T>()
+                .map(|handler| field(&handler).specs())
+                .unwrap_or_default()
+        }));
         self
     }
 
@@ -664,12 +699,14 @@ impl HandlerDescriptor {
             greedy,
         };
         let run = async move {
-            let filters = self.filters_for(binding, inv.composer, globals).await?;
+            let filters = self
+                .filters_for(binding, source, inv.composer, globals)
+                .await?;
             let ctx = inv.context();
             let outcome = Next {
                 filters: &filters,
                 ctx: &ctx,
-                terminal: Box::new(move || (binding.invoke)(inv)),
+                source,
             }
             .pipe()
             .await?;
@@ -750,15 +787,22 @@ impl HandlerDescriptor {
     async fn filters_for(
         &self,
         binding: &Binding,
+        source: &Source,
         composer: &Composer,
         globals: &[FilterSpec],
     ) -> Result<Vec<Arc<dyn crate::filter::DynFilter>>, Error> {
         let options = composer.options::<FilterOptions>().unwrap_or_default();
         let provides = binding.policy.is::<Provides>();
+        // A snapshot: changes to the set apply from the next call.
+        let set = match (&self.filter_set, source) {
+            (Some(read), Source::Instance(instance)) if !provides => read(instance),
+            _ => Vec::new(),
+        };
         let mut specs: Vec<&FilterSpec> = Vec::new();
         if !provides {
             specs.extend(globals);
             specs.extend(&self.filters);
+            specs.extend(&set);
         }
         specs.extend(&binding.filters);
         if !provides {
@@ -850,6 +894,7 @@ impl fmt::Debug for HandlerDescriptor {
             .field("type_name", &self.type_name)
             .field("bindings", &self.bindings)
             .field("filters", &self.filters)
+            .field("filter_set", &self.filter_set.is_some())
             .finish_non_exhaustive()
     }
 }

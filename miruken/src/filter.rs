@@ -1,8 +1,29 @@
+//! Filters: middleware around the bindings a callback reaches (Go's `filter.go`).
+//!
+//! [`stage`] has the orders of the built-in filters, and a [`FilterSet`] lets a handler
+//! add and remove its own filters at runtime.
+
+use std::any::TypeId;
 use std::fmt;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use crate::{Binding, BoxFuture, Callback, Composer, Error, Key, Outcome, PolicyRef};
+use crate::binding::Source;
+use crate::{Binding, BoxFuture, Callback, Composer, Error, Invocation, Key, Outcome, PolicyRef};
+
+/// The [orders](Filter::order) of the built-in filters (Go's `FilterStage` constants).
+/// Lower runs first (outermost), so order your own filters relative to these:
+/// `stage::VALIDATION + 1` runs just inside validation.
+pub mod stage {
+    /// The first stage.
+    pub const FILTER: i32 = 0;
+    /// `logs::Emit`. Routing (`api::Routes`) runs just before it.
+    pub const LOGGING: i32 = 10;
+    /// `security::Required`.
+    pub const AUTHORIZATION: i32 = 30;
+    /// [`validates::filter`](crate::validates::filter).
+    pub const VALIDATION: i32 = 50;
+}
 
 /// Middleware wrapped around a binding invocation (Go's `miruken.Filter`).
 ///
@@ -41,7 +62,8 @@ use crate::{Binding, BoxFuture, Callback, Composer, Error, Key, Outcome, PolicyR
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub trait Filter: Send + Sync + 'static {
-    /// Lower runs first (outermost). Overridden by `order = N` on the attribute.
+    /// Lower runs first (outermost); see [`stage`] for the built-in filters' orders.
+    /// Overridden by `order = N` on the attribute.
     fn order(&self) -> i32 {
         i32::MAX / 2
     }
@@ -174,14 +196,11 @@ impl<'a> HandleContext<'a> {
     }
 }
 
-type Terminal<'a> = Box<dyn FnOnce() -> BoxFuture<'a, Result<Outcome, Error>> + Send + 'a>;
-
-/// The rest of the pipeline. Consumed by [`pipe`](Next::pipe) or [`abort`](Next::abort),
-/// so the handler runs at most once.
+/// The rest of the pipeline. Every method consumes it, so the handler runs at most once.
 pub struct Next<'a> {
     pub(crate) filters: &'a [Arc<dyn DynFilter>],
     pub(crate) ctx: &'a HandleContext<'a>,
-    pub(crate) terminal: Terminal<'a>,
+    pub(crate) source: &'a Source,
 }
 
 impl<'a> Next<'a> {
@@ -193,17 +212,80 @@ impl<'a> Next<'a> {
                 Next {
                     filters: rest,
                     ctx: self.ctx,
-                    terminal: self.terminal,
+                    source: self.source,
                 },
             ),
-            None => (self.terminal)(),
+            None => self
+                .ctx
+                .binding
+                .call(Invocation::new(self.source, self.ctx)),
         }
+    }
+
+    /// Continue with `composer` in place of the current one (Go's `PipeComposer`): the
+    /// remaining filters see it as [`HandleContext::composer`], and the handler method's
+    /// dependencies and effects resolve through it. Filters already chosen for the call
+    /// don't change.
+    ///
+    /// Derive it from [`ctx.composer()`](HandleContext::composer) to keep the call's
+    /// context. Go's `Pipe(values...)` is `pipe_with(ctx.composer().with(value))`:
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use miruken::{block_on, handles, Error, Filter, FilterSpec, HandleContext, Next, Outcome, Setup};
+    ///
+    /// struct Tenant(&'static str);
+    ///
+    /// struct WithTenant;
+    ///
+    /// impl Filter for WithTenant {
+    ///     async fn next(&self, ctx: &HandleContext<'_>, next: Next<'_>) -> Result<Outcome, Error> {
+    ///         next.pipe_with(ctx.composer().with(Tenant("acme"))).await
+    ///     }
+    /// }
+    ///
+    /// struct WhoAmI;
+    ///
+    /// #[handles]
+    /// #[filter(instance = WithTenant)]
+    /// fn who_am_i(_cmd: &WhoAmI, tenant: Arc<Tenant>) -> &'static str {
+    ///     tenant.0
+    /// }
+    ///
+    /// let ctx = Setup::new().handler::<who_am_i>().build();
+    /// let reply: &str = block_on(ctx.request(&WhoAmI))?;
+    /// assert_eq!(reply, "acme");
+    /// # Ok::<(), Error>(())
+    /// ```
+    pub fn pipe_with(self, composer: Composer) -> BoxFuture<'a, Result<Outcome, Error>> {
+        Box::pin(async move {
+            let ctx = HandleContext {
+                callback: self.ctx.callback,
+                binding: self.ctx.binding,
+                handler: self.ctx.handler,
+                composer: &composer,
+                greedy: self.ctx.greedy,
+            };
+            Next {
+                filters: self.filters,
+                ctx: &ctx,
+                source: self.source,
+            }
+            .pipe()
+            .await
+        })
     }
 
     /// Short-circuit: the binding is treated as not handled.
     #[allow(clippy::unnecessary_wraps)]
     pub fn abort(self) -> Result<Outcome, Error> {
         Ok(Outcome::NotHandled)
+    }
+
+    /// Short-circuit: the call fails with `error`. Wrap a foreign error with
+    /// [`Error::failed`].
+    pub fn fail(self, error: Error) -> Result<Outcome, Error> {
+        Err(error)
     }
 }
 
@@ -221,7 +303,8 @@ fn resolve_filter<F: Filter>(
 
 #[derive(Clone)]
 enum FilterSource {
-    Resolve(ResolveFilter),
+    /// A filter type and how to resolve it.
+    Resolve(TypeId, ResolveFilter),
     Instance(Arc<dyn DynFilter>),
 }
 
@@ -240,7 +323,7 @@ impl FilterSpec {
     pub fn of<F: Filter>() -> Self {
         FilterSpec {
             name: std::any::type_name::<F>(),
-            source: FilterSource::Resolve(resolve_filter::<F>),
+            source: FilterSource::Resolve(TypeId::of::<F>(), resolve_filter::<F>),
             required: false,
             order: None,
         }
@@ -275,17 +358,140 @@ impl FilterSpec {
         self.required
     }
 
+    /// Whether both specs declare the same filter: the same type resolved through the
+    /// composer, or the same instance (clones of one [`FilterSpec::instance`] share
+    /// it). `required` and `order` don't count.
+    pub fn is_same(&self, other: &FilterSpec) -> bool {
+        match (&self.source, &other.source) {
+            (FilterSource::Resolve(a, _), FilterSource::Resolve(b, _)) => a == b,
+            // Compares addresses only: vtables of one type may differ.
+            (FilterSource::Instance(a), FilterSource::Instance(b)) => {
+                std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) async fn create(
         &self,
         composer: &Composer,
     ) -> Result<(i32, Arc<dyn DynFilter>), Error> {
         let filter = match &self.source {
             FilterSource::Instance(f) => f.clone(),
-            FilterSource::Resolve(resolve) => resolve(composer)
+            FilterSource::Resolve(_, resolve) => resolve(composer)
                 .await?
                 .ok_or_else(|| Error::unresolved(self.name, "filter is not provided"))?,
         };
         Ok((self.order.unwrap_or_else(|| filter.dyn_order()), filter))
+    }
+}
+
+/// Filters a handler adds and removes at runtime (Go's `FilteredScope`).
+///
+/// A handler keeps one in a field and names it with `#[handler(filters_from = field)]`.
+/// Each call then runs the filters the set holds when the call reaches the handler, on
+/// every binding of that instance except its providers, as handler-level filters do.
+/// Cloning shares the set, so a clone kept elsewhere controls the handler's filters.
+///
+/// The set belongs to the handler instance: make the handler `single` (or register it
+/// with [`Setup::instance`](crate::Setup::instance)) for changes to last beyond one
+/// resolution.
+///
+/// ```
+/// use miruken::{block_on, handler, Error, Filter, FilterSet, FilterSpec, HandleContext, Next, Outcome, Setup};
+///
+/// struct Closed;
+///
+/// impl Filter for Closed {
+///     async fn next(&self, _ctx: &HandleContext<'_>, next: Next<'_>) -> Result<Outcome, Error> {
+///         next.fail(Error::Invalid("closed".into()))
+///     }
+/// }
+///
+/// struct Visit;
+///
+/// struct Shop {
+///     filters: FilterSet,
+/// }
+///
+/// #[handler(no_constructor, filters_from = filters)]
+/// impl Shop {
+///     #[handles]
+///     fn visit(&self, _visit: &Visit) {}
+/// }
+///
+/// let filters = FilterSet::new();
+/// let ctx = Setup::new().instance(Shop { filters: filters.clone() }).build();
+/// assert!(block_on(ctx.command(&Visit)).is_ok());
+///
+/// let closed = FilterSpec::instance(Closed);
+/// filters.add(closed.clone());
+/// assert!(block_on(ctx.command(&Visit)).is_err());
+///
+/// filters.remove(&closed);
+/// assert!(block_on(ctx.command(&Visit)).is_ok());
+/// ```
+#[derive(Clone, Default)]
+pub struct FilterSet(Arc<RwLock<Vec<FilterSpec>>>);
+
+impl FilterSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn read(&self) -> RwLockReadGuard<'_, Vec<FilterSpec>> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, Vec<FilterSpec>> {
+        self.0.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Adds a filter. Returns `false`, changing nothing, if the set already has
+    /// [the same one](FilterSpec::is_same).
+    pub fn add(&self, spec: FilterSpec) -> bool {
+        let mut specs = self.write();
+        if specs.iter().any(|s| s.is_same(&spec)) {
+            return false;
+        }
+        specs.push(spec);
+        true
+    }
+
+    /// Removes [the same filter](FilterSpec::is_same) as `spec`. Returns whether the
+    /// set had it. Keep a clone of an instance's spec to remove it.
+    pub fn remove(&self, spec: &FilterSpec) -> bool {
+        let mut specs = self.write();
+        let before = specs.len();
+        specs.retain(|s| !s.is_same(spec));
+        specs.len() < before
+    }
+
+    /// Removes every filter.
+    pub fn clear(&self) {
+        self.write().clear();
+    }
+
+    /// The filters now in the set, in the order they were added.
+    pub fn specs(&self) -> Vec<FilterSpec> {
+        self.read().clone()
+    }
+}
+
+impl FromIterator<FilterSpec> for FilterSet {
+    /// Collects the filters, skipping repeated ones like [`FilterSet::add`].
+    fn from_iter<I: IntoIterator<Item = FilterSpec>>(specs: I) -> Self {
+        let set = FilterSet::new();
+        for spec in specs {
+            set.add(spec);
+        }
+        set
+    }
+}
+
+impl fmt::Debug for FilterSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("FilterSet").field(&*self.read()).finish()
     }
 }
 

@@ -13,7 +13,7 @@ use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{
     parenthesized, Attribute, Expr, FnArg, GenericArgument, Ident, ImplItem, ImplItemFn, ItemFn,
-    ItemImpl, LitStr, PathArguments, ReturnType, Token, Type,
+    ItemImpl, LitStr, Member, PathArguments, ReturnType, Token, Type,
 };
 
 /// Turns an annotated `impl` block into a miruken handler.
@@ -77,6 +77,8 @@ struct HandlerOpts {
     disposable: Option<Span>,
     contextual: Option<Span>,
     filters: Vec<FilterArg>,
+    /// `filters_from = field`: the handler's `FilterSet` field.
+    filters_from: Option<Member>,
     /// `meta(expr)` (repeatable): metadata on every binding.
     meta: Vec<Expr>,
 }
@@ -98,6 +100,15 @@ impl HandlerOpts {
                 HandlerOpt::Contextual(span) => opts.contextual = Some(span),
                 HandlerOpt::Implements(tys) => opts.implements.extend(tys),
                 HandlerOpt::Filter(f) => opts.filters.push(*f),
+                HandlerOpt::FiltersFrom(field) => {
+                    if opts.filters_from.is_some() {
+                        return Err(syn::Error::new(
+                            field.span(),
+                            "`filters_from` given twice; a handler has one `FilterSet` field",
+                        ));
+                    }
+                    opts.filters_from = Some(field)
+                }
                 HandlerOpt::Meta(m) => opts.meta.push(*m),
             }
         }
@@ -136,6 +147,7 @@ enum HandlerOpt {
     Contextual(Span),
     Implements(Vec<Type>),
     Filter(Box<FilterArg>),
+    FiltersFrom(Member),
     Meta(Box<Expr>),
 }
 
@@ -169,6 +181,10 @@ impl Parse for HandlerOpt {
                 parenthesized!(content in input);
                 Ok(HandlerOpt::Filter(Box::new(content.parse()?)))
             }
+            "filters_from" => {
+                input.parse::<Token![=]>()?;
+                Ok(HandlerOpt::FiltersFrom(input.parse()?))
+            }
             "meta" => {
                 let content;
                 parenthesized!(content in input);
@@ -176,7 +192,7 @@ impl Parse for HandlerOpt {
             }
             _ => Err(syn::Error::new(
                 ident.span(),
-                "expected `single`, `scoped`, `rooted`, `lifestyle = ..`, `no_constructor`, `disposable`, `contextual`, `implements(..)`, `filter(..)` or `meta(..)`",
+                "expected `single`, `scoped`, `rooted`, `lifestyle = ..`, `no_constructor`, `disposable`, `contextual`, `implements(..)`, `filter(..)`, `filters_from = ..` or `meta(..)`",
             )),
         }
     }
@@ -1887,6 +1903,10 @@ fn expand(
         quote!(.filter(#spec))
     });
 
+    let filters_from = opts.filters_from.as_ref().map(
+        |field| quote_spanned!(field.span()=> .filters_from::<Self>(|__handler| &__handler.#field)),
+    );
+
     let meta = opts
         .meta
         .iter()
@@ -1897,6 +1917,7 @@ fn expand(
             fn describe() -> ::miruken::HandlerDescriptor {
                 ::miruken::HandlerDescriptor::new::<Self>()
                     #(#filters)*
+                    #filters_from
                     #(#meta)*
                     #(.binding(#bindings))*
             }

@@ -23,7 +23,7 @@ impl Policy for Authorizes {
 /// Where the [`Required`] filter runs: outside validation
 /// ([`validates::FILTER_ORDER`](crate::validates::FILTER_ORDER)), so unauthorized
 /// commands are rejected before they are validated, and inside logging.
-pub const FILTER_ORDER: i32 = 750;
+pub const FILTER_ORDER: i32 = crate::filter::stage::AUTHORIZATION;
 
 /// Controls [`Composer::authorize_with`] (Go's `authorizes.Options`). Add it as
 /// [`Options`](crate::Options) (`ctx.with_options(AuthorizeOptions { require_policy:

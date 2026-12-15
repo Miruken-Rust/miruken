@@ -19,7 +19,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | Go | Rust | Status | Notes | Source |
 |---|---|---|---|---|
 | `Handler` interface, `ToHandler` | `Handler` trait (raw), `#[handler]` types (`Describe`) | ✅ | | [`composer.rs`](miruken/src/composer.rs#L52)<br>[`binding.rs`](miruken/src/binding.rs#L571) |
-| `HandleContext` (a handler sees the callback, greedy, composer) | `&HandleContext<'_>` parameter (`callback()`, `key()`, `policy()`, `greedy()`, `binding()`, `handler()`, `composer()`), the same type filters get | ✅ | Accessor methods instead of public fields. The http router reads `greedy()` from it. | [`filter.rs`](miruken/src/filter.rs#L112)<br>[`binding.rs`](miruken/src/binding.rs#L256)<br>[`macros`](miruken-macros/src/lib.rs#L855) |
+| `HandleContext` (a handler sees the callback, greedy, composer) | `&HandleContext<'_>` parameter (`callback()`, `key()`, `policy()`, `greedy()`, `binding()`, `handler()`, `composer()`), the same type filters get | ✅ | Accessor methods instead of public fields. The http router reads `greedy()` from it. | [`filter.rs`](miruken/src/filter.rs#L134)<br>[`binding.rs`](miruken/src/binding.rs#L256)<br>[`macros`](miruken-macros/src/lib.rs#L855) |
 | `NotHandledError`, `RejectedError`, `CanceledError` | `Error::NotHandled`, `Error::Unresolved`, `Error::ContextEnded`, .. (one `Error` enum) | ✅ | errors are values of one enum, not separate types | [`error.rs`](miruken/src/error.rs#L8) |
 | `HandleResult` (`Handled`, `NotHandled`, `Stop`, `And`/`Or`/`Then`/`Otherwise` combinators) | `HandleResult` (`HANDLED`, `HANDLED_AND_STOP`, `NOT_HANDLED`, `NOT_HANDLED_AND_STOP`, `or`/`and`/`then`/`otherwise`..), `Outcome::Stop`, `Error::Multiple` | ✅ | Constants instead of package variables, closures for `HandleResultBlock`. Every dispatch loop stops on `is_stop() \|\| (is_handled() && !greedy)`. | [`error.rs`](miruken/src/error.rs#L224)<br>[`callback.rs`](miruken/src/callback.rs#L9) |
 | `Policy`, `PolicyDispatch`, `DispatchPolicy` | `Policy` trait, `#[policy(..)]`, `PolicyRef` | ✅ | | [`policy.rs`](miruken/src/policy.rs#L53)<br>[`macros`](miruken-macros/src/lib.rs#L573) |
@@ -69,7 +69,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | `Binding.Metadata()` (struct tags on a binding) | `#[meta(expr)]` on a method, `#[handler(meta(expr))]`; `Binding::metadata::<M>()`, `metadata_all::<M>()` | ✅ | Handler metadata follows each binding's own. | [`binding.rs`](miruken/src/binding.rs#L154)<br>[`binding.rs`](miruken/src/binding.rs#L340) |
 | `*promise.Promise[T]` dependency | `Lazy<T>` | ✅ | resolved on demand, not a promise | [`dependency.rs`](miruken/src/dependency.rs#L151) |
 | `miruken.Handler` / `*context.Context` dependency | `Composer` / `Context` | ✅ | | [`composer.rs`](miruken/src/composer.rs#L107)<br>[`context.rs`](miruken/src/context.rs#L186) |
-| `CallbackArg` (the callback as an argument) | `&HandleContext` (`callback()`), `&T` attachment, `key: &Key` | ✅ | | [`filter.rs`](miruken/src/filter.rs#L112) |
+| `CallbackArg` (the callback as an argument) | `&HandleContext` (`callback()`), `&T` attachment, `key: &Key` | ✅ | | [`filter.rs`](miruken/src/filter.rs#L134) |
 | `args.FromOptions` | `FromOptions<T>` parameter, `Option<FromOptions<T>>` when optional | ✅ | Unresolved (the binding doesn't apply) when no layer has a `T`. | [`options.rs`](miruken/src/options.rs#L100) |
 | `UnresolvedArgError` | `Error::Unresolved { dependency, reason }` | ✅ | | [`error.rs`](miruken/src/error.rs#L13) |
 | `Async` binding flag | `async fn` | ➖ | | — |
@@ -95,14 +95,15 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 
 | Go | Rust | Status | Notes | Source |
 |---|---|---|---|---|
-| `Filter`, `FilterProvider`, `Next` | `Filter`, `FilterSpec`, `Next::pipe` | ✅ | | [`filter.rs`](miruken/src/filter.rs#L43)<br>[`filter.rs`](miruken/src/filter.rs#L154)<br>[`filter.rs`](miruken/src/filter.rs#L104) |
+| `Filter`, `FilterProvider`, `Next` | `Filter`, `FilterSpec`, `Next::pipe` | ✅ | | [`filter.rs`](miruken/src/filter.rs#L64)<br>[`filter.rs`](miruken/src/filter.rs#L314)<br>[`filter.rs`](miruken/src/filter.rs#L200) |
 | Handler, method and global filters; `Order`; `Required` | `#[handler(filters(..))]`, method `filters(..)`, `Setup::filter`, ordering, `required` | ✅ | | [`filter.rs`](miruken/src/filter.rs)<br>[`setup.rs`](miruken/src/setup.rs#L70) |
 | `SkipFilters` | `skip_filters` | ✅ | | [`filter.rs`](miruken/src/filter.rs) |
-| `ProvideFilters` / `UseFilters` applied per call through `BuildUp` | `ctx.use_filters([spec, ..])` | ✅ | Added to every binding a call reaches, except `Provides`, which never runs filters. | [`filter.rs`](miruken/src/filter.rs#L252) |
-| `FilteredScope`: `AddFilters` / `RemoveFilters` / `RemoveAllFilters` | none | ❌ | Filter scopes are F1. | — |
-| `Pipe`, `PipeAwait`, `PipeComposer` (run any function through a filter pipeline) | none | ❌ | Filters only run around handler bindings. | — |
-| `Abort`, `Fail` helpers | return `Err(..)` / an `Outcome` from the filter | ✅ | | [`filter.rs`](miruken/src/filter.rs) |
-| `FilterOptions`, `DisableFilters`, `EnableFilters` | `FilterOptions` (an `Options` type), `ctx.skip_filters()`, `ctx.enable_filters()` | ✅ | An explicit setting overrides the binding's `skip_filters`, as in Go's `orderFilters`. | [`filter.rs`](miruken/src/filter.rs#L220)<br>[`binding.rs`](miruken/src/binding.rs#L541) |
+| `ProvideFilters` / `UseFilters` applied per call through `BuildUp` | `ctx.use_filters([spec, ..])` | ✅ | Added to every binding a call reaches, except `Provides`, which never runs filters. | [`filter.rs`](miruken/src/filter.rs#L535) |
+| `FilterStage`, `FilterStageLogging`, `FilterStageAuthorization`, `FilterStageValidation` | `filter::stage::{FILTER, LOGGING, AUTHORIZATION, VALIDATION}` | ✅ | Same values, used by the built-in filters. | [`filter.rs`](miruken/src/filter.rs#L17) |
+| `FilteredScope`: `AddFilters` / `RemoveFilters` / `RemoveAllFilters` | `FilterSet` (`add`, `remove`, `clear`) in a handler field, `#[handler(filters_from = field)]` | ✅ | Per handler instance rather than per binding: bindings are immutable. | [`filter.rs`](miruken/src/filter.rs#L435) |
+| `Next.Pipe(values..)`, `PipeAwait`, `PipeComposer` | `next.pipe()`, `next.pipe_with(composer)` | ✅ | Values are passed with `ctx.composer().with(v)`; `Next.Handle` is a call on the composer. | [`filter.rs`](miruken/src/filter.rs#L260) |
+| `Abort`, `Fail` helpers | `next.abort()`, `next.fail(error)` | ✅ | `abort` means not handled rather than a `RejectedError`. | [`filter.rs`](miruken/src/filter.rs#L281) |
+| `FilterOptions`, `DisableFilters`, `EnableFilters` | `FilterOptions` (an `Options` type), `ctx.skip_filters()`, `ctx.enable_filters()` | ✅ | An explicit setting overrides the binding's `skip_filters`, as in Go's `orderFilters`. | [`filter.rs`](miruken/src/filter.rs#L503)<br>[`binding.rs`](miruken/src/binding.rs#L541) |
 
 ## 6. Builders, options, semantics (`build.go`, `options.go`, `semantics.go`, `provider.go`)
 
@@ -295,7 +296,7 @@ port**), written as idiomatic Rust. Once a task lands, update its rows here.
 | Graph traversal, axes, `HandleAxis`, `Axis(..)` | X3, X4 |
 | `Contextual`, deterministic disposal (`Disposable`) | X5, X6 (done) |
 | Rooted and `Lazy` captive checks; custom lifestyles, `ErrScopeInactiveContext` | Y1, Y2 |
-| Filter stages, `FilteredScope` (`AddFilters`/`RemoveFilters`), `PipeComposer`, `Abort`/`Fail` | F1 |
+| Filter stages, `FilteredScope` (`AddFilters`/`RemoveFilters`), `PipeComposer`, `Abort`/`Fail` | F1 (done) |
 | `effect.Async`/`Group`/`Ensure`; batch completion results, `RouteReply` | E1, E2 |
 | Fallible features, `FeatureFunc`, `FeatureSet`, `DependsOn`, `Tag`, `AfterInstall`, `Bootstrap`, `ExcludeSpecs`, observers | U1, U2, U3, U4 |
 | Keyed stash, `Timespan` | N1, N2 |

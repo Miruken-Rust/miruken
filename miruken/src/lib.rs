@@ -135,9 +135,10 @@
 //!
 //! # Attribute reference
 //!
-//! On the impl block — `#[handler(single | scoped | rooted, no_constructor, disposable, contextual, implements(dyn Trait, ..), filter(F, ..))]`
+//! On the impl block — `#[handler(single | scoped | rooted, no_constructor, disposable, contextual, implements(dyn Trait, ..), filter(F, ..), filters_from = field)]`
 //! (`disposable`: [`Disposable`] scoped instances are disposed when their context ends;
-//! `contextual`: [`Contextual`] scoped instances are bound to their context)
+//! `contextual`: [`Contextual`] scoped instances are bound to their context;
+//! `filters_from`: a [`FilterSet`] field whose filters can change at runtime)
 //!
 //! On methods:
 //! Any of these methods may be `async fn`.
@@ -206,7 +207,7 @@ mod contextual;
 mod dependency;
 mod effect;
 mod error;
-mod filter;
+pub mod filter;
 mod graph;
 mod instance;
 mod key;
@@ -234,7 +235,7 @@ pub use contextual::{Contextual, ContextualBase, ContextualObserver};
 pub use dependency::{DepSpec, Dependency, Lazy, Resolver};
 pub use effect::{Cascade, Effect, EffectList, Effects};
 pub use error::{Error, HandleResult};
-pub use filter::{Filter, FilterOptions, FilterSpec, HandleContext, Next};
+pub use filter::{Filter, FilterOptions, FilterSet, FilterSpec, HandleContext, Next};
 pub use graph::{Traversing, TraversingAxis};
 pub use instance::Instance;
 pub use key::Key;
@@ -261,6 +262,7 @@ const _: () = {
     assert_send_sync::<Key>();
     assert_send_sync::<Binding>();
     assert_send_sync::<HandlerDescriptor>();
+    assert_send_sync::<FilterSet>();
     assert_send_sync::<FilterSpec>();
     assert_send_sync::<api::Message>();
 };

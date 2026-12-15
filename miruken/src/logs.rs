@@ -38,7 +38,7 @@ use crate::{Error, Filter, FilterSpec, HandleContext, Handles, Next, Outcome, Se
 /// Where [`Emit`] runs in the pipeline: outside validation
 /// ([`validates::FILTER_ORDER`](crate::validates::FILTER_ORDER)), so rejected
 /// commands are logged as failures.
-pub const FILTER_ORDER: i32 = 500;
+pub const FILTER_ORDER: i32 = crate::filter::stage::LOGGING;
 
 /// The span name of a handled callback.
 pub const SPAN_NAME: &str = "miruken.handle";
