@@ -205,6 +205,73 @@ async fn concurrent_requests_overlap() {
     assert!(elapsed < Duration::from_millis(280), "took {elapsed:?}");
 }
 
+// --- overlapping effects and cascades ---------------------------------------------------
+
+mod overlap {
+    use super::*;
+    use miruken::{handles, Cascade, Effect, Effects, HandleContext};
+    use tokio::sync::Barrier;
+    use tokio::time::timeout;
+
+    /// Finishes only while another `Meet` of the same barrier is running.
+    struct Meet(Arc<Barrier>);
+
+    impl Effect for Meet {
+        async fn apply(&self, _ctx: &HandleContext<'_>) -> Result<(), Error> {
+            self.0.wait().await;
+            Ok(())
+        }
+    }
+
+    #[handles]
+    async fn meet(cmd: &Meet) {
+        cmd.0.wait().await;
+    }
+
+    struct RunEffects(Arc<Barrier>);
+
+    #[handles]
+    fn run_effects(cmd: &RunEffects) -> Effects {
+        Effects::none()
+            .effect(Meet(cmd.0.clone()))
+            .effect(Meet(cmd.0.clone()))
+    }
+
+    struct RunCascade(Arc<Barrier>);
+
+    #[handles]
+    fn run_cascade(cmd: &RunCascade) -> Effects {
+        Effects::none().effect(
+            Cascade::new()
+                .command(Meet(cmd.0.clone()))
+                .command(Meet(cmd.0.clone())),
+        )
+    }
+
+    #[tokio::test]
+    async fn effects_overlap() {
+        let ctx = Setup::new().handler::<run_effects>().build();
+        let cmd = RunEffects(Arc::new(Barrier::new(2)));
+        timeout(Duration::from_secs(10), ctx.command(&cmd))
+            .await
+            .expect("the effects should overlap")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cascaded_commands_overlap() {
+        let ctx = Setup::new()
+            .handler::<run_cascade>()
+            .handler::<meet>()
+            .build();
+        let cmd = RunCascade(Arc::new(Barrier::new(2)));
+        timeout(Duration::from_secs(10), ctx.command(&cmd))
+            .await
+            .expect("the commands should overlap")
+            .unwrap();
+    }
+}
+
 // --- async effects on `rt::TokioSpawn` -----------------------------------------------
 
 #[cfg(feature = "tokio")]

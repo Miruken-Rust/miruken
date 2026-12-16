@@ -10,15 +10,17 @@ use std::future::Future;
 use std::sync::Arc;
 
 use crate::layer::Layer;
-use crate::rt::Spawn;
+use crate::rt::{overlap, Spawn};
 use crate::{BoxFuture, Composer, Constraint, Error, HandleContext};
 
 /// An action performed after a handler method succeeds (Go's `miruken.Effect`):
 /// usually I/O such as saving, sending or publishing. Return effects with
 /// [`Effects`].
 ///
-/// Effects run in order, after the method returned a handled result, with the same
-/// [`HandleContext`] filters see. A failing effect fails the callback.
+/// Effects run after the method returned a handled result, with the same
+/// [`HandleContext`] filters see. They start in order, and one that waits lets the next
+/// one start, so effects that wait overlap. A failing effect fails the callback. If it
+/// fails without waiting, the effects after it don't start; those already started finish.
 ///
 /// ```
 /// use std::sync::{Mutex, PoisonError};
@@ -148,13 +150,13 @@ impl<T> Effects<T> {
         self.effect(Cascade::new().publish(event))
     }
 
-    /// Cascades several commands of one type, in order.
+    /// Cascades several commands of one type. They start in order; those that wait overlap.
     pub fn commands<C: Any + Send + Sync>(self, commands: impl IntoIterator<Item = C>) -> Self {
         self.effect(Cascade::new().commands(commands))
     }
 
-    /// Adds effects that run at the same time, as one [`Group`]. [`ensure`] effects of
-    /// different types.
+    /// Adds effects that all start, even if one fails, as one [`Group`]. [`ensure`]
+    /// effects of different types.
     pub fn group<E: Effect>(self, effects: impl IntoIterator<Item = E>) -> Self {
         self.effect(effects.into_iter().fold(Group::new(), Group::effect))
     }
@@ -186,19 +188,20 @@ impl Default for Effects<()> {
     }
 }
 
-/// Applies `effects` in order; failures become hard errors so a cascade that is not
-/// handled fails the callback instead of making its handler look unmatched.
+/// Applies `effects`, overlapping those that wait (see [`overlap`]), and fails with the
+/// first failure in order. Failures become hard errors so a cascade that is not handled
+/// fails the callback instead of making its handler look unmatched.
 pub(crate) async fn apply(ctx: &HandleContext<'_>, effects: &EffectList) -> Result<(), Error> {
-    for effect in &effects.0 {
-        effect.dyn_apply(ctx).await.map_err(|e| {
-            if e.is_soft() {
-                Error::Failed(Arc::new(e))
-            } else {
-                e
-            }
-        })?;
-    }
-    Ok(())
+    let mut effects = effects.0.iter();
+    let next = || effects.next().map(|effect| effect.dyn_apply(ctx));
+    let results = overlap(next, Result::is_err).await;
+    results.into_iter().collect::<Result<(), _>>().map_err(|e| {
+        if e.is_soft() {
+            Error::Failed(Arc::new(e))
+        } else {
+            e
+        }
+    })
 }
 
 trait Cascaded: Send + Sync {
@@ -241,6 +244,9 @@ impl<C: Any + Send + Sync> Cascaded for Event<C> {
 /// `miruken.Cascade` / `cascade.Handle`, and `cascade.Publish`), through the composer that
 /// handled the original callback, or through the one given to
 /// [`with_handler`](Self::with_handler).
+///
+/// Messages are sent in order. One whose handler waits lets the next be sent, so they
+/// overlap as effects do; one that fails without waiting keeps the rest from being sent.
 #[derive(Default)]
 #[must_use]
 pub struct Cascade {
@@ -340,10 +346,10 @@ impl Effect for Cascade {
             .fold(composer.clone(), |composer, constraint| {
                 composer.with_layer(Layer::Constraint(constraint.clone()))
             });
-        for message in &self.messages {
-            message.send(&composer, self.greedy).await?;
-        }
-        Ok(())
+        let mut messages = self.messages.iter();
+        let next = || messages.next().map(|m| m.send(&composer, self.greedy));
+        let results = overlap(next, Result::is_err).await;
+        results.into_iter().collect()
     }
 }
 
@@ -362,7 +368,9 @@ impl fmt::Debug for Cascade {
 /// concurrently on the current task; the group finishes when all of them have, and then
 /// fails with the first failure in the order they were added.
 ///
-/// Effects added to [`Effects`] directly run one after the other instead.
+/// Effects added to [`Effects`] directly overlap too, but one that fails without waiting
+/// keeps those after it from starting. A group always starts, and finishes, all of its
+/// effects.
 ///
 /// ```
 /// use miruken::effect::Group;

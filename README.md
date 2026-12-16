@@ -134,7 +134,7 @@ miruken-rs/
 │   │   ├── options.rs      Options, Composer::with_options/options/options_into, FromOptions
 │   │   ├── error.rs        Error, HandleResult
 │   │   ├── timespan.rs     Timespan: a Duration as [d.]hh:mm:ss.ffffff
-│   │   └── rt.rs           re-exports of futures' BoxFuture/block_on; the single/scoped/rooted instance cell
+│   │   └── rt.rs           re-exports of futures' BoxFuture/block_on; Spawn; overlap; the single/scoped/rooted instance cell
 │   └── tests/              one file per feature area (see "Tests")
 ├── miruken-macros/         the #[handler] proc-macro (syn 2 / quote)
 └── miruken-http/           Go's api/http: http transport on axum and reqwest
@@ -897,8 +897,14 @@ fn reserve(&self, cmd: &ReserveSeats) -> Effects<Reservation> {
 }
 ```
 
-- Effects run in order, inside any filters, after the method returns a *handled* result. They're skipped
-  for `None`, errors and not-handled results.
+- Effects run inside any filters, after the method returns a *handled* result. They're skipped for `None`, errors
+  and not-handled results.
+- **Order and overlap**, as in Go: effects start in order. One that finishes without waiting does so before the next
+  starts; one that waits (on I/O, say) lets the next start, so effects that wait overlap. The callback waits for all
+  of them. The messages of one cascade follow the same rule. If one effect needs another's outcome, make them one
+  effect.
+- If an effect fails without waiting, the ones after it don't start. Those already started finish, and then the
+  callback fails with the first failure in order.
 - An `Effect` receives the same `HandleContext` filters see, so it can resolve services.
 - A failing effect fails the callback. A cascaded **command** that nothing handles is a **hard** error, so the
   original handler doesn't look unmatched. A published event that nothing handles is fine, as with `ctx.publish`.
@@ -912,9 +918,10 @@ fn reserve(&self, cmd: &ReserveSeats) -> Effects<Reservation> {
 - `Cascade::with_constraint(Named::new("express"))` (Go's `Cascade.WithConstraints`) sends the cascade's commands and
   events only to bindings that satisfy the constraint. Call it again to require several. It adds to the constraints of
   a composer given to `with_handler`, and doesn't reach the handlers' own nested calls.
-- **At the same time** (Go's `effect.Group`): `.effect(Group::new().effect(a).effect(b))`, or `.group([..])`
-  for a collection, runs effects concurrently as one. The group waits for all of them, then fails with the
-  first failure. `effect::ensure(e)` erases an effect's type, so a collection can mix them.
+- **As one** (Go's `effect.Group`): `.effect(Group::new().effect(a).effect(b))`, or `.group([..])` for a
+  collection. Unlike effects added one by one, a group starts all of its effects even if one fails at once. It waits
+  for all of them, then fails with the first failure. `effect::ensure(e)` erases an effect's type, so a collection
+  can mix them.
 - **In the background** (Go's `effect.Async`): `.effect(Async::new(SendEmail { .. }).on_error(|e| ..))` lets
   the call finish without waiting. It needs an `rt::Spawn` service: `Setup::install(rt::TokioSpawn)` (`tokio`
   feature), or your own `#[provides]` returning `Arc<dyn Spawn>`; without one the call fails with
@@ -1771,8 +1778,8 @@ ctx.shutdown().await?;
 
 ## Known limitations
 
-- Two concurrent tasks each building a `single` that depends on the other can deadlock. Cycle detection
-  only covers one resolution chain. The sync version had the same problem with threads.
+- Two concurrent tasks, or two overlapping effects, each building a `single` that depends on the other can deadlock.
+  Cycle detection only covers one resolution chain. The sync version had the same problem with threads.
 - A scoped instance that holds its own `Context`, and a `Contextual` object with a context (they hold
   each other), keep the context alive until it is ended (or the context cleared). Ending breaks the cycle.
 - Transient open providers registered by type may be constructed just to answer "not mine". Register them
@@ -1855,7 +1862,7 @@ ctx.shutdown().await?;
 | `tests/maps.rs` (19) | port of Go's maps test: `It` (Out, Into in place, IntoPtr as a returned value replacing the target, Open with an `Instance` result, ToMap, FromMap, Format with `to`/`from` and `map_into` under a `Format` constraint, All, Invalid as invalid formats), `Format` (StartsWith, EndsWith, Pattern with the `regex` feature); direction, formats vs plain maps, params, `*` on bindings and calls, parsing, `map_into` with nothing to map, `Format::to` panicking |
 | `tests/request_all.rs` (6) | `request_all`: every response in order (several per handler, commands adding nothing), nothing handling, only commands (empty), a wrong response type, a failure (Go's `ExecuteAll` error case); `PolicyCall::request_all` for a custom policy and `Maps`, wrong variance |
 | `tests/creates.rs` (9) | port of Go's creates test (Invariant, Key, InferKey, MultipleKeys, MultipleKeyCallbacks); a keyed binding answering only its key, repeated keys on `#[provides]`, `Scheduler`'s api types (Go's `Scheduler.New`), a type that creates itself (Go's Infer and Returns Promise) |
-| `tests/effects.rs` (32) | ports of Go's cascade test (reservations, also through `send` and `post`) and effect test (single, multiple, errors); groups (concurrent, first failure after all finish), `ensure` mixing types; `Async` (runs after the call, what it sees of it, `on_error`, services, no spawner); publish (with no handler, a failing one, next to commands, through another composer), custom effects, skipping, failures, provider cascades, `Cascade::with_handler`, `Cascade::with_constraint` (commands, greedy, events, no match, several, with `with_handler`, not in nested calls), a publish going on after an unhandled cascade |
+| `tests/effects.rs` (35) | ports of Go's cascade test (reservations, also through `send` and `post`) and effect test (single, multiple, errors); effects that don't wait run in order and a failure stops the next, started effects finish after a failure, a failed message stops its cascade; groups (concurrent, first failure after all finish), `ensure` mixing types; `Async` (runs after the call, what it sees of it, `on_error`, services, no spawner); publish (with no handler, a failing one, next to commands, through another composer), custom effects, skipping, failures, provider cascades, `Cascade::with_handler`, `Cascade::with_constraint` (commands, greedy, events, no match, several, with `with_handler`, not in nested calls), a publish going on after an unhandled cascade |
 | `tests/batch.rs` (17) | port of Go's batch test, completion results (order, tags, none when the batch fails), deferred results, failures, no batch after completion, await-inside guard, `no_batch`, batch tags, batchers that are also handlers |
 | `tests/validates.rs` (20) | port of Go's validates test: `Outcome` paths and formatting, groups, the filter, output validation, the outcome set on the source, self-validating types (`validate_me`, an open validator on `&dyn ValidateMe`) |
 | `tests/validates_validator.rs` (7) | `validator` adapter (feature): field, nested and list paths, message/code, alongside `#[validates]`, a failure stops later validators, other types ignored, the filter; Go's `play` users, with attributes and with a hand-written `Validate` |
@@ -1863,7 +1870,7 @@ ctx.shutdown().await?;
 | `tests/api.rs` (31) | port of Go's api tests: post/send/publish (panics, publish to all), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access; not created implicitly; the same by key, injected with `#[key]`), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes and their `RouteReply`s) |
 | `tests/json.rs` (36) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding, untyped arrays into `Vec<Instance>`), the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes), nested `json::Any`/`Poly<T>` fields (exact round trips, `$type`/`$values`, unknown ids, unregistered types, wrong ids, inside a message payload, outside the codec) and `Poly<dyn Trait>` fields (round trip with trait calls, a type without the cast, an unregistered concrete type); type ids from `#[creates]` `JsonType`s (several keys, `*id`, `[]id`, `$type`, nested, in messages, ids nothing creates); Go's primitive ids round-tripping; `Vec<json::Any>` as `[]interface {}` |
 | `tests/timespan.rs` (6) | Go's log format both ways, days, precision, shorter forms, rejected text, json |
-| `tests/tokio.rs` (7) | tokio multi-threaded runtime: an `Async` effect on `TokioSpawn` (`tokio` feature); handlers awaiting tokio timers, a `single` built once across 32 spawned tasks, batch `Deferred`s awaited after the batch, the await-inside-batch guard after the task may have moved threads, overlapping `concurrent` requests |
+| `tests/tokio.rs` (9) | tokio multi-threaded runtime: an `Async` effect on `TokioSpawn` (`tokio` feature); handlers awaiting tokio timers, a `single` built once across 32 spawned tasks, batch `Deferred`s awaited after the batch, the await-inside-batch guard after the task may have moved threads, overlapping `concurrent` requests, effects and cascaded commands |
 | `tests/functions.rs` (8) | role attributes on free functions: handles with injection, provides with `single`, async, `#[maps]`, `#[validates]`, `#[filter]` stacking, calling the function through its type, discovery |
 | `tests/stateless.rs` (6) | methods without `&self`: handles, provides, `#[maps]` and `#[creates]`, async, and the same construction and `single` lifestyle behaviour as with `&self` |
 | `tests/logs.rs` (19) | `logs` feature: "handling"/"completed" inside a `miruken.handle` span with the handler and callback fields, "failed" with the error, handler events nested in the span, no span for `provides`, configurable span level, nothing without the feature installed; port of the rest of Go's log test (`Logger` in constructors, methods, async methods and functions; Suppressed), nested handlers' own loggers, verbosity levels, errors, logger spans, `Verbosity` metadata over the handler's over the feature's, failures always logged |
@@ -2228,6 +2235,9 @@ The macro is in `miruken-macros/src/lib.rs`:
 - Effects that fail with a soft error are turned into hard errors (`effect.rs`), so a cascade that
   nothing handles doesn't make the original handler look unmatched. Best-effort calls skip that handler instead
   (`Callback::skips`).
+- Run several futures that Go would start in a loop and await with `promise.All` through `rt::overlap`. It takes a
+  closure returning the next future, not an iterator: a future holding a `Map` over borrowed items fails to
+  compile as `Send` ("implementation of `FnOnce` is not general enough").
 - **Never hold a `std::sync::Mutex` guard across `.await`.** Clone what you need out first. Poisoned
   locks are recovered with `PoisonError::into_inner`.
 - **Batches:** a `Deferred` awaited inside its own batch returns `Error::AwaitedInBatch` (a thread-local
@@ -4125,7 +4135,26 @@ reader).
   - `command` and `command_all` keep the hard error (log entry 7). In Go they skip the handler too.
 - **Verification:** the five CI commands pass, with 2 new tests in `tests/effects.rs`.
 
+### 78. M3: effects and cascaded messages overlap
+
+- **Request.** TASKS.md M3: the effects of one result, and the messages of one `Cascade`, overlap as Go's do.
+- **Decisions.**
+  - `rt::overlap` is the shared rule (M5 to M7 reuse it): poll each future once, in order; go on to the next if it is
+    pending; then await the pending ones together. A ready output that "stops" keeps later futures from being created.
+  - A ready failure stops later effects. Those already started finish, and the first failure in order is returned, as
+    in `Group`. Go returns the first failure in time, and at once when an effect fails without waiting.
+  - An effect that fails *after* waiting no longer stops the next ones: they have already started.
+  - `Group` still starts every effect even when one fails at once, so it keeps its own `join_all`.
+- **Problems hit.**
+  - The helper first took an iterator. A `Cascade`'s future then wasn't provably `Send` ("implementation of `FnOnce`
+    is not general enough"), and annotating the closure didn't help. It takes a `next` closure instead.
+  - Three tests asserted the old order: `effect_errors` and the two group tests. They now expect the overlap.
+- **Known limitation.** Overlapping effects can reach the `single` deadlock that M4 removes; only two tasks, a
+  `Group` or `concurrent` could before.
+- **Verification:** the five CI commands pass, with 6 unit tests in `rt.rs`, 3 new tests in `tests/effects.rs`, and 2
+  in `tests/tokio.rs` that finish only if the effects, or the cascaded commands, overlap.
+
 ### Possible next steps
 
-Tasks M3 to M12 in [TASKS.md](TASKS.md) close the remaining behaviour differences from miruken-go. Do them before
+Tasks M4 to M12 in [TASKS.md](TASKS.md) close the remaining behaviour differences from miruken-go. Do them before
 optimizing. The rest needs a decision from the project owner first (its "Decisions needed" section).

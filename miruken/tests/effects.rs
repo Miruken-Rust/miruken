@@ -981,20 +981,20 @@ fn multiple_effects() {
 #[test]
 fn effect_errors() {
     block_on(async {
-        let ctx = account_ctx();
-        for (name, message) in [
-            ("Fail", "database is unavailable"),
-            ("FailAsync", "database is busy"),
+        // The next effect, which sends a mail, starts only if the failing one waits first.
+        for (name, message, mails) in [
+            ("Fail", "database is unavailable", 0),
+            ("FailAsync", "database is busy", 1),
         ] {
+            let ctx = account_ctx();
             let err = ctx
                 .request::<u32>(&CreateAccount(name, "fail@gmail.com"))
                 .await
                 .unwrap_err();
             assert_eq!(err.to_string(), message);
+            let mailer = ctx.require::<Mailer>().await.unwrap();
+            assert_eq!(mailer.0.lock().unwrap().len(), mails, "{name}");
         }
-        // Effects after the failed one didn't run.
-        let mailer = ctx.require::<Mailer>().await.unwrap();
-        assert!(mailer.0.lock().unwrap().is_empty());
     })
 }
 
@@ -1037,7 +1037,7 @@ fn run_group(cmd: &RunGroup) -> Effects {
 fn ignore_baz(_baz: &Baz) {}
 
 #[test]
-fn groups_run_their_effects_at_the_same_time() {
+fn groups_overlap_with_the_effects_around_them() {
     let ctx = Setup::new()
         .handler::<run_group>()
         .handler::<ignore_baz>()
@@ -1048,12 +1048,12 @@ fn groups_run_their_effects_at_the_same_time() {
         *log.lock().unwrap(),
         [
             "first start",
-            "first end",
             "a start",
             "b start",
+            "last start",
+            "first end",
             "a end",
             "b end",
-            "last start",
             "last end"
         ]
     );
@@ -1069,7 +1069,104 @@ fn a_failing_group_finishes_then_fails_with_the_first_error() {
     let err = block_on(ctx.command(&RunGroup(log.clone(), true))).unwrap_err();
     assert_eq!(err.to_string(), "a failed");
     let log = log.lock().unwrap();
-    assert_eq!(log[log.len() - 2..], ["a end", "b end"]);
+    assert_eq!(log[log.len() - 3..], ["a end", "b end", "last end"]);
+}
+
+/// Logs its name without waiting, then maybe fails.
+struct Now(&'static str, Log, bool);
+
+impl Effect for Now {
+    async fn apply(&self, _ctx: &HandleContext<'_>) -> Result<(), Error> {
+        self.1.lock().unwrap().push(self.0.into());
+        if self.2 {
+            return Err(Error::Invalid(format!("{} failed", self.0)));
+        }
+        Ok(())
+    }
+}
+
+/// Returns whatever effects the test gives it.
+struct Returning(Mutex<Option<Effects>>);
+
+#[handler(no_constructor)]
+impl Returning {
+    #[handles]
+    fn run(&self, _foo: &Foo) -> Effects {
+        self.0.lock().unwrap().take().unwrap()
+    }
+}
+
+/// The result of a call that returns `effects`.
+fn apply(effects: Effects) -> Result<(), Error> {
+    let ctx = Setup::new()
+        .instance(Returning(Mutex::new(Some(effects))))
+        .build();
+    block_on(ctx.command(&Foo::default()))
+}
+
+#[test]
+fn effects_that_do_not_wait_run_in_order() {
+    let log = Log::default();
+    let now = |name, fails| Now(name, log.clone(), fails);
+    apply(
+        Effects::none()
+            .effect(now("a", false))
+            .effect(now("b", false))
+            .effect(now("c", false)),
+    )
+    .unwrap();
+    assert_eq!(std::mem::take(&mut *log.lock().unwrap()), ["a", "b", "c"]);
+
+    // A failure stops the next ones.
+    let err = apply(
+        Effects::none()
+            .effect(now("a", false))
+            .effect(now("b", true))
+            .effect(now("c", false)),
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string(), "b failed");
+    assert_eq!(std::mem::take(&mut *log.lock().unwrap()), ["a", "b"]);
+
+    // Except in a group, which starts them all.
+    let err = apply(Effects::none().group([now("a", true), now("b", false)])).unwrap_err();
+    assert_eq!(err.to_string(), "a failed");
+    assert_eq!(*log.lock().unwrap(), ["a", "b"]);
+}
+
+#[test]
+fn started_effects_finish_after_a_failure() {
+    let log = Log::default();
+    for (first_fails, message) in [(false, "now failed"), (true, "first failed")] {
+        let err = apply(
+            Effects::none()
+                .effect(Step("first", log.clone(), first_fails))
+                .effect(Now("now", log.clone(), true))
+                .effect(Now("never", log.clone(), false)),
+        )
+        .unwrap_err();
+        // The first failure in order, not in time.
+        assert_eq!(err.to_string(), message);
+        assert_eq!(
+            std::mem::take(&mut *log.lock().unwrap()),
+            ["first start", "now", "first end"]
+        );
+    }
+}
+
+#[test]
+fn a_failed_message_stops_the_rest_of_its_cascade() {
+    block_on(async {
+        // Nothing handles `Boo`.
+        let cascade = Cascade::new()
+            .command(Bar::default())
+            .command(Boo::default())
+            .command(Bar::default());
+        let ctx = Cascading::ctx(cascade).handler::<BarCounter>().build();
+        let err = ctx.command(&Baz::default()).await.unwrap_err();
+        assert!(matches!(&err, Error::Failed(_)), "{err:?}");
+        assert_eq!(ctx.require::<BarCounter>().await.unwrap().0.count(), 1);
+    })
 }
 
 struct Mixed(Log);

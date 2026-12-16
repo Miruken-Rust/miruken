@@ -185,7 +185,7 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] T3 | Reconcile the feature map | T1, T2 |
 | [x] M1 | A cascaded publish that nothing handles succeeds | — |
 | [x] M2 | `Cascade::with_constraint` | M1 |
-| [ ] M3 | Effects and cascaded messages overlap | M1 |
+| [x] M3 | Effects and cascaded messages overlap | M1 |
 | [ ] M4 | Cycle detection across overlapping resolutions | — |
 | [ ] M5 | Dependencies of a method overlap | M3, M4 |
 | [ ] M6 | Greedy dispatch: results apart from the callback | — |
