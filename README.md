@@ -135,7 +135,7 @@ miruken-rs/
 │   │   ├── error.rs        Error, HandleResult
 │   │   ├── timespan.rs     Timespan: a Duration as [d.]hh:mm:ss.ffffff
 │   │   ├── waits.rs        which cached instances being built wait for which (cycles across resolutions)
-│   │   └── rt.rs           re-exports of futures' BoxFuture/block_on; Spawn; overlap; the single/scoped/rooted instance cell
+│   │   └── rt.rs           re-exports of futures' BoxFuture/block_on; Spawn; overlap, both; the single/scoped/rooted instance cell
 │   └── tests/              one file per feature area (see "Tests")
 ├── miruken-macros/         the #[handler] proc-macro (syn 2 / quote)
 └── miruken-http/           Go's api/http: http transport on axum and reqwest
@@ -377,6 +377,10 @@ and dispatch tries the next one. Dependency **cycles** are detected through a re
 the `Composer`. That stack travels across `.await` points and uses no thread-locals. A cycle that spans tasks
 (see [Async](#async)) is an `Error::Cycle` too.
 
+The dependencies of a method, constructor or `#[init]` **overlap**, as in Go: they start in parameter order, and one
+that waits (an `async` provider doing I/O, say) lets the next start. If one fails without waiting, those after it
+don't start. Those already started finish, and then the first failure in parameter order is reported.
+
 ### Variance: declared assignability
 
 Go matches keys by assignability (`covar.go`, `contravar.go`): a handler of an interface receives every
@@ -570,13 +574,15 @@ The core is async and doesn't depend on any particular runtime. Any handler, pro
 - **Using the results:** every `Composer` operation returns a `Send` future. Await it from tokio,
   async-std, smol and so on, or call `miruken::block_on` from synchronous code. `tests/tokio.rs` runs the
   core on tokio's multi-threaded runtime, including tasks that move between worker threads.
+- **Dependencies:** those of one method, constructor or `#[init]` overlap (see
+  [Dependency injection](#dependency-injection)). They share the caller's task; nothing is spawned.
 - **Extension points:** `Filter`, `Dependency`, `Resolver`, `Effect`, `Batcher` and raw `Handler` are
   implemented with plain `async fn`s. The library boxes them internally, through private object-safe
   twins, where it needs trait objects.
 - **Messages:** they must be `Send + Sync`, because handlers can hold them across `.await`.
 - **Singles under concurrency:** a `single` is built once even when requested concurrently. Other callers
   wait asynchronously. If construction is cancelled or fails, the next caller retries. If two tasks (or two
-  overlapping effects) each build a cached instance (`single`, `scoped` or `rooted`) that needs the other's, they
+  overlapping effects or dependencies) each build a cached instance (`single`, `scoped` or `rooted`) that needs the other's, they
   fail with `Error::Cycle` instead of waiting for each other forever.
 
 ### Lifestyles and contexts
@@ -1849,7 +1855,7 @@ ctx.shutdown().await?;
 | `tests/constraints.rs` (17) | port of Go's constraint test (No Constraints Resolve/ResolveAll/Context, Named Resolve/ResolveAll/Inject, Metadata Resolve/ResolveAll/Inject, Qualifier); metadata must match every pair, qualifiers by type, constraints not reaching nested calls, stored and `with` values ignoring constrained calls, layered constraints combining; custom, required and implied constraints on commands; callback and binding constraint accessors |
 | `tests/provides_for.rs` (9) | port of Go's `provides.For` test (Default, Constructor, Method, Interface, Hierarchy); direct requests get the default; `for_type` on the immediate parent only and `for_graph` on any ancestor; `for_type` naming a trait the parent implements |
 | `tests/variance.rs` (22) | declared assignability: a `&dyn Trait` handler receiving two declared message types, undeclared types and setups not matching, several traits per type, `command_all` across concrete and trait handlers in registration order, a custom contravariant policy, layers and context handlers; covariant providers (`resolve`, `resolve_all`, a `single` shared with the exact key, `#[creates]`); `implements` on handlers; implied resolution of stored, layered and root values, injection, captive checks, registered instances, inference still explicit; discovery of derived upcasts; ports of Go's Contravariant, Contravariant Explicit, Covariant, ResolveAll Covariant and Build Covariant cases |
-| `tests/provides.rs` (18) | providers, constructors, `#[init]`, lifestyles, fallible constructors, `implements(dyn Trait)`, named, cycle detection; the rest of Go's provides test: implied and layered values, keys in constructors and methods, a provider that skips and fails, constructor values from the call, strict lists, no constructor, functions, open singles and scoped by type and name, async constructors, inits and arguments |
+| `tests/provides.rs` (19) | providers, constructors, `#[init]`, lifestyles, fallible constructors, `implements(dyn Trait)`, named, cycle detection (also between the dependencies of one method); the rest of Go's provides test: implied and layered values, keys in constructors and methods, a provider that skips and fails, constructor values from the call, strict lists, no constructor, functions, open singles and scoped by type and name, async constructors, inits and arguments |
 | `tests/handle_context.rs` (7) | `&HandleContext` parameters: `greedy()` under `command`, `command_all` and `broadcast`; callback, key and policy; a provider reading the requested key (typed and string keys); an open provider reading its binding; a constructor; a free function |
 | `tests/callbacks.rs` (17) | port of Go's callback test (`#Result` single and multiple, async results, `#ReceiveResult`): typed results, `receive` with `many`, `Unit` and `Stop`; `Callback::builder` (input, erased input, named, many, groups, attachment); not handled without an error; a hand-written handler responding |
 | `tests/metadata.rs` (5) | binding metadata: `#[meta]` on a method and on the handler (every binding, constructor included), the method's first, a filter and a handler method reading it |
@@ -1875,7 +1881,7 @@ ctx.shutdown().await?;
 | `tests/api.rs` (31) | port of Go's api tests: post/send/publish (panics, publish to all), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access; not created implicitly; the same by key, injected with `#[key]`), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes and their `RouteReply`s) |
 | `tests/json.rs` (36) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding, untyped arrays into `Vec<Instance>`), the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes), nested `json::Any`/`Poly<T>` fields (exact round trips, `$type`/`$values`, unknown ids, unregistered types, wrong ids, inside a message payload, outside the codec) and `Poly<dyn Trait>` fields (round trip with trait calls, a type without the cast, an unregistered concrete type); type ids from `#[creates]` `JsonType`s (several keys, `*id`, `[]id`, `$type`, nested, in messages, ids nothing creates); Go's primitive ids round-tripping; `Vec<json::Any>` as `[]interface {}` |
 | `tests/timespan.rs` (6) | Go's log format both ways, days, precision, shorter forms, rejected text, json |
-| `tests/tokio.rs` (15) | tokio multi-threaded runtime: an `Async` effect on `TokioSpawn` (`tokio` feature); handlers awaiting tokio timers, a `single` built once across 32 spawned tasks, batch `Deferred`s awaited after the batch, the await-inside-batch guard after the task may have moved threads, overlapping `concurrent` requests, effects and cascaded commands; `single`, `scoped` and `rooted` instances built by two tasks that need each other are a cycle (nested constructions and sibling contexts too), a diamond isn't, a cancelled wait can be retried |
+| `tests/tokio.rs` (21) | tokio multi-threaded runtime: an `Async` effect on `TokioSpawn` (`tokio` feature); handlers awaiting tokio timers, a `single` built once across 32 spawned tasks, batch `Deferred`s awaited after the batch, the await-inside-batch guard after the task may have moved threads, overlapping `concurrent` requests, effects and cascaded commands; `single`, `scoped` and `rooted` instances built by two tasks that need each other are a cycle (nested constructions and sibling contexts too), a diamond isn't, a cancelled wait can be retried; overlapping dependencies of a method, a constructor and an `#[init]`, next to a `#[resolver]`, the first failure in parameter order, two that need each other |
 | `tests/functions.rs` (8) | role attributes on free functions: handles with injection, provides with `single`, async, `#[maps]`, `#[validates]`, `#[filter]` stacking, calling the function through its type, discovery |
 | `tests/stateless.rs` (6) | methods without `&self`: handles, provides, `#[maps]` and `#[creates]`, async, and the same construction and `single` lifestyle behaviour as with `&self` |
 | `tests/logs.rs` (19) | `logs` feature: "handling"/"completed" inside a `miruken.handle` span with the handler and callback fields, "failed" with the error, handler events nested in the span, no span for `provides`, configurable span level, nothing without the feature installed; port of the rest of Go's log test (`Logger` in constructors, methods, async methods and functions; Suppressed), nested handlers' own loggers, verbosity levels, errors, logger spans, `Verbosity` metadata over the handler's over the feature's, failures always logged |
@@ -2170,7 +2176,11 @@ The macro is in `miruken-macros/src/lib.rs`:
    __private::boxed(async move { body; conv }) })`.
    - Per-parameter state is created **once per `describe()`** and cloned into each call: an
      `Arc<DepSpec>`, plus the `#[resolver]` instance.
-   - `gen_dependencies` turns parameters into `<T as Dependency>::resolve(..).await?`. A
+   - `gen_dependencies` turns parameters into `<T as Dependency>::resolve(..)` futures (or `Resolver::resolve`).
+     `await_dependencies` emits `.await?` for a single one. Several are pinned in place with `pin!` and nested as
+     `__private::both(a, both(b, c))` (`rt::both`), which overlaps them without boxing. They are awaited where the
+     first of them stands among the parameters.
+   - Parameters that don't await are read in place. A
      `&HandleContext` parameter (`is_handle_context`) is `__inv.context()`; any other `&T` parameter
      after the input is read from the callback's **attachment** instead (`Callback::attach`), and a
      `&mut T` parameter is the callback's one-shot **target** (`Invocation::target`, for `map_into`),
@@ -2246,7 +2256,8 @@ The macro is in `miruken-macros/src/lib.rs`:
   (`Callback::skips`).
 - Run several futures that Go would start in a loop and await with `promise.All` through `rt::overlap`. It takes a
   closure returning the next future, not an iterator: a future holding a `Map` over borrowed items fails to
-  compile as `Send` ("implementation of `FnOnce` is not general enough").
+  compile as `Send` ("implementation of `FnOnce` is not general enough"). `rt::both` is the same rule for two futures
+  of different types. Pin its arguments (`pin!`): nested calls that hold futures by value would copy them at each level.
 - **Never hold a `std::sync::Mutex` guard across `.await`.** Clone what you need out first. Poisoned
   locks are recovered with `PoisonError::into_inner`.
 - **Batches:** a `Deferred` awaited inside its own batch returns `Error::AwaitedInBatch` (a thread-local
@@ -4181,7 +4192,24 @@ reader).
 - **Verification:** the five CI commands pass, with 5 unit tests in `waits.rs` and 6 new tests in `tests/tokio.rs`.
   Without the graph, the 4 that expect a cycle time out.
 
+### 80. M5: dependencies of a method overlap
+
+- **Request.** TASKS.md M5: the dependencies of a handler method, constructor or `#[init]` resolve together, as Go's do.
+- **Decisions.**
+  - `rt::both` is M3's rule for two futures of different types, and the macro nests it: `both(a, both(b, c))`. The
+    result is typed, so there are no slots to unwrap and no limit on the number of parameters.
+  - The futures are pinned in the generated body and passed as pointers. Nothing is boxed, and nesting doesn't copy
+    them.
+  - Failures follow M3: one that fails without waiting keeps later ones from starting, those already started finish,
+    and the first in parameter order is returned. Go returns at once when a dependency fails without waiting.
+  - A method with no or one dependency generates the same code as before. So do `&HandleContext`, attachments and the
+    `&mut` target, which don't await. Those that come after the first dependency are read once all dependencies are
+    resolved.
+- **Verification:** the five CI commands pass, with 4 unit tests in `rt.rs`, 6 new tests in `tests/tokio.rs` (run 5
+  times) and 1 in `tests/provides.rs`. The four overlap tests finish only if the dependencies overlap. `tests/ui` is
+  unchanged.
+
 ### Possible next steps
 
-Tasks M5 to M12 in [TASKS.md](TASKS.md) close the remaining behaviour differences from miruken-go. Do them before
+Tasks M6 to M12 in [TASKS.md](TASKS.md) close the remaining behaviour differences from miruken-go. Do them before
 optimizing. The rest needs a decision from the project owner first (its "Decisions needed" section).

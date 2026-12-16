@@ -345,6 +345,14 @@ pub mod __private {
         crate::effect::apply(&inv.context(), &effects).await
     }
 
+    /// Resolves two dependencies of a method together, or the first and, nested, the rest.
+    pub async fn both<A, B>(
+        first: impl std::future::Future<Output = Result<A, crate::Error>> + Unpin,
+        second: impl std::future::Future<Output = Result<B, crate::Error>> + Unpin,
+    ) -> Result<(A, B), crate::Error> {
+        crate::rt::both(first, second).await
+    }
+
     /// Boxes a generated binding body, fixing its output type.
     pub fn boxed<'a, F>(future: F) -> crate::BoxFuture<'a, Result<crate::Outcome, crate::Error>>
     where

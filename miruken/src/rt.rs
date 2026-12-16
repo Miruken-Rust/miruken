@@ -8,7 +8,7 @@ use std::time::Duration;
 
 pub use futures::executor::block_on;
 pub use futures::future::BoxFuture;
-use futures::future::{join_all, maybe_done, FutureExt, MaybeDone};
+use futures::future::{join, join_all, maybe_done, FutureExt, MaybeDone};
 
 use crate::{Error, Outcome};
 
@@ -57,6 +57,33 @@ pub(crate) async fn overlap<F: Future + Unpin>(
             MaybeDone::Future(_) | MaybeDone::Gone => None,
         })
         .collect()
+}
+
+/// [`overlap`] for two futures of different types, which stop at an `Err`: if `first`
+/// fails without waiting, `second` isn't started. Otherwise both finish, and the first
+/// failure in order is returned. Nest it for more futures.
+///
+/// The futures are `Unpin` so that callers pin them in place: a nested call then holds
+/// pointers instead of another copy of every future in it.
+pub(crate) async fn both<A, B>(
+    mut first: impl Future<Output = Result<A, Error>> + Unpin,
+    second: impl Future<Output = Result<B, Error>> + Unpin,
+) -> Result<(A, B), Error> {
+    let ready = std::future::poll_fn(|cx| {
+        Poll::Ready(match first.poll_unpin(cx) {
+            Poll::Ready(output) => Some(output),
+            Poll::Pending => None,
+        })
+    })
+    .await;
+    match ready {
+        Some(first) => Ok((first?, second.await?)),
+        None => {
+            // Polls `first` again, so it is woken even if it was pending above.
+            let (first, second) = join(first, second).await;
+            Ok((first?, second?))
+        }
+    }
 }
 
 /// Awaits `future` for at most `after`, else fails with [`Error::Timeout`] naming
@@ -166,30 +193,32 @@ mod tests {
             .push(entry);
     }
 
+    /// Pending `yields` times, then ready with `output`. Logs its start and end.
+    async fn step(events: &Log, output: i32, yields: usize) -> i32 {
+        log(events, format!("{output} start"));
+        for _ in 0..yields {
+            let mut yielded = false;
+            std::future::poll_fn(|cx| {
+                if yielded {
+                    return Poll::Ready(());
+                }
+                yielded = true;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            })
+            .await;
+        }
+        log(events, format!("{output} end"));
+        output
+    }
+
     /// Runs one future per `(output, yields)`: each is pending `yields` times, then ready
     /// with its output. Negative outputs stop. Returns the outputs and what happened.
     fn run(steps: &[(i32, usize)]) -> (Vec<i32>, Vec<String>) {
         let events = Log::default();
         let mut futures = steps.iter().map(|&(output, yields)| {
             let events = &events;
-            async move {
-                log(events, format!("{output} start"));
-                for _ in 0..yields {
-                    let mut yielded = false;
-                    std::future::poll_fn(|cx| {
-                        if yielded {
-                            return Poll::Ready(());
-                        }
-                        yielded = true;
-                        cx.waker().wake_by_ref();
-                        Poll::Pending
-                    })
-                    .await;
-                }
-                log(events, format!("{output} end"));
-                output
-            }
-            .boxed()
+            step(events, output, yields).boxed()
         });
         let outputs = block_on(overlap(|| futures.next(), |output| *output < 0));
         let events = events.into_inner().unwrap_or_else(PoisonError::into_inner);
@@ -230,6 +259,69 @@ mod tests {
         let (outputs, events) = run(&[(1, 2), (-2, 0), (3, 0)]);
         assert_eq!(outputs, [1, -2]);
         assert_eq!(events, ["1 start", "-2 start", "-2 end", "1 end"]);
+    }
+
+    /// Runs `both(a, both(b, c))` on the same steps as [`run`]; negative outputs fail.
+    fn run_both(steps: [(i32, usize); 3]) -> (Result<[i32; 3], String>, Vec<String>) {
+        let events = Log::default();
+        let [a, b, c] = steps.map(|(output, yields)| {
+            let events = &events;
+            async move {
+                match step(events, output, yields).await {
+                    output if output < 0 => Err(Error::failed(output.to_string())),
+                    output => Ok(output),
+                }
+            }
+            .boxed()
+        });
+        let outputs = block_on(async {
+            let rest = std::pin::pin!(both(b, c));
+            both(a, rest).await
+        });
+        let outputs = outputs
+            .map(|(a, (b, c))| [a, b, c])
+            .map_err(|e| e.to_string());
+        let events = events.into_inner().unwrap_or_else(PoisonError::into_inner);
+        (outputs, events)
+    }
+
+    fn failed(output: i32) -> Result<[i32; 3], String> {
+        Err(Error::failed(output.to_string()).to_string())
+    }
+
+    #[test]
+    fn both_runs_ready_futures_one_after_the_other() {
+        let (outputs, events) = run_both([(1, 0), (2, 0), (3, 0)]);
+        assert_eq!(outputs, Ok([1, 2, 3]));
+        assert_eq!(
+            events,
+            ["1 start", "1 end", "2 start", "2 end", "3 start", "3 end"]
+        );
+    }
+
+    #[test]
+    fn both_overlaps_pending_futures() {
+        let (outputs, events) = run_both([(1, 4), (2, 0), (3, 2)]);
+        assert_eq!(outputs, Ok([1, 2, 3]));
+        assert_eq!(
+            events,
+            ["1 start", "2 start", "2 end", "3 start", "3 end", "1 end"]
+        );
+    }
+
+    #[test]
+    fn both_starts_nothing_after_a_ready_failure() {
+        let (outputs, events) = run_both([(1, 3), (-2, 0), (3, 0)]);
+        assert_eq!(outputs, failed(-2));
+        // The one already started finishes.
+        assert_eq!(events, ["1 start", "-2 start", "-2 end", "1 end"]);
+    }
+
+    #[test]
+    fn both_returns_the_first_failure_in_order() {
+        let (outputs, events) = run_both([(1, 1), (-2, 5), (-3, 1)]);
+        assert_eq!(outputs, failed(-2));
+        assert_eq!(events.last().map(String::as_str), Some("-2 end"));
     }
 
     #[test]

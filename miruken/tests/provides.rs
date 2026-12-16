@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use common::*;
-use miruken::{block_on, handler, provides, Error, Instance, Key, Setup};
+use miruken::{block_on, handler, handles, provides, Error, Instance, Key, Setup};
 
 // --- providers --------------------------------------------------------------
 
@@ -307,6 +307,25 @@ fn detects_dependency_cycles() {
             }
             other => panic!("expected cycle, got {:?}", other.map(|o| o.is_some())),
         }
+    })
+}
+
+struct Hatch;
+
+#[handles]
+fn hatch(_cmd: &Hatch, _chicken: Arc<Chicken>, _egg: Arc<Egg>) {}
+
+/// The method's dependencies overlap, and each leads to the other.
+#[test]
+fn detects_cycles_between_the_dependencies_of_a_method() {
+    block_on(async {
+        let ctx = Setup::new()
+            .handler::<Chicken>()
+            .handler::<Egg>()
+            .handler::<hatch>()
+            .build();
+        let error = ctx.command(&Hatch).await.unwrap_err();
+        assert!(matches!(error, Error::Cycle { .. }), "{error:?}");
     })
 }
 

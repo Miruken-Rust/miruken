@@ -189,6 +189,26 @@ mod cycles {
         assert_cycles(&resolve_both::<RootedA, RootedB>(&one, &two).await);
     }
 
+    struct NeedBoth;
+
+    #[miruken::handles]
+    fn need_both(_cmd: &NeedBoth, _a: Arc<SingleA>, _b: Arc<SingleB>) {}
+
+    /// One method's dependencies overlap, so they can wait for each other in one task.
+    #[tokio::test]
+    async fn dependencies_of_a_method_that_need_each_other_are_a_cycle() {
+        let ctx = Setup::new()
+            .handler::<Gate>()
+            .handler::<SingleA>()
+            .handler::<SingleB>()
+            .handler::<need_both>()
+            .build();
+        let result = timeout(LIMIT, ctx.command(&NeedBoth))
+            .await
+            .expect("the dependencies should not wait for each other");
+        assert_cycles(&[result.unwrap_err()]);
+    }
+
     // `Outer` builds `Inner` itself; only `Inner` waits for `Other`, which needs `Outer`.
     requires!(single: Inner -> Other, Other -> Outer);
 
@@ -523,6 +543,193 @@ mod overlap {
             .await
             .expect("the commands should overlap")
             .unwrap();
+    }
+}
+
+// --- overlapping dependencies -----------------------------------------------------------
+
+mod dependencies {
+    use super::*;
+    use miruken::{handles, provides, DepSpec, Resolver};
+    use tokio::sync::Barrier;
+    use tokio::time::timeout;
+
+    const LIMIT: Duration = Duration::from_secs(10);
+
+    struct Both(Barrier);
+
+    #[handler(single)]
+    impl Both {
+        #[constructor]
+        fn new() -> Self {
+            Both(Barrier::new(2))
+        }
+    }
+
+    struct One;
+    struct Two;
+
+    /// Finishes only while `two` (or `Meeting`) is running.
+    #[provides]
+    async fn one(both: Arc<Both>) -> One {
+        both.0.wait().await;
+        One
+    }
+
+    #[provides]
+    async fn two(both: Arc<Both>) -> Two {
+        both.0.wait().await;
+        Two
+    }
+
+    fn setup() -> Setup {
+        Setup::new()
+            .handler::<Both>()
+            .handler::<one>()
+            .handler::<two>()
+    }
+
+    struct Run;
+
+    #[handles]
+    fn method(_run: &Run, _one: Arc<One>, _two: Arc<Two>) -> &'static str {
+        "ran"
+    }
+
+    #[tokio::test]
+    async fn of_a_method_overlap() {
+        let ctx = setup().handler::<method>().build();
+        let ran: &str = timeout(LIMIT, ctx.request(&Run))
+            .await
+            .expect("the dependencies should overlap")
+            .unwrap();
+        assert_eq!(ran, "ran");
+    }
+
+    struct Constructed;
+
+    #[handler]
+    impl Constructed {
+        #[constructor]
+        fn new(_one: Arc<One>, _two: Arc<Two>) -> Self {
+            Constructed
+        }
+    }
+
+    #[tokio::test]
+    async fn of_a_constructor_overlap() {
+        let ctx = setup().handler::<Constructed>().build();
+        timeout(LIMIT, ctx.require::<Constructed>())
+            .await
+            .expect("the dependencies should overlap")
+            .unwrap();
+    }
+
+    #[derive(Default)]
+    struct Initialized(bool);
+
+    #[handler]
+    impl Initialized {
+        #[init]
+        fn init(&mut self, _one: Arc<One>, _two: Arc<Two>) {
+            self.0 = true;
+        }
+    }
+
+    #[tokio::test]
+    async fn of_an_init_overlap() {
+        let ctx = setup().handler::<Initialized>().build();
+        let initialized = timeout(LIMIT, ctx.require::<Initialized>())
+            .await
+            .expect("the dependencies should overlap")
+            .unwrap();
+        assert!(initialized.0);
+    }
+
+    /// Meets the ordinary dependency next to it.
+    #[derive(Default)]
+    struct Meeting;
+
+    impl Resolver<u32> for Meeting {
+        async fn resolve(&self, composer: &Composer, _: &DepSpec) -> Result<u32, Error> {
+            composer.require::<Both>().await?.0.wait().await;
+            Ok(7)
+        }
+    }
+
+    /// The parameters that aren't awaited keep their places between those that are.
+    #[handles]
+    fn mixed(
+        _run: &Run,
+        _composer: Composer,
+        #[resolver(Meeting)] number: u32,
+        ctx: &miruken::HandleContext<'_>,
+        _one: Arc<One>,
+        missing: Option<Arc<Two>>,
+    ) -> String {
+        format!("{number} {} {}", ctx.greedy(), missing.is_none())
+    }
+
+    #[tokio::test]
+    async fn with_a_resolver_overlap() {
+        let ctx = Setup::new()
+            .handler::<Both>()
+            .handler::<one>()
+            .handler::<mixed>()
+            .build();
+        let mixed: String = timeout(LIMIT, ctx.request(&Run))
+            .await
+            .expect("the dependencies should overlap")
+            .unwrap();
+        assert_eq!(mixed, "7 false true");
+    }
+
+    #[derive(Debug)]
+    struct Slow;
+    struct Quick;
+    struct Never;
+
+    #[derive(Default)]
+    struct Started(AtomicUsize);
+
+    #[handler(single)]
+    impl Started {}
+
+    #[provides]
+    async fn slow() -> Result<Slow, std::io::Error> {
+        sleep(Duration::from_millis(20)).await;
+        Err(std::io::Error::other("slow"))
+    }
+
+    #[provides]
+    fn quick() -> Result<Quick, std::io::Error> {
+        Err(std::io::Error::other("quick"))
+    }
+
+    #[provides]
+    fn never(started: Arc<Started>) -> Never {
+        started.0.fetch_add(1, Ordering::SeqCst);
+        Never
+    }
+
+    #[handles]
+    fn fails(_run: &Run, _slow: Arc<Slow>, _quick: Arc<Quick>, _never: Arc<Never>) {}
+
+    #[tokio::test]
+    async fn fail_with_the_first_failure_in_parameter_order() {
+        let ctx = Setup::new()
+            .handler::<slow>()
+            .handler::<quick>()
+            .handler::<never>()
+            .handler::<Started>()
+            .handler::<fails>()
+            .build();
+        let error = ctx.command(&Run).await.unwrap_err();
+        // `quick` fails first in time.
+        assert!(error.to_string().contains("slow"), "{error}");
+        // It did so without waiting, so what follows it isn't resolved.
+        let started = ctx.require::<Started>().await.unwrap();
+        assert_eq!(started.0.load(Ordering::SeqCst), 0);
     }
 }
 

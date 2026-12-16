@@ -958,7 +958,59 @@ struct Args {
     call: Vec<TokenStream2>,
 }
 
+/// One resolved dependency: its variable, and the future of its `Result`.
+struct Awaited {
+    arg: Ident,
+    ty: Type,
+    span: Span,
+    future: TokenStream2,
+}
+
+/// Statements that await `deps` and bind each to its variable. Several overlap, as in Go:
+/// each is pinned in place, then they are nested as `both(a, both(b, c))`, whose output
+/// is `(a, (b, c))`.
+fn await_dependencies(deps: &[Awaited]) -> TokenStream2 {
+    let (last, rest) = match deps {
+        [] => return TokenStream2::new(),
+        [Awaited {
+            arg,
+            ty,
+            span,
+            future,
+        }] => return quote_spanned! {*span=> let #arg: #ty = #future.await?; },
+        [rest @ .., last] => (last, rest),
+    };
+    let pins = deps.iter().map(|d| {
+        let (arg, future) = (&d.arg, &d.future);
+        quote_spanned!(d.span=> let #arg = ::core::pin::pin!(#future);)
+    });
+    let last = &last.arg;
+    let (mut pattern, mut all) = (quote!(#last), quote!(#last));
+    let mut nested = Vec::new();
+    for (i, dep) in rest.iter().enumerate().rev() {
+        let arg = &dep.arg;
+        pattern = quote!((#arg, #pattern));
+        all = quote!(::miruken::__private::both(#arg, #all));
+        if i > 0 {
+            nested.push(quote!(let __rest = ::core::pin::pin!(#all);));
+            all = quote!(__rest);
+        }
+    }
+    quote! {
+        let #pattern = {
+            #(#pins)*
+            #(#nested)*
+            let __resolved = #all.await?;
+            __resolved
+        };
+    }
+}
+
 fn gen_dependencies(params: &[ParamInfo], prefix: &str, args: &mut Args) {
+    // Where the dependencies are awaited: at the first one. What doesn't await stays
+    // before or after it.
+    let mut position = None;
+    let mut deps = Vec::new();
     for (i, p) in params.iter().enumerate() {
         let spec = format_ident!("__{}_spec{}", prefix, i);
         let arg = format_ident!("__{}_arg{}", prefix, i);
@@ -1007,23 +1059,39 @@ fn gen_dependencies(params: &[ParamInfo], prefix: &str, args: &mut Args) {
                 continue;
             }
         }
-        match &p.resolver {
+        let (span, future) = match &p.resolver {
             Some(resolver) => {
                 let res = format_ident!("__{}_resolver{}", prefix, i);
                 args.setup.push(quote_spanned! {resolver.span()=>
                     let #res = ::std::sync::Arc::new(<#resolver as ::core::default::Default>::default());
                 });
                 args.captures.push(res.clone());
-                args.resolve.push(quote_spanned! {resolver.span()=>
-                    let #arg: #ty = <#resolver as ::miruken::Resolver<#ty>>::resolve(
-                        &*#res, __inv.composer(), &*#spec).await?;
-                });
+                (
+                    resolver.span(),
+                    quote_spanned! {resolver.span()=>
+                        <#resolver as ::miruken::Resolver<#ty>>::resolve(
+                            &*#res, __inv.composer(), &*#spec)
+                    },
+                )
             }
-            None => args.resolve.push(quote_spanned! {ty.span()=>
-                let #arg: #ty = <#ty as ::miruken::Dependency>::resolve(__inv.composer(), &*#spec).await?;
-            }),
-        }
+            None => (
+                ty.span(),
+                quote_spanned! {ty.span()=>
+                    <#ty as ::miruken::Dependency>::resolve(__inv.composer(), &*#spec)
+                },
+            ),
+        };
+        position.get_or_insert(args.resolve.len());
+        deps.push(Awaited {
+            arg: arg.clone(),
+            ty: ty.clone(),
+            span,
+            future,
+        });
         args.call.push(quote!(#arg));
+    }
+    if let Some(position) = position {
+        args.resolve.insert(position, await_dependencies(&deps));
     }
 }
 
