@@ -1,4 +1,5 @@
-//! Ports of miruken-go `test/filter_test.go`.
+//! Ports of miruken-go `test/filter_test.go`. Its "Skip Pipeline" cases are in
+//! `builders.rs`, "Single" Error and Panic in `results.rs`.
 
 #![allow(clippy::disallowed_names)]
 
@@ -715,5 +716,38 @@ fn filters_of_a_single_handler_registered_by_type() {
         let err = ctx.command(&foo).await.unwrap_err();
         assert_eq!(err.to_string(), "refused");
         assert_eq!(foo.count(), 1);
+    })
+}
+
+/// Go's "Single" Implicit and Infer: a `single` handler behind a filter.
+#[test]
+fn a_single_handler_with_filters() {
+    #[derive(Default)]
+    struct Once(Counted);
+
+    #[handler(single)]
+    impl Once {
+        #[handles]
+        #[filter(LogFilter)]
+        fn bar(&self, bar: &Bar) {
+            self.0.inc();
+            bar.inc();
+        }
+    }
+
+    block_on(async {
+        let trace = Arc::new(Trace::default());
+        let ctx = Setup::new()
+            .handler::<Once>()
+            .handler::<LogFilter>()
+            .instance(TraceProvider(trace.clone()))
+            .build();
+        let once = ctx.require::<Once>().await.unwrap();
+        assert!(Arc::ptr_eq(&once, &ctx.require::<Once>().await.unwrap()));
+        let bar = Bar(Counted::new(10));
+        ctx.command(&bar).await.unwrap();
+        ctx.command(&bar).await.unwrap();
+        assert_eq!((bar.count(), once.0.count()), (12, 2));
+        assert_eq!(trace.take(), ["log", "log"]);
     })
 }

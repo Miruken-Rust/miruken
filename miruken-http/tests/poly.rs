@@ -2,7 +2,7 @@
 //! Ports the `Route` cases of miruken-go `api/http/httpsrv/test/poly_test.go`.
 //!
 //! Each test starts its own server context on an ephemeral port, so ids start at 1.
-//! Go's `Pipeline` case belongs to H6 (client policies).
+//! Go's `Pipeline` case is `a_policy_adds_a_header` in `policies.rs`.
 
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Mutex;

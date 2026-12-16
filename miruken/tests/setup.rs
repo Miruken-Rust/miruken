@@ -1,6 +1,7 @@
 //! Features, install order, errors, hooks, exclusion, observation and bootstraps: a
 //! port of miruken-go's `setup/test/setup_test.go` (WithoutInference is in
-//! `inference.rs`), plus what the port adds.
+//! `inference.rs`), plus what the port adds. The `feature_test.go` files next to Go's tests
+//! are generated handler lists without cases.
 
 #![allow(clippy::disallowed_names)]
 

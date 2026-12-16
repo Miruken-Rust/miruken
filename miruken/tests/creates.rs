@@ -1,5 +1,7 @@
-//! `creates`: ports miruken-go `test/creates_test.go` (Invariant, Key, InferKey,
-//! MultipleKeys, MultipleKeyCallbacks) and `api.Scheduler.New`.
+//! `creates`: ports miruken-go `test/creates_test.go` and `api.Scheduler.New`.
+//!
+//! In Go a constructor can have the `creates` role ("Infer", "Returns Promise"). Here a
+//! `#[constructor]` only answers `resolve`; a `#[creates]` method builds the type.
 
 #![allow(clippy::disallowed_names)]
 
@@ -200,5 +202,33 @@ fn scheduler_creates_the_api_types() {
             Err(Error::TypeMismatch { .. })
         ));
         assert!(ctx.create_key::<ConcurrentBatch>("api.Nope").await.is_err());
+    })
+}
+
+/// Go's `ComplexAsyncProvider`, which creates itself.
+#[derive(Default)]
+struct SelfMade(Counted);
+
+#[handler]
+impl SelfMade {
+    #[creates]
+    async fn create() -> SelfMade {
+        let made = SelfMade::default();
+        made.0.inc();
+        std::future::ready(()).await;
+        made.0.inc();
+        made
+    }
+}
+
+/// Go's "Infer" and "Returns Promise".
+#[test]
+fn a_type_creates_itself() {
+    block_on(async {
+        let ctx = Setup::new().handler::<SelfMade>().build();
+        let first = ctx.create::<SelfMade>().await.unwrap();
+        assert_eq!(first.0.count(), 2);
+        let second = ctx.create::<SelfMade>().await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
     })
 }

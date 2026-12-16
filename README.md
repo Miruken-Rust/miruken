@@ -75,7 +75,7 @@ assert_eq!(reply, "Hello World");
 | `security/jwt` and `security/jwt/jwks`: JWT login module, JWKS documents over http(s) | Done (`jwt`, `jwks` features) |
 | `api/http` (`miruken-http` crate): server `/process` and `/publish` in any mapped format, multipart included, with mapped error status codes; `serve` with Go's timeouts; client router for `http(s)` routes with policies; request-scoped contexts; http handlers and middleware resolved through miruken; Basic/Bearer authentication and 401/403 for access denied; OpenAPI 3.1 document from the handlers, and Swagger UI | Done (`security`, `openapi`, `swagger-ui` features) |
 
-There are 872 integration tests: 736 in `miruken` (574 with the default features; one of them runs the compile-fail cases) and 136 in `miruken-http` (87 without its `security` and `openapi` features). There are 84 doctests: 68 in `miruken` (43 with the default features; 5 more are `ignore`d illustrations) and 16 in `miruken-http` (some of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 894 integration tests: 758 in `miruken` (594 with the default features; one of them runs the compile-fail cases) and 136 in `miruken-http` (87 without its `security` and `openapi` features). There are 84 doctests: 68 in `miruken` (43 with the default features; 5 more are `ignore`d illustrations) and 16 in `miruken-http` (some of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -342,7 +342,7 @@ Any parameter after the input is injected. Its type decides how it is resolved:
 | `Arc<T>` | required (missing means the binding doesn't match) | `foo *Foo` |
 | `Option<Arc<T>>` | optional | `*struct{ args.Optional }` |
 | `Vec<Arc<T>>` | every provider | `foos []*Foo` |
-| `#[strict] Vec<Arc<T>>` | a provider of the whole `Vec` | `*struct{ args.Strict }` |
+| `#[strict] Vec<Arc<T>>` | a provider of the whole `Vec`, required (`Option<Vec<Arc<T>>>` makes it optional) | `*struct{ args.Strict }` |
 | `Lazy<T>` | resolved when you call `.get().await` | `*promise.Promise[*Foo]` |
 | `Composer` | for nested calls | `composer miruken.Handler` |
 | `Context` | the current context (e.g. to create a child) | context injection |
@@ -1392,14 +1392,15 @@ let photo = &read.parts()["photo"][0];                              // body: Vec
   `start` parameter (default `main`). Form-data parts get a `Content-Disposition` with the key and file name;
   other multipart types a `Content-Id` and `Content-Filename`. Byte and string bodies are written as they
   are; json parts are encoded through `Json` (`to_vec_any`, so with type info; a `serde_json::Value` as it
-  is).
+  is), and others by the `#[maps(to = "x/y")]` method from a `Message` to `Vec<u8>` for their media type.
 - **Mapping.** `MultipartMapper`, installed by `api::Feature`, does both as `#[maps]` methods between
   `Vec<u8>` and a `Message` holding a `PartContainer` (or the container itself), for the `multipart/*`
   formats. `media_type_format("multipart/mixed; boundary=xyz", Direction::To)` makes the `Format`: its
   `boundary` param is required, and it decides the subtype whatever the container says.
 - **Reading.** `read_multipart(content_type, bytes, &json)` parses with `multer`. The main part is the
-  `start` one, or the first; a json main part is decoded with `decode_slice_any`, other bodies stay
-  `Vec<u8>`. Keys come from the form name, `Content-Id`, or are generated.
+  `start` one, or the first; a json main part is decoded with `decode_slice_any`, another by the
+  `#[maps(from = "x/y")]` method from `Vec<u8>` to a `Message` for its media type. Without one, and in the
+  other parts, the body stays a `Vec<u8>`. Keys come from the form name, `Content-Id`, or are generated.
 
 ### HTTP (`miruken-http` crate)
 
@@ -1709,7 +1710,8 @@ ctx.shutdown().await?;
 | `Parts()` is a Go map | `BTreeMap`, so parts are written in key order | stable output |
 | `MultipartMapper` maps `io.Reader`s and to `io.Writer`s | `MultipartMapper` maps `Vec<u8>`s, over the functions `write_multipart` / `read_multipart` | bodies are in memory |
 | `ErrMissingBoundary` on write | a boundary is generated | a container built by hand still writes |
-| a non-json main part is decoded through the mapper for its media type | kept as `Vec<u8>` | only json has a decoder |
+| a main part that no mapper decodes fails the read | kept as `Vec<u8>` | a handler may take the bytes |
+| a constructor with the `creates` role (`creates.New[T]` builds any such type) | a `#[creates]` method returning the type; a `#[constructor]` only answers `resolve` | a method has one role |
 | boundary from `crypto/rand` | randomly seeded `RandomState` hashes of the time and a counter | no `rand` dependency |
 | `config.Load` with `path:"x"` / `path:",flat"` struct tags | `Load<T>` with `#[meta(config::Path("x"))]` / `#[meta(config::Flat)]` | metadata instead of tags |
 | `config.Provider.Unmarshal(path, flat, out)` | `Provider::get(path, flat)` returns a `serde_json::Value` that the factory deserializes | serde does the unmarshaling |
@@ -1822,15 +1824,15 @@ ctx.shutdown().await?;
 | `tests/results.rs` (27) | port of Go's result test (every `Or`/`And` table, combined errors), the `then`/`otherwise` blocks; stopping dispatch: `HANDLED_AND_STOP` ends a greedy call, `NOT_HANDLED_AND_STOP` vetoes, through instances, filters, context handlers and batcher handlers; Go's "NotHandled With Error" and `SingletonErrorHandler` Error/Panic |
 | `tests/builders.rs` (31) | per-call layers: `with` (overrides a stored value without leaking, before providers, trait objects), `with_handler`/`with_handlers` (before registered handlers, most recent first, greedy, raw handlers), nested calls see the layers, captive values from layers and layer handlers, `Setup::with`, ended contexts; semantics (Go's `CallSemantics` Broadcast and BestEffort, not reaching nested calls, best-effort requests and failures, `notify`, merging, `publish`); per-call filters (once per binding, Go's `Skip Pipeline` Implicit/Explicit/Override, skipping per-call filters); interceptors (Go's `Intercept` Default and Reentrant, short-circuit, one added by a handler); `HandlerList` (append, insert, remove, reset, clear) and context handler insert/remove seen by children |
 | `tests/options.rs` (13) | port of Go's options test (Inline, Creates, MergesInline, MergesCreate, Combines, AppendsSlice, NoMatch, FromOptions); per-call `FromOptions`, optional `FromOptions`, per-call before root options, `nested`/`skip` fields, tuple structs |
-| `tests/handles.rs` (13) | commands, requests, `HandleResult`/`Option`/`Result`, greedy, `&dyn Any`, DI (required/optional/many/strict/keyed), custom resolver with metadata, composer injection, raw handlers |
+| `tests/handles.rs` (21) | commands, requests, `HandleResult`/`Option`/`Result`, greedy, `&dyn Any`, DI (required/optional/many/strict/keyed), custom resolver with metadata, composer injection, raw handlers; the rest of Go's handles test: several methods with a failing one, everything by type or from the callback, dependencies from the call (slice, optional, strict and optional strict), any response type, instance and inferred answers, functions, async handlers and dependencies |
 | `tests/constraints.rs` (17) | port of Go's constraint test (No Constraints Resolve/ResolveAll/Context, Named Resolve/ResolveAll/Inject, Metadata Resolve/ResolveAll/Inject, Qualifier); metadata must match every pair, qualifiers by type, constraints not reaching nested calls, stored and `with` values ignoring constrained calls, layered constraints combining; custom, required and implied constraints on commands; callback and binding constraint accessors |
 | `tests/provides_for.rs` (9) | port of Go's `provides.For` test (Default, Constructor, Method, Interface, Hierarchy); direct requests get the default; `for_type` on the immediate parent only and `for_graph` on any ancestor; `for_type` naming a trait the parent implements |
 | `tests/variance.rs` (22) | declared assignability: a `&dyn Trait` handler receiving two declared message types, undeclared types and setups not matching, several traits per type, `command_all` across concrete and trait handlers in registration order, a custom contravariant policy, layers and context handlers; covariant providers (`resolve`, `resolve_all`, a `single` shared with the exact key, `#[creates]`); `implements` on handlers; implied resolution of stored, layered and root values, injection, captive checks, registered instances, inference still explicit; discovery of derived upcasts; ports of Go's Contravariant, Contravariant Explicit, Covariant, ResolveAll Covariant and Build Covariant cases |
-| `tests/provides.rs` (8) | providers, constructors, `#[init]`, lifestyles, fallible constructors, `implements(dyn Trait)`, named, cycle detection |
+| `tests/provides.rs` (18) | providers, constructors, `#[init]`, lifestyles, fallible constructors, `implements(dyn Trait)`, named, cycle detection; the rest of Go's provides test: implied and layered values, keys in constructors and methods, a provider that skips and fails, constructor values from the call, strict lists, no constructor, functions, open singles and scoped by type and name, async constructors, inits and arguments |
 | `tests/handle_context.rs` (7) | `&HandleContext` parameters: `greedy()` under `command`, `command_all` and `broadcast`; callback, key and policy; a provider reading the requested key (typed and string keys); an open provider reading its binding; a constructor; a free function |
 | `tests/callbacks.rs` (17) | port of Go's callback test (`#Result` single and multiple, async results, `#ReceiveResult`): typed results, `receive` with `many`, `Unit` and `Stop`; `Callback::builder` (input, erased input, named, many, groups, attachment); not handled without an error; a hand-written handler responding |
 | `tests/metadata.rs` (5) | binding metadata: `#[meta]` on a method and on the handler (every binding, constructor included), the method's first, a filter and a handler method reading it |
-| `tests/filters.rs` (18) | port of Go's filter test: order, a handler that filters itself, abort (falling through to the next binding), `skip_filters` + `required`, `order = N`, unresolvable filters, handler and global filters, merged `FilterOptions`, compound filters; `pipe_with` (later filters, dependencies and effects see the composer, earlier ones don't), `fail`, the stages of the built-in filters; `FilterSet`: add, remove and clear between and during calls, `required` and `skip_filters`, not for `Provides`, duplicates, a `single` handler with a tuple field |
+| `tests/filters.rs` (19) | port of Go's filter test: order, a handler that filters itself, abort (falling through to the next binding), `skip_filters` + `required`, `order = N`, unresolvable filters, handler and global filters, merged `FilterOptions`, compound filters; `pipe_with` (later filters, dependencies and effects see the composer, earlier ones don't), `fail`, the stages of the built-in filters; `FilterSet`: add, remove and clear between and during calls, `required` and `skip_filters`, not for `Provides`, duplicates, a `single` handler with a tuple field; a `single` handler behind a filter |
 | `tests/async.rs` (7) | async methods everywhere, `Send` futures, async filters, `Lazy`, `single` across 8 threads, cancelled construction |
 | `tests/scoped.rs` (21) | per-context instances, stored values, per-request data, captive dependencies, `end()`/drop, `Context` injection, the `rooted` lifestyle (by hand and with the macro, release with the root, captive), handlers added to a context (visibility, providers, nearest first, captive, release); captives of a `rooted` holder (scoped directly and through a transient, from a child and the root; stored values, context handlers and per-call values, the root's allowed; along an axis; rooted and single dependencies allowed) and of `Lazy` (held by a `single` or `rooted`, scoped and stored, a transient's unaffected) |
 | `tests/lifestyle.rs` (10) | custom lifestyles: per thread on a handler, a constructor and a free function, across threads and child contexts; per key on a method and an open provider, seeing the binding and key; not creating (unhandled), a failed creation not reused, not captive, `Lifestyle::Custom` on the binding; `Error::ScopeInactive` for scoped and rooted instances (cached too) from ending contexts, other callbacks still handled, an ended context's `ContextEnded` |
@@ -1843,11 +1845,11 @@ ctx.shutdown().await?;
 | `tests/policies.rs` (7) | `Maps` (types and formats), `Creates`, custom contravariant/covariant policies, isolation, variance misuse |
 | `tests/maps.rs` (19) | port of Go's maps test: `It` (Out, Into in place, IntoPtr as a returned value replacing the target, Open with an `Instance` result, ToMap, FromMap, Format with `to`/`from` and `map_into` under a `Format` constraint, All, Invalid as invalid formats), `Format` (StartsWith, EndsWith, Pattern with the `regex` feature); direction, formats vs plain maps, params, `*` on bindings and calls, parsing, `map_into` with nothing to map, `Format::to` panicking |
 | `tests/request_all.rs` (6) | `request_all`: every response in order (several per handler, commands adding nothing), nothing handling, only commands (empty), a wrong response type, a failure (Go's `ExecuteAll` error case); `PolicyCall::request_all` for a custom policy and `Maps`, wrong variance |
-| `tests/creates.rs` (8) | port of Go's creates test (Invariant, Key, InferKey, MultipleKeys, MultipleKeyCallbacks); a keyed binding answering only its key, repeated keys on `#[provides]`, `Scheduler`'s api types (Go's `Scheduler.New`) |
+| `tests/creates.rs` (9) | port of Go's creates test (Invariant, Key, InferKey, MultipleKeys, MultipleKeyCallbacks); a keyed binding answering only its key, repeated keys on `#[provides]`, `Scheduler`'s api types (Go's `Scheduler.New`), a type that creates itself (Go's Infer and Returns Promise) |
 | `tests/effects.rs` (20) | ports of Go's cascade test (reservations, also through `send` and `post`) and effect test (single, multiple, errors); groups (concurrent, first failure after all finish), `ensure` mixing types; `Async` (runs after the call, what it sees of it, `on_error`, services, no spawner); publish, custom effects, skipping, failures, provider cascades, `Cascade::with_handler` |
 | `tests/batch.rs` (17) | port of Go's batch test, completion results (order, tags, none when the batch fails), deferred results, failures, no batch after completion, await-inside guard, `no_batch`, batch tags, batchers that are also handlers |
 | `tests/validates.rs` (20) | port of Go's validates test: `Outcome` paths and formatting, groups, the filter, output validation, the outcome set on the source, self-validating types (`validate_me`, an open validator on `&dyn ValidateMe`) |
-| `tests/validates_validator.rs` (6) | `validator` adapter (feature): field, nested and list paths, message/code, alongside `#[validates]`, a failure stops later validators, other types ignored, the filter |
+| `tests/validates_validator.rs` (7) | `validator` adapter (feature): field, nested and list paths, message/code, alongside `#[validates]`, a failure stops later validators, other types ignored, the filter; Go's `play` users, with attributes and with a hand-written `Validate` |
 | `tests/validates_garde.rs` (6) | `garde` adapter (feature): the same cases as `validates_validator.rs` |
 | `tests/api.rs` (31) | port of Go's api tests: post/send/publish (panics, publish to all), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access; not created implicitly; the same by key, injected with `#[key]`), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes and their `RouteReply`s) |
 | `tests/json.rs` (36) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding, untyped arrays into `Vec<Instance>`), the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes), nested `json::Any`/`Poly<T>` fields (exact round trips, `$type`/`$values`, unknown ids, unregistered types, wrong ids, inside a message payload, outside the codec) and `Poly<dyn Trait>` fields (round trip with trait calls, a type without the cast, an unregistered concrete type); type ids from `#[creates]` `JsonType`s (several keys, `*id`, `[]id`, `$type`, nested, in messages, ids nothing creates); Go's primitive ids round-tripping; `Vec<json::Any>` as `[]interface {}` |
@@ -1862,7 +1864,7 @@ ctx.shutdown().await?;
 | `tests/login.rs` (17) | `security` feature, the login context (S5): rollback in reverse order, logout order, cached subject and modules, unknown module, factory errors, invalid flow; port of Go's login test (S6): succeed, fail, recover, no modules, logout, login required; with `config`: flows and configurations from a file and the environment, a configured flow, a missing flow, an empty path |
 | `tests/password.rs` (9) | `security` + `config` features, port of Go's password login test: json and environment configurations, success and failure (with logout), missing username and password, invalid `credentials` options, `Credentials` verification and redacted `Debug`, provided verifiers, the module on its own |
 | `tests/jwt.rs` (16) | `jwt` feature: principals and claims from a token, expired token, wrong audience, wrong issuer, wrong signature, key choice by `kid`, a `Token` credential with `login_with`, missing and empty tokens, a module over a `DecodingKey`, invalid options; with `jwks`, against a local http server: key by `kid` and caching, refetch for an unknown `kid`, refetch after the ttl, an unreachable url, login with `jwks.uri` |
-| `tests/content.rs` (17) | `content` feature: parsing, formatting and json detection of media types, headers from metadata, part and container builders (filenames, metadata strings, errors), write builder defaults and boundaries; the multipart writer (exact form-data output, mixed with `Content-Id` and `start`, json values, empty containers, errors) and reader (form-data and mixed round trips, a handwritten `multipart/related` body, an empty main part, errors); `MultipartMapper` both ways by format (subtype and boundary from it, a missing one, other messages, wildcards) |
+| `tests/content.rs` (18) | `content` feature: parsing, formatting and json detection of media types, headers from metadata, part and container builders (filenames, metadata strings, errors), write builder defaults and boundaries; the multipart writer (exact form-data output, mixed with `Content-Id` and `start`, json values, empty containers, errors) and reader (form-data and mixed round trips, a handwritten `multipart/related` body, an empty main part, errors); `MultipartMapper` both ways by format (subtype and boundary from it, a missing one, other messages, wildcards); part bodies mapped by their media type |
 | `tests/schema.rs` (2) | `openapi` feature: the `MessageSchema` metadata of `#[handles]` bindings (responses inside `Result`, `Option` and `Effects`, lists, commands, types without a schema), on methods and free functions |
 | `tests/discover.rs` (1) | link-time discovery |
 | `tests/setup.rs` (29) | port of Go's setup test (Specs, ExcludeSpecs, Installs once, Installs and Overrides Dependencies, Errors, Startup and Shutdown Timeout); breadth-first order, duplicates, closures, sets, direct registrations before features; after-install hooks; observed bindings; bootstraps: concurrent startup, reverse shutdown, partial failures, dependencies, ending the root with and without a spawner |
@@ -1879,6 +1881,22 @@ ctx.shutdown().await?;
 | `miruken-http/tests/serve.rs` (13; 11 without `security`) | `serve`, `app` and `Server`: a round trip until the context ends, an address in use, finishing requests when stopped, each timeout (headers, body, handler, a client that doesn't read, idle), the header limit, the installed `Authentication`, and in a pipeline |
 | `miruken-http/tests/poly.rs` (9) | end to end (port of Go's `poly_test` `Route` cases): a client context routing to a server on `127.0.0.1:0` with validated `CreateTeam` handlers; send (and the published `TeamCreated` seen by `GetTeamNotifications`), publish, a routed `ConcurrentBatch` with one request, one failing request and a mix, the same through `ctx.batch`, validation errors (422 → `Error::Validation`), an unknown format (415) |
 | `tests/ui.rs` (1) | `trybuild` compile-fail cases in `tests/ui/`: `#[init]` without a receiver, `&mut self` and `self` by value on `#[handles]`, conflicting lifestyles (`lifestyle = ..` included), `#[derive(Options)]` on an enum or with an unknown option, `#[maps]` with `key`, an empty format or both `to` and `from`, `disposable` with `no_constructor`, `filters_from` given twice or naming a field that isn't a `FilterSet`, `ensure` on a type that isn't an `Effect` |
+
+**Go cases that can't apply.** Every other case of miruken-go's tests has a Rust test. These don't, and the
+Rust test file named says so too:
+
+| Go case | File | Why |
+|---|---|---|
+| `handles_test` PointerIndirect | `tests/handles.rs` | messages are always passed by reference |
+| `handles_test` EverythingSpec | `tests/handles.rs` | a second syntax for the same binding; there is one here |
+| `handles_test` Metadata/Invalid, Invalid; `provides_test` Invalid | `tests/handles.rs`, `tests/provides.rs` | these don't compile (`tests/ui/`) |
+| `handles_test` Execute/Mixed | `tests/handles.rs` | a method has one role |
+| `options_test` Errors (Nil Options, Not Struct Options) | `tests/options.rs` | these don't compile |
+| `validates_test` Cannot add path outcome directly | `tests/validates.rs` | errors are messages, so an `Outcome` can't be added as one |
+| `log_test` Build, verbosity | `tests/logs.rs` | the `tracing` subscriber is global, so no logger is resolved from a context |
+| `message_test` Success, Failure | `tests/api.rs` | the `either` monad, `Result` here |
+| `runtime_test`, `promise/test`, `either/test`, `internal/*/test` | none | reflection helpers, promises and slices helpers that Rust doesn't need |
+| every `feature_test.go` | `tests/setup.rs` | generated handler lists without cases |
 
 ---
 
@@ -3992,6 +4010,56 @@ reader).
     blames the client and shows it the configuration.
 - **Verification:** the five CI commands pass, with 4 new tests in `miruken-http/tests/auth.rs`.
 
+### 71. T1: the remaining core tests
+
+- **Request.** TASKS.md T1: a Rust equivalent, or a reason, for every case in Go's `test/` and `context/test/`.
+- **What was missing.** Most cases were ported with their features. Added: in `tests/handles.rs` Multiple,
+  Everything, EverythingImplicit, the Dependencies cases with values from the call, Execute (any type, All),
+  Function Binding and the async cases; in `tests/provides.rs` Implied, NotHandledReturnNil, Key, Open, OpenScoped,
+  Multiple, Specification, Constructor, With, Function Binding and the async cases; Infer and Returns Promise in
+  `tests/creates.rs`; a filtered `single` in `tests/filters.rs`; No Batch After Await in `tests/batch.rs`. The
+  context, constraint, graph, options, result, callback and effect tests were complete.
+- **A bug.** A `#[strict] Vec<Arc<T>>` that nothing provides was an empty `Vec`. In Go it is unresolved, so the
+  binding doesn't apply, and StrictSlice checks that. The port now does the same, and `Option<Vec<Arc<T>>>` is a
+  dependency for Go's `args.Optional` with `args.Strict`. **This is a breaking change** for a handler that relied
+  on the empty `Vec`.
+- **Not applicable:** PointerIndirect, EverythingSpec, Metadata/Invalid, Execute/Mixed and Invalid of the handles
+  test, Invalid of the provides test, Errors of the options test, and all of `runtime_test.go`. The Tests section has
+  the reasons.
+- **Ported with another outcome:**
+  - Execute/BestEffort is `Error::NoResponse` instead of a zero value.
+  - No Batch After Completed: awaiting a batched result in the batch's own body fails, where Go completes the batch
+    meanwhile.
+  - Lists/Array: a provider returns a `Vec`, not an array.
+- **Verification:** see T3.
+
+### 72. T2: the remaining package tests
+
+- **Request.** TASKS.md T2: the same for the config, logs, security, validation, http, setup, `provides.For` and maps
+  tests.
+- **What was missing.** Only `validates/play`'s users with and without tags, now in `tests/validates_validator.rs`.
+  Go gives the rules of an untagged type to a validator; here they are a hand-written `validator::Validate`. The
+  test compares which rule fails on which field, not Go's message texts.
+- **Not applicable:** Build and verbosity of the log test, and Cannot add path outcome directly of the validates test.
+- **Verification:** see T3.
+
+### 73. T3: the feature map
+
+- **Request.** TASKS.md T3: every row of `GO_FEATURE_MAP.md` ✅, or ➖ with the reason.
+- **Decisions.**
+  - Most open rows were stale: X1 to X4, Y1, Y2 and U4 had landed without updating them.
+  - **Parts of multipart bodies that aren't json** were a real gap. Go maps them by their media type, and since W3
+    the formats to do that with exist, so `write_multipart` and `read_multipart` use them. A nested multipart main
+    part stays bytes, so that a body can't make the mapper recurse. A main part nothing decodes stays bytes too.
+  - Two rows were split, so that what can't be ported has its own ➖ row: `maps` overrides inside nested polymorphic
+    json fields, and multipart over readers and writers. Nil slices and zero values for a missing configuration path
+    are ➖ as well.
+  - The links of the Source column had drifted from the code. They were traced back to the line they first pointed
+    at and updated.
+  - None of the "Decisions needed" in TASKS.md was resolved by a task, so all four stay.
+- **Verification (T1 to T3):** the five CI commands pass. 22 new tests.
+
 ### Possible next steps
 
-See [TASKS.md](TASKS.md) for the remaining work, split into self-contained tasks.
+Every task in [TASKS.md](TASKS.md) is done. What is left there needs a decision from the project owner first (its
+"Decisions needed" section).

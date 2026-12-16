@@ -520,3 +520,76 @@ fn multipart_formats_are_mapped() {
         assert!(result.is_err());
     }
 }
+
+/// Go's `MultipartMapper` maps the bodies of parts by their media type.
+#[test]
+fn part_bodies_are_mapped_by_their_media_type() {
+    use miruken::api::Message;
+    use miruken::handler;
+
+    #[derive(Debug, PartialEq)]
+    struct Pair(String, String);
+
+    #[derive(Default)]
+    struct PairText;
+
+    #[handler]
+    impl PairText {
+        #[maps(to = "text/plain")]
+        fn write(message: &Message) -> Option<Vec<u8>> {
+            let Pair(a, b) = message.get()?;
+            Some(format!("{a}={b}").into_bytes())
+        }
+
+        #[allow(clippy::ptr_arg)]
+        #[maps(from = "text/plain")]
+        fn read(body: &Vec<u8>) -> Result<Message, Error> {
+            let text = String::from_utf8(body.clone()).map_err(Error::failed)?;
+            let (a, b) = text
+                .split_once('=')
+                .ok_or_else(|| Error::Invalid("not a pair".into()))?;
+            Ok(Message::new(Pair(a.into(), b.into())))
+        }
+    }
+
+    let ctx = Setup::new()
+        .install(json::Feature::new())
+        .handler::<PairText>()
+        .build();
+    let json = Json::new(&ctx);
+    let part = |body: Pair| {
+        Part::builder()
+            .media_type("text/plain; charset=utf-8")
+            .body(body)
+            .build()
+            .unwrap()
+    };
+    let container = PartContainer::write_builder()
+        .media_type("mixed")
+        .main_part(part(Pair("a".into(), "b".into())))
+        .add_part("other", part(Pair("c".into(), "d".into())))
+        .build()
+        .unwrap();
+    let (content_type, body) = block_on(write_multipart(&container, &json)).unwrap();
+    let read = block_on(read_multipart(&content_type, body, &json)).unwrap();
+    assert_eq!(
+        *read.body().unwrap().get::<Pair>().unwrap(),
+        Pair("a".into(), "b".into())
+    );
+    // Only the main part is decoded.
+    let other = read.parts()["other"][0].body().unwrap();
+    assert_eq!(*other.get::<Vec<u8>>().unwrap(), b"c=d");
+
+    let read = |media_type: &str, body: &str| {
+        let body = format!("--b\r\nContent-Type: {media_type}\r\n\r\n{body}\r\n--b--\r\n");
+        block_on(read_multipart("multipart/mixed; boundary=b", body, &json))
+    };
+    // A failing mapper fails the read; without a mapper the bytes are kept.
+    let err = read("text/plain", "nothing").unwrap_err();
+    assert_eq!(err.to_string(), "not a pair");
+    for media_type in ["text/csv", "multipart/mixed; boundary=c"] {
+        let read = read(media_type, "x").unwrap();
+        let body = read.body().unwrap().get::<Vec<u8>>().unwrap();
+        assert_eq!(*body, b"x", "{media_type}");
+    }
+}

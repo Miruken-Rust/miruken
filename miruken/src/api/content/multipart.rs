@@ -8,12 +8,12 @@ use bytes::Bytes;
 use serde_json::Value;
 
 use super::{
-    body_bytes, canonical_header_key, format_media_type, is_json, new_header, parse_media_type,
-    Content, Part, PartContainer,
+    body_bytes, canonical_header_key, format_media_type, is_json, media_type_format, new_header,
+    parse_media_type, Content, Part, PartContainer,
 };
 use crate::api::json::Json;
 use crate::api::Message;
-use crate::maps::{Format, FormatRule};
+use crate::maps::{Direction, Format, FormatRule};
 use crate::{handler, Error, HandleContext, Instance};
 
 fn missing_boundary() -> Error {
@@ -60,7 +60,8 @@ fn valid_boundary(boundary: &str) -> bool {
 /// Bodies of `Vec<u8>`, `String`, `&'static str` and `bytes::Bytes` are written as
 /// they are. Other bodies are encoded by the part's media type: json media types
 /// through `json` (a `serde_json::Value` as it is, anything else with
-/// [`Json::to_vec_any`], so registered types only). Anything else fails with
+/// [`Json::to_vec_any`], so registered types only), others by the `#[maps(to = "x/y")]`
+/// method from a [`Message`] to `Vec<u8>` for that type. A body nothing encodes fails with
 /// [`Error::Content`], as does a media type that isn't `multipart/*`.
 pub async fn write_multipart(
     container: &PartContainer,
@@ -175,11 +176,46 @@ async fn encode_body(part: &Part, json: &Json<'_>) -> Result<Vec<u8>, Error> {
         }
         return json.to_vec_any(body).await;
     }
+    if let (Some(format), Some(message)) = (
+        part_format(part.media_type(), Direction::To),
+        Message::from_instance(body.clone()),
+    ) {
+        match json.composer().map_to::<Vec<u8>>(&message, format).await {
+            Err(Error::NotHandled { .. }) => {}
+            encoded => return encoded,
+        }
+    }
     Err(Error::Content(format!(
         "multipart: can't encode a {} body as {:?}",
         body.type_name(),
         part.media_type()
     )))
+}
+
+/// The format that maps a part's body, unless it has none: no (valid) media type, or a
+/// nested multipart, which is left as it is so that a body can't make the mapper recurse.
+fn part_format(media_type: &str, direction: Direction) -> Option<Format> {
+    let mt = parse_media_type(media_type).ok()?;
+    if mt.type_() == mime::MULTIPART {
+        return None;
+    }
+    media_type_format(media_type, direction).ok()
+}
+
+/// The main part's body, decoded by its media type; the bytes if nothing decodes it.
+async fn decode_body(media_type: &str, bytes: &[u8], json: &Json<'_>) -> Result<Instance, Error> {
+    if is_json(media_type) {
+        return json.decode_slice_any(bytes).await;
+    }
+    let bytes = bytes.to_vec();
+    if let Some(format) = part_format(media_type, Direction::From) {
+        match json.composer().map_from::<Message>(&bytes, format).await {
+            Ok(message) => return Ok(message.instance().clone()),
+            Err(Error::NotHandled { .. }) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Instance::new(bytes))
 }
 
 /// Decodes a `multipart/*` body (Go's `MultipartMapper.Read`), given its
@@ -191,7 +227,9 @@ async fn encode_body(part: &Part, json: &Json<'_>) -> Result<Vec<u8>, Error> {
 /// becomes an array) and its file name comes from `Content-Disposition` or
 /// `Content-Filename`. A json main part is decoded with
 /// [`Json::decode_slice_any`] (typed by its discriminator, else a
-/// `serde_json::Value`); other bodies are kept as `Vec<u8>`.
+/// `serde_json::Value`), one of another media type by the `#[maps(from = "x/y")]` method
+/// from `Vec<u8>` to a [`Message`] for that type. Without one it stays a `Vec<u8>`, as the
+/// bodies of the other parts do.
 ///
 /// Fails with [`Error::Content`] for a media type that isn't `multipart/*` or has
 /// no boundary, and for a malformed body.
@@ -259,12 +297,7 @@ pub async fn read_multipart(
             };
         if is_main {
             if !bytes.is_empty() {
-                let body = if is_json(&media_type) {
-                    json.decode_slice_any(&bytes).await?
-                } else {
-                    Instance::new(bytes.to_vec())
-                };
-                part = part.body_instance(body);
+                part = part.body_instance(decode_body(&media_type, &bytes, json).await?);
             }
             builder = builder.main_part(part.build()?);
             have_main = true;

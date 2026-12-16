@@ -1,4 +1,7 @@
-//! The `security` feature: subjects, principals, authorization and login modules.
+//! The `security` feature: subjects, principals, authorization and login modules. Ports
+//! miruken-go `security/test/subject_test.go` and
+//! `security/authorizes/test/authorizes_test.go`; the latter's `feature_test.go` is a
+//! generated handler list without cases.
 #![cfg(feature = "security")]
 
 use std::sync::{Arc, Mutex};

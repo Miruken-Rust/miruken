@@ -1,4 +1,9 @@
-//! The `logs` feature: `tracing` spans and events around handled callbacks.
+//! The `logs` feature: `tracing` spans and events around handled callbacks. Ports
+//! miruken-go `logs/test/log_test.go` (CtorDependency, MethodDependency,
+//! MethodDependencyAsync, Suppressed).
+//!
+//! Not applicable: "Build" and "verbosity" resolve the root logger from the context. The
+//! `tracing` subscriber is global; `Logger::named` makes a logger without a context.
 #![cfg(feature = "logs")]
 
 use std::collections::BTreeMap;

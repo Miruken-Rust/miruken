@@ -119,7 +119,8 @@ impl DepSpec {
 /// | `Arc<T>`           | required, first provider wins                 | `foo *Foo`                     |
 /// | `Option<Arc<T>>`   | optional                                      | `*struct{ args.Optional }`     |
 /// | `Vec<Arc<T>>`      | every provider, possibly empty                | `foos []*Foo`                  |
-/// | `#[strict] Vec<..>`| a provider of the whole `Vec<Arc<T>>`         | `*struct{ args.Strict }`       |
+/// | `#[strict] Vec<..>`| a provider of the whole `Vec<Arc<T>>`, required | `*struct{ args.Strict }`     |
+/// | `#[strict] Option<Vec<..>>` | the same, optional                   | `args.Strict`, `args.Optional` |
 /// | `Lazy<T>`          | resolved on demand with `.get().await`        | `*promise.Promise[*Foo]`       |
 /// | `Composer`         | the composer for further calls                | `composer miruken.Handler`     |
 ///
@@ -150,15 +151,25 @@ impl<T: ?Sized + Send + Sync + 'static> Dependency for Option<Arc<T>> {
 
 impl<T: ?Sized + Send + Sync + 'static> Dependency for Vec<Arc<T>> {
     async fn resolve(composer: &Composer, spec: &DepSpec) -> Result<Self, Error> {
+        Option::<Vec<Arc<T>>>::resolve(composer, spec)
+            .await?
+            .ok_or_else(|| Error::unresolved(spec.describe::<Vec<Arc<T>>>(), "no provider found"))
+    }
+}
+
+/// Every provider, so never `None`, unless the parameter is `#[strict]`: then `None` when
+/// nothing provides the whole `Vec`.
+impl<T: ?Sized + Send + Sync + 'static> Dependency for Option<Vec<Arc<T>>> {
+    async fn resolve(composer: &Composer, spec: &DepSpec) -> Result<Self, Error> {
         if spec.strict {
             Ok(spec
                 .lookup::<Vec<Arc<T>>>(composer, false)
                 .await?
                 .into_iter()
                 .next()
-                .map_or_default(|all| (*all).clone()))
+                .map(|all| (*all).clone()))
         } else {
-            spec.lookup::<T>(composer, true).await
+            spec.lookup::<T>(composer, true).await.map(Some)
         }
     }
 }

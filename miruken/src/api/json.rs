@@ -1120,6 +1120,12 @@ pub struct Json<'c> {
 }
 
 impl<'c> Json<'c> {
+    /// The composer values are mapped through.
+    #[cfg(feature = "content")]
+    pub(crate) fn composer(&self) -> &'c Composer {
+        self.composer
+    }
+
     pub fn new(composer: &'c Composer) -> Self {
         Json {
             composer,

@@ -1,5 +1,5 @@
 //! Port of miruken-go `config/koanf/test/provider_test.go` (the scenarios that don't
-//! depend on koanf), over `ValueProvider`.
+//! depend on koanf), over `ValueProvider`. Its "Env" case is in `config_rs.rs`.
 #![cfg(feature = "config")]
 
 use std::sync::{Arc, Mutex};

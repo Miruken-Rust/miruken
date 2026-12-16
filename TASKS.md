@@ -180,9 +180,9 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] W2 | HTTP handlers and middleware resolved through miruken | — |
 | [x] W3 | HTTP content negotiation, `api::Content` and multipart | Q2 |
 | [x] W4 | OpenAPI from bindings, servers, OAuth, bundled UI | U4 |
-| [ ] T1 | Port the remaining core tests | R2, B6, D3, K2, A2, Q4, X6, Y2, F1, E2, U4 |
-| [ ] T2 | Port the remaining package tests | N3, L3, S10, V3, W2, W3, W4, U2, U3 |
-| [ ] T3 | Reconcile the feature map | T1, T2 |
+| [x] T1 | Port the remaining core tests | R2, B6, D3, K2, A2, Q4, X6, Y2, F1, E2, U4 |
+| [x] T2 | Port the remaining package tests | N3, L3, S10, V3, W2, W3, W4, U2, U3 |
+| [x] T3 | Reconcile the feature map | T1, T2 |
 
 ---
 

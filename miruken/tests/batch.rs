@@ -1,4 +1,9 @@
 //! Batching. Ports miruken-go `test/batch_test.go`.
+//!
+//! "No Batch After Completed" differs: Go awaits a batched promise in the body of a
+//! `BatchAsync`, which completes the batch meanwhile. Here that fails at once
+//! (`awaiting_inside_the_batch_fails_instead_of_hanging`), and a batch composer kept after
+//! the batch no longer batches (`no_batch_after_completed`).
 
 use std::sync::{Arc, Mutex};
 
@@ -203,6 +208,10 @@ fn batched_results_settle_on_completion() {
             .unwrap();
         assert_eq!(pending.await.unwrap(), "hello batch");
         assert_eq!(deliveries(&ctx).await, [vec!["hello".to_string()]]);
+
+        // Go's "No Batch After Await".
+        let after: Deferred<String> = ctx.request(&ConfirmSend("hello")).await.unwrap();
+        assert_eq!(after.await.unwrap(), "hello");
     })
 }
 
