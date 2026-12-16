@@ -461,7 +461,7 @@ fn read_errors() {
         &json,
     ))
     .unwrap_err();
-    assert!(matches!(err, Error::Failed(_)));
+    assert!(matches!(err, Error::Content(_)));
 
     // A json main part with an unknown discriminator fails like json does.
     let body = "--b\r\nContent-Type: application/json\r\n\r\n{\"@type\":\"nope\"}\r\n--b--\r\n";
@@ -472,4 +472,51 @@ fn read_errors() {
     ))
     .unwrap_err();
     assert!(matches!(err, Error::Json(_)));
+}
+
+// ================================================================ map formats
+
+#[test]
+fn multipart_formats_are_mapped() {
+    use miruken::api::content::media_type_format;
+    use miruken::api::Message;
+    use miruken::maps::{Direction, Format};
+
+    let ctx = Setup::new().install(json::Feature::new()).build();
+    let part = Part::builder()
+        .media_type("image/png")
+        .body(vec![1u8, 2])
+        .build()
+        .unwrap();
+    let container = PartContainer::write_builder()
+        .add_part("photo", part)
+        .build()
+        .unwrap();
+    let to = media_type_format("multipart/mixed; boundary=xyz", Direction::To).unwrap();
+
+    // The format decides the subtype and the boundary, for a container or a message of it.
+    let body: Vec<u8> = block_on(ctx.map_to(&container, to.clone())).unwrap();
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.starts_with("--xyz\r\n"), "{text}");
+    assert!(text.contains("Content-Id: photo\r\n"), "{text}");
+    let same: Vec<u8> = block_on(ctx.map_to(&Message::new(container), to.clone())).unwrap();
+    assert_eq!(same, body);
+
+    let message: Message = block_on(ctx.map_from(&body, to.flip_direction())).unwrap();
+    let read = message.get::<PartContainer>().unwrap();
+    // Without a `start`, the first part is the main one.
+    let photo = read.body().unwrap();
+    assert_eq!(*photo.get::<Vec<u8>>().unwrap(), [1, 2]);
+
+    // No boundary, other messages, and wildcards.
+    let bare = Format::to("multipart/mixed");
+    let error = block_on(ctx.map_to::<Vec<u8>>(read, bare)).unwrap_err();
+    assert!(matches!(error, Error::Content(_)), "{error}");
+    for (message, format) in [
+        (Message::new(1u32), to),
+        (Message::new(read.clone()), Format::to("*")),
+    ] {
+        let result = block_on(ctx.map_to::<Vec<u8>>(&message, format));
+        assert!(result.is_err());
+    }
 }

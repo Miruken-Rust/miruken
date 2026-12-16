@@ -24,10 +24,13 @@
 //! assert_eq!(container.parts()["photo"].len(), 1);
 //! # Ok::<(), miruken::Error>(())
 //! ```
+//!
+//! [`MultipartMapper`] offers both as `#[maps]` methods for the `multipart/*` formats, so
+//! `ctx.map_to::<Vec<u8>>(&container, media_type_format(..)?)` writes one.
 
 mod multipart;
 
-pub use multipart::{read_multipart, write_multipart};
+pub use multipart::{read_multipart, write_multipart, MultipartMapper};
 
 use std::any::Any;
 use std::collections::hash_map::RandomState;
@@ -39,6 +42,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
+use crate::maps::{Direction, Format};
 use crate::{Error, Instance};
 
 /// Content metadata: header names to values. A value is a string, or an array of
@@ -75,6 +79,56 @@ pub fn parse_media_type(media_type: &str) -> Result<mime::Mime, Error> {
         .trim()
         .parse::<mime::Mime>()
         .map_err(|e| Error::Content(format!("invalid media type {media_type:?}: {e}")))
+}
+
+/// The map [`Format`] for a media type, with its parameters as params (Go's
+/// `api.ParseMediaType`): what a `Content-Type` is mapped from, or a body mapped to.
+/// Fails with [`Error::Content`] when the media type is malformed.
+///
+/// ```
+/// use miruken::api::content::media_type_format;
+/// use miruken::maps::Direction;
+///
+/// let format = media_type_format("multipart/mixed; boundary=xyz", Direction::From)?;
+/// assert_eq!(format.name(), "multipart/mixed");
+/// assert_eq!(format.get_param("boundary"), Some("xyz"));
+/// # Ok::<(), miruken::Error>(())
+/// ```
+pub fn media_type_format(media_type: &str, direction: Direction) -> Result<Format, Error> {
+    let mt = parse_media_type(media_type)?;
+    let format = Format::parse(direction, mt.essence_str())?;
+    Ok(mt.params().fold(format, |format, (name, value)| {
+        format.param(name.as_str().to_ascii_lowercase(), value.as_str())
+    }))
+}
+
+/// `body` as raw bytes, when it holds a `Vec<u8>`, `String`, `&'static str` or
+/// `bytes::Bytes`; `None` for a value that needs encoding.
+pub fn body_bytes(body: &Instance) -> Option<Vec<u8>> {
+    if let Some(bytes) = body.get::<Vec<u8>>() {
+        return Some((*bytes).clone());
+    }
+    if let Some(text) = body.get::<String>() {
+        return Some(text.as_bytes().to_vec());
+    }
+    if let Some(text) = body.get::<&'static str>() {
+        return Some(text.as_bytes().to_vec());
+    }
+    body.get::<bytes::Bytes>().map(|bytes| bytes.to_vec())
+}
+
+/// `media_type` (default `multipart/form-data`) with a random `boundary` unless it has
+/// one.
+fn with_boundary(media_type: &str) -> Result<String, Error> {
+    let media_type = match media_type.trim() {
+        "" => "multipart/form-data",
+        media_type => media_type,
+    };
+    let mt = parse_media_type(media_type)?;
+    Ok(match mt.get_param(mime::BOUNDARY) {
+        Some(_) => media_type.to_owned(),
+        None => format!("{media_type}; boundary={}", random_boundary()),
+    })
 }
 
 fn is_token_char(c: char) -> bool {
@@ -347,6 +401,19 @@ impl PartContainer {
     pub fn main_part(&self) -> Option<&Part> {
         self.main.as_ref()
     }
+
+    /// The `Content-Type` to write it with: its media type (default
+    /// `multipart/form-data`), with a random `boundary` unless it has one. Fails with
+    /// [`Error::Content`] when the media type is malformed or isn't `multipart/*`.
+    pub fn content_type(&self) -> Result<String, Error> {
+        let content_type = with_boundary(&self.media_type)?;
+        if parse_media_type(&content_type)?.type_() != mime::MULTIPART {
+            return Err(Error::Content(format!(
+                "multipart: {content_type:?} is not a multipart media type"
+            )));
+        }
+        Ok(content_type)
+    }
 }
 
 impl Content for PartContainer {
@@ -468,18 +535,12 @@ impl WritePartsBuilder {
     pub fn build(self) -> Result<PartContainer, Error> {
         let mut container = self.inner.build()?;
         let media_type = container.media_type.trim();
-        let mut media_type = match media_type {
-            "" => "multipart/form-data".to_owned(),
+        let media_type = match media_type {
+            "" => String::new(),
             mt if mt.to_ascii_lowercase().starts_with("multipart/") => mt.to_owned(),
             mt => format!("multipart/{mt}"),
         };
-        if parse_media_type(&media_type)?
-            .get_param(mime::BOUNDARY)
-            .is_none()
-        {
-            media_type = format!("{media_type}; boundary={}", random_boundary());
-        }
-        container.media_type = media_type;
+        container.media_type = with_boundary(&media_type)?;
         Ok(container)
     }
 }

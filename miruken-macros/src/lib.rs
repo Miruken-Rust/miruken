@@ -1376,6 +1376,8 @@ fn binding_modifiers(m: &MethodInfo) -> TokenStream2 {
 fn gen_method_binding(m: &MethodInfo, key_opt: Option<&LitStr>) -> syn::Result<TokenStream2> {
     let mut args = Args::default();
     let (policy, key, input);
+    // The message of a `#[handles]` method, when it is one concrete type.
+    let mut message = None;
 
     match m.role {
         Role::Handles => {
@@ -1398,6 +1400,7 @@ fn gen_method_binding(m: &MethodInfo, key_opt: Option<&LitStr>) -> syn::Result<T
             } else {
                 key = quote_spanned!(elem.span()=> ::miruken::Key::of::<#elem>());
                 input = quote!(let __input = __inv.input::<#elem>()?;);
+                message = Some(elem);
             }
             args.call.push(quote!(__input));
             gen_dependencies(&m.params[1..], "m", &mut args);
@@ -1437,7 +1440,7 @@ fn gen_method_binding(m: &MethodInfo, key_opt: Option<&LitStr>) -> syn::Result<T
         if m.role == Role::Provides {
             return Err(syn::Error::new(m.span, "#[provides] must return a value"));
         }
-        return Ok(finish_method(
+        let binding = finish_method(
             m,
             &policy,
             &key,
@@ -1445,7 +1448,8 @@ fn gen_method_binding(m: &MethodInfo, key_opt: Option<&LitStr>) -> syn::Result<T
             &args,
             quote!(::core::result::Result::Ok(::miruken::Outcome::Unit)),
             true,
-        ));
+        );
+        return Ok(with_schema(binding, message, None));
     };
 
     let empty = TokenStream2::new();
@@ -1458,6 +1462,7 @@ fn gen_method_binding(m: &MethodInfo, key_opt: Option<&LitStr>) -> syn::Result<T
         erased: false,
     };
     let conv = convert(out_ty, quote!(__out), &mut cx)?;
+    let response = conv.key.clone();
     let key = match (m.role, key_opt, conv.key) {
         (Role::Provides, Some(k), _) => quote!(::miruken::Key::name(#k)),
         (Role::Provides, None, Some(t)) => {
@@ -1465,15 +1470,22 @@ fn gen_method_binding(m: &MethodInfo, key_opt: Option<&LitStr>) -> syn::Result<T
         }
         _ => key,
     };
-    Ok(finish_method(
-        m,
-        &policy,
-        &key,
-        &input,
-        &args,
-        conv.expr,
-        is_unit(out_ty),
-    ))
+    let binding = finish_method(m, &policy, &key, &input, &args, conv.expr, is_unit(out_ty));
+    Ok(with_schema(binding, message, response))
+}
+
+/// Attaches the schemas of a `#[handles]` binding's `message` and `response`, under the
+/// library's `openapi` feature (`__message_schema!` is just the binding without it).
+fn with_schema(
+    binding: TokenStream2,
+    message: Option<&Type>,
+    response: Option<TokenStream2>,
+) -> TokenStream2 {
+    let Some(message) = message else {
+        return binding;
+    };
+    let response = response.map(|response| quote!(, #response));
+    quote!(::miruken::__message_schema!(#binding, #message #response))
 }
 
 /// A `#[policy(P)]` method. Its shape (input? output?) is checked against `P`'s

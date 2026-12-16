@@ -1,4 +1,5 @@
-//! Writing and reading `multipart/*` bodies (Go's `api.MultipartMapper`).
+//! Writing and reading `multipart/*` bodies (Go's `api.MultipartMapper`): the
+//! functions, and [`MultipartMapper`] over them.
 
 use std::convert::Infallible;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -7,14 +8,20 @@ use bytes::Bytes;
 use serde_json::Value;
 
 use super::{
-    canonical_header_key, is_json, new_header, parse_media_type, random_boundary, Content, Part,
-    PartContainer,
+    body_bytes, canonical_header_key, format_media_type, is_json, new_header, parse_media_type,
+    Content, Part, PartContainer,
 };
 use crate::api::json::Json;
-use crate::{Error, Instance};
+use crate::api::Message;
+use crate::maps::{Format, FormatRule};
+use crate::{handler, Error, HandleContext, Instance};
 
 fn missing_boundary() -> Error {
     Error::Content("multipart: missing \"boundary\" parameter".into())
+}
+
+fn malformed(error: multer::Error) -> Error {
+    Error::Content(format!("multipart: {error}"))
 }
 
 /// Go's `%q` for header parameters: quoted, with `"` and `\` escaped.
@@ -59,20 +66,18 @@ pub async fn write_multipart(
     container: &PartContainer,
     json: &Json<'_>,
 ) -> Result<(String, Vec<u8>), Error> {
-    let mut content_type = match container.media_type().trim() {
-        "" => "multipart/form-data".to_owned(),
-        mt => mt.to_owned(),
-    };
-    let mut mt = parse_media_type(&content_type)?;
-    if mt.type_() != mime::MULTIPART {
-        return Err(Error::Content(format!(
-            "multipart: {content_type:?} is not a multipart media type"
-        )));
-    }
-    if mt.get_param(mime::BOUNDARY).is_none() {
-        content_type = format!("{content_type}; boundary={}", random_boundary());
-        mt = parse_media_type(&content_type)?;
-    }
+    let content_type = container.content_type()?;
+    let body = write_as(&content_type, container, json).await?;
+    Ok((content_type, body))
+}
+
+/// Writes `container` as `content_type`, which names the boundary.
+async fn write_as(
+    content_type: &str,
+    container: &PartContainer,
+    json: &Json<'_>,
+) -> Result<Vec<u8>, Error> {
+    let mt = multipart_type(content_type)?;
     let boundary = mt
         .get_param(mime::BOUNDARY)
         .map(|b| b.as_str().to_owned())
@@ -113,7 +118,17 @@ pub async fn write_multipart(
         body.extend_from_slice(b"\r\n");
     }
     body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-    Ok((content_type, body))
+    Ok(body)
+}
+
+fn multipart_type(content_type: &str) -> Result<mime::Mime, Error> {
+    let mt = parse_media_type(content_type)?;
+    if mt.type_() != mime::MULTIPART {
+        return Err(Error::Content(format!(
+            "multipart: {content_type:?} is not a multipart media type"
+        )));
+    }
+    Ok(mt)
 }
 
 /// The part's headers (Go's `addPart`).
@@ -151,17 +166,8 @@ async fn encode_body(part: &Part, json: &Json<'_>) -> Result<Vec<u8>, Error> {
     let Some(body) = part.body() else {
         return Ok(Vec::new());
     };
-    if let Some(bytes) = body.get::<Vec<u8>>() {
-        return Ok((*bytes).clone());
-    }
-    if let Some(text) = body.get::<String>() {
-        return Ok(text.as_bytes().to_vec());
-    }
-    if let Some(text) = body.get::<&'static str>() {
-        return Ok(text.as_bytes().to_vec());
-    }
-    if let Some(bytes) = body.get::<Bytes>() {
-        return Ok(bytes.to_vec());
+    if let Some(bytes) = body_bytes(body) {
+        return Ok(bytes);
     }
     if is_json(part.media_type()) {
         if let Some(value) = body.get::<Value>() {
@@ -188,18 +194,13 @@ async fn encode_body(part: &Part, json: &Json<'_>) -> Result<Vec<u8>, Error> {
 /// `serde_json::Value`); other bodies are kept as `Vec<u8>`.
 ///
 /// Fails with [`Error::Content`] for a media type that isn't `multipart/*` or has
-/// no boundary, and with [`Error::Failed`] for a malformed body.
+/// no boundary, and for a malformed body.
 pub async fn read_multipart(
     content_type: &str,
     body: impl Into<Bytes>,
     json: &Json<'_>,
 ) -> Result<PartContainer, Error> {
-    let mt = parse_media_type(content_type)?;
-    if mt.type_() != mime::MULTIPART {
-        return Err(Error::Content(format!(
-            "multipart: {content_type:?} is not a multipart media type"
-        )));
-    }
+    let mt = multipart_type(content_type)?;
     let boundary = mt
         .get_param(mime::BOUNDARY)
         .map(|b| b.as_str().to_owned())
@@ -216,7 +217,7 @@ pub async fn read_multipart(
     let mut builder = PartContainer::read_builder().media_type(content_type);
     let mut have_main = false;
     let mut i = 0usize;
-    while let Some(field) = reader.next_field().await.map_err(Error::failed)? {
+    while let Some(field) = reader.next_field().await.map_err(malformed)? {
         let mut headers: Vec<(String, Vec<String>)> = Vec::new();
         for (name, value) in field.headers() {
             let name = canonical_header_key(name.as_str());
@@ -249,7 +250,7 @@ pub async fn read_multipart(
         if let Some(filename) = filename {
             part = part.filename(filename);
         }
-        let bytes = field.bytes().await.map_err(Error::failed)?;
+        let bytes = field.bytes().await.map_err(malformed)?;
 
         let is_main = !have_main
             && match &start {
@@ -273,4 +274,65 @@ pub async fn read_multipart(
         i += 1;
     }
     builder.build()
+}
+
+/// Maps messages to and from the `multipart/*` formats (Go's `api.MultipartMapper`),
+/// with [`write_multipart`] and [`read_multipart`]. Installed by
+/// [`api::Feature`](crate::api::Feature).
+///
+/// A body (`Vec<u8>`) is read as a [`Message`] holding a [`PartContainer`], and a
+/// `PartContainer`, on its own or in a `Message`, is written as a body; other messages
+/// aren't handled. The call's [`Format`] gives the subtype and the `boundary` (required)
+/// and `start` params, whatever the container's own media type says:
+/// [`media_type_format`](super::media_type_format) makes one from a `Content-Type`.
+#[derive(Debug, Default)]
+pub struct MultipartMapper;
+
+/// The exact multipart media type the call asks for.
+fn requested_type(ctx: &HandleContext<'_>) -> Result<Option<String>, Error> {
+    match Format::requested(ctx) {
+        Some(format) if format.rule() == FormatRule::Equals => {
+            format_media_type(format.name(), format.params()).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+#[handler]
+impl MultipartMapper {
+    #[allow(clippy::ptr_arg)]
+    #[maps(from = "/multipart//")]
+    #[skip_filters]
+    async fn read(body: &Vec<u8>, ctx: &HandleContext<'_>) -> Result<Option<Message>, Error> {
+        let Some(content_type) = requested_type(ctx)? else {
+            return Ok(None);
+        };
+        let json = Json::new(ctx.composer());
+        read_multipart(&content_type, body.clone(), &json)
+            .await
+            .map(|container| Some(Message::new(container)))
+    }
+
+    #[maps(to = "/multipart//")]
+    #[skip_filters]
+    async fn write(message: &Message, ctx: &HandleContext<'_>) -> Result<Option<Vec<u8>>, Error> {
+        match message.get::<PartContainer>() {
+            Some(container) => Self::write_parts(container, ctx).await,
+            None => Ok(None),
+        }
+    }
+
+    #[maps(to = "/multipart//")]
+    #[skip_filters]
+    async fn write_parts(
+        container: &PartContainer,
+        ctx: &HandleContext<'_>,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let Some(content_type) = requested_type(ctx)? else {
+            return Ok(None);
+        };
+        write_as(&content_type, container, &Json::new(ctx.composer()))
+            .await
+            .map(Some)
+    }
 }

@@ -25,8 +25,16 @@
 //! `ConcurrentBatch` per route (sent to `/process`; published ones travel wrapped in
 //! `Published`), so the router only sends single messages.
 //!
-//! **Responses.** A 2xx response's `{"payload": ..}` is decoded polymorphically (no
-//! payload, or `{}`, is `()`). A 415 is [`Error::NotHandled`], as in Go. Any other
+//! **Formats.** A message is sent as [`HttpOptions::format`] (default
+//! `application/json`), written by a `#[maps(to = ..)]` method as on the
+//! [server](crate::server#formats). Content is sent as multipart: a
+//! [`PartContainer`] with its own media type, whose main part is the message for the
+//! server's handlers, and a [`Part`] as the main part of a `multipart/form-data` one.
+//! Inside a batch, content can't be sent: the batch is json.
+//!
+//! **Responses.** A 2xx response is decoded by its `Content-Type`, json as the
+//! polymorphic `{"payload": ..}` (no payload, or `{}`, is `()`); a multipart one is a
+//! [`PartContainer`], and a type nothing maps is an [`Error::Content`]. A 415 is [`Error::NotHandled`], as in Go. Any other
 //! status decodes the error payload: Go's `json.Outcome` becomes [`Error::Validation`]
 //! and `json.Error` an [`Error::Failed`] holding a
 //! [`RemoteError`](miruken::api::json::RemoteError); a body that can't be decoded is an
@@ -76,18 +84,19 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use miruken::api::json::Json;
-use miruken::api::{Routed, Routes};
+use miruken::api::content::{is_json, media_type_format, Part, PartContainer};
+use miruken::api::json::{Json, APPLICATION_JSON};
+use miruken::api::{Message, Routed, Routes};
+use miruken::maps::Direction;
 use miruken::{handler, Composer, Error, HandleContext, Instance, Options};
-use reqwest::header::CONTENT_TYPE;
+use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use reqwest::{Request, Response, StatusCode};
 use serde_json::Value;
 
-const APPLICATION_JSON: &str = "application/json";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Options for [`HttpRouter`] (Go's `http.Options`), merged like any
-/// [`Options`](miruken::Options): add them per call with
+/// [`Options`]: add them per call with
 /// `ctx.with_options(HttpOptions::new().timeout(..))`, or for every call with
 /// `Setup::with_options`.
 ///
@@ -103,6 +112,9 @@ pub struct HttpOptions {
     /// The path, relative to the route, that published messages are posted to
     /// (default `publish`).
     pub publish_path: Option<String>,
+    /// The media type messages are sent as, and responses asked for (default
+    /// `application/json`, Go's `http.Format`).
+    pub format: Option<String>,
     /// The timeout of each request (default 30 seconds).
     pub timeout: Option<Duration>,
     /// The policies every request goes through, in order (Go's `http.Pipeline`).
@@ -125,6 +137,13 @@ impl HttpOptions {
         self
     }
 
+    /// Sends messages as `media_type`, with a `#[maps(to = "..")]` method from
+    /// `&Message` to `Vec<u8>` (and a `from` one for the response).
+    pub fn format(mut self, media_type: impl Into<String>) -> Self {
+        self.format = Some(media_type.into());
+        self
+    }
+
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
@@ -142,6 +161,7 @@ impl fmt::Debug for HttpOptions {
         f.debug_struct("HttpOptions")
             .field("process_path", &self.process_path)
             .field("publish_path", &self.publish_path)
+            .field("format", &self.format)
             .field("timeout", &self.timeout)
             .field("pipeline", &self.pipeline)
             .finish()
@@ -386,11 +406,21 @@ async fn post(
         ) => path.as_str(),
         (false, _) => "process",
     };
-    let json = Json::new(composer);
-    let body = json.encode_message(&routed.message).await?;
+    let (message, content_type) = content(&routed.message, options)?;
+    let to = media_type_format(&content_type, Direction::To)?;
+    let body = composer
+        .map_to::<Vec<u8>>(&message, to)
+        .await
+        .map_err(|error| unmapped(error, "to", &content_type))?;
+    // Only content is sent as multipart, so a response isn't expected to be.
+    let accept = match message.is::<PartContainer>() {
+        true => APPLICATION_JSON,
+        false => &content_type,
+    };
     let mut request = client()
         .post(resource_uri(&routed.route, path))
-        .header(CONTENT_TYPE, APPLICATION_JSON)
+        .header(CONTENT_TYPE, &content_type)
+        .header(ACCEPT, accept)
         .body(body);
     if let Some(timeout) = options.and_then(|o| o.timeout) {
         request = request.timeout(timeout);
@@ -403,31 +433,79 @@ async fn post(
     };
     let response = next.run(request).await?;
     let status = response.status();
+    let response_type = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or(accept)
+        .to_owned();
     let bytes = response.bytes().await.map_err(Error::failed)?;
     if status.is_success() {
-        decode_response(&json, &bytes).await
+        decode_response(composer, &response_type, bytes.into()).await
     } else if status == StatusCode::UNSUPPORTED_MEDIA_TYPE {
         Err(Error::not_handled(routed))
     } else {
-        Err(match json.decode_error_message(&bytes).await {
-            Ok(error) => error,
-            Err(_) => Error::failed(HttpError {
-                status: status.as_u16(),
-                body: String::from_utf8_lossy(&bytes).into_owned(),
-            }),
-        })
+        Err(
+            match Json::new(composer).decode_error_message(&bytes).await {
+                Ok(error) => error,
+                Err(_) => Error::failed(HttpError {
+                    status: status.as_u16(),
+                    body: String::from_utf8_lossy(&bytes).into_owned(),
+                }),
+            },
+        )
     }
 }
 
-/// The payload of `{"payload": ..}`; no payload (or `null`) is `()`.
-async fn decode_response(json: &Json<'_>, bytes: &[u8]) -> Result<Instance, Error> {
-    let has_payload = bytes.iter().any(|b| !b.is_ascii_whitespace())
-        && serde_json::from_slice::<Value>(bytes)
-            .map_err(Error::failed)?
-            .get("payload")
-            .is_some_and(|p| !p.is_null());
-    if !has_payload {
+/// What to send, and its `Content-Type`: content as multipart (a [`Part`] as the main
+/// part of one), any other message in the options' format.
+fn content(message: &Message, options: Option<&HttpOptions>) -> Result<(Message, String), Error> {
+    if let Some(container) = message.get::<PartContainer>() {
+        return Ok((message.clone(), container.content_type()?));
+    }
+    if let Some(part) = message.get::<Part>() {
+        let container = PartContainer::write_builder()
+            .main_part(part.clone())
+            .build()?;
+        let content_type = container.content_type()?;
+        return Ok((Message::new(container), content_type));
+    }
+    let format = options.and_then(|o| o.format.as_deref());
+    Ok((
+        message.clone(),
+        format.unwrap_or(APPLICATION_JSON).to_owned(),
+    ))
+}
+
+/// A format nothing maps. Not "not handled": the router did take the message.
+fn unmapped(error: Error, direction: &str, media_type: &str) -> Error {
+    match error {
+        Error::NotHandled { .. } => {
+            Error::Content(format!("nothing maps messages {direction} {media_type:?}"))
+        }
+        error => error,
+    }
+}
+
+/// The message in a response; no body, or json without a payload (or `null`), is `()`.
+async fn decode_response(
+    composer: &Composer,
+    content_type: &str,
+    bytes: Vec<u8>,
+) -> Result<Instance, Error> {
+    let empty = bytes.iter().all(u8::is_ascii_whitespace)
+        || (is_json(content_type)
+            && serde_json::from_slice::<Value>(&bytes)
+                .map_err(Error::failed)?
+                .get("payload")
+                .is_none_or(Value::is_null));
+    if empty {
         return Ok(Instance::new(()));
     }
-    Ok(json.decode_message(bytes).await?.instance().clone())
+    let from = media_type_format(content_type, Direction::From)?;
+    let message = composer
+        .map_from::<Message>(&bytes, from)
+        .await
+        .map_err(|error| unmapped(error, "from", content_type))?;
+    Ok(message.instance().clone())
 }

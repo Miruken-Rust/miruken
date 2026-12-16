@@ -9,16 +9,21 @@ license.workspace = true
 # Logs failures with `tracing`.
 tracing = ["dep:tracing"]
 # Authentication middleware and 401/403 for access denied (Go's `httpsrv/auth`), on
-# miruken's `security` feature.
-security = ["miruken/security", "dep:base64"]
-# OpenAPI 3.1 document and Swagger UI for the registered messages (Go's
+# miruken's `security` feature, with login flows from its `config` feature.
+security = ["miruken/security", "miruken/config", "dep:base64"]
+# OpenAPI 3.1 document and Swagger UI for the handled messages (Go's
 # `httpsrv/openapi`), with schemas from `schemars`.
-openapi = ["dep:schemars"]
+openapi = ["miruken/openapi", "dep:schemars"]
+# Serves Swagger UI from the binary (Go's `openapi/ui`) instead of a CDN: 1.7 MB.
+swagger-ui = ["openapi"]
 
 [dependencies]
-miruken = { path = "../miruken", default-features = false, features = ["json"] }
+miruken = { path = "../miruken", default-features = false, features = ["json", "content"] }
 axum = "0.8"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+# `Server`: axum serves through them too, but without timeouts.
+hyper = { version = "1.13", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 reqwest = { version = "0.13", features = ["json"] }
 serde = "1.0.197"
 serde_json = "1.0.114"

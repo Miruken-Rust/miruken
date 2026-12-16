@@ -1,5 +1,5 @@
-//! A miruken [`Context`] per http request (the Rust form of Go's `httpsrv.H[..]` and
-//! `httpsrv.M[..]`, which resolve http handlers and middleware through miruken).
+//! A miruken [`Context`] per http request, which Go's `httpsrv.Use` creates. Http handlers
+//! and middleware resolved from it are in [`handler`](mod@crate::handler).
 //!
 //! The [`request_scope`] layer creates a [child](Context::child) of the application's
 //! context for every request, [stores](Context::store) the request's
@@ -37,9 +37,9 @@ use std::task::{Context as TaskContext, Poll};
 
 use axum::extract::{FromRequestParts, OptionalFromRequestParts};
 use axum::http::request::Parts;
-use axum::http::{Request, StatusCode};
+use axum::http::{Extensions, Request, StatusCode};
 use futures::future::BoxFuture;
-use miruken::Context;
+use miruken::{Composer, Context};
 use tower_layer::Layer;
 use tower_service::Service;
 
@@ -89,7 +89,9 @@ where
 
     fn call(&mut self, request: Request<B>) -> Self::Future {
         let child = self.ctx.child();
-        let (parts, body) = request.into_parts();
+        let (mut parts, body) = request.into_parts();
+        // One of an outer scope.
+        parts.extensions.remove::<RequestComposer>();
         child.store(parts.clone());
         let mut request = Request::from_parts(parts, body);
         request
@@ -116,6 +118,22 @@ impl RequestContext {
     /// The request context [`request_scope`] put in `parts`, if any.
     pub fn from_parts(parts: &Parts) -> Option<Self> {
         parts.extensions.get::<RequestContext>().cloned()
+    }
+}
+
+/// The composer middleware went on with ([`Next::run_with`](crate::handler::Next::run_with)),
+/// for what comes after it.
+#[derive(Clone, Debug)]
+pub(crate) struct RequestComposer(pub(crate) Composer);
+
+/// The composer of a request: the one middleware went on with, else the request
+/// context's, if any.
+pub(crate) fn request_composer(extensions: &Extensions) -> Option<Composer> {
+    match extensions.get::<RequestComposer>() {
+        Some(RequestComposer(composer)) => Some(composer.clone()),
+        None => extensions
+            .get::<RequestContext>()
+            .map(|RequestContext(ctx)| ctx.composer().clone()),
     }
 }
 

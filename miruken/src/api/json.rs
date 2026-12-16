@@ -99,7 +99,7 @@ use serde_json::{Map, Value};
 
 use super::{ConcurrentBatch, Message, Published, ScheduledResult, SequentialBatch};
 use crate::validates::Outcome;
-use crate::{handler, Composer, Error, Instance, Setup};
+use crate::{handler, Composer, Error, HandleContext, Instance, Setup};
 
 /// The media type json mappers answer for.
 pub const APPLICATION_JSON: &str = "application/json";
@@ -1486,6 +1486,29 @@ impl JsonTypes {
     }
 }
 
+/// Maps a [`Message`] to and from an `application/json` body (Go's `MessageSurrogate`
+/// mappings), with [`Json::encode_message`] and [`Json::decode_message`]. Installed by
+/// [`Feature`]; http picks it by format, so a `#[maps(to = "x/y")] fn(&Message) ->
+/// Vec<u8>` (and `from`, `fn(&Vec<u8>) -> Message`) of your own adds another one.
+#[derive(Debug, Default)]
+pub struct MessageMapper;
+
+#[handler]
+impl MessageMapper {
+    #[allow(clippy::ptr_arg)]
+    #[maps(from = "application/json")]
+    #[skip_filters]
+    async fn read(body: &Vec<u8>, ctx: &HandleContext<'_>) -> Result<Message, Error> {
+        Json::new(ctx.composer()).decode_message(body).await
+    }
+
+    #[maps(to = "application/json")]
+    #[skip_filters]
+    async fn write(message: &Message, ctx: &HandleContext<'_>) -> Result<Vec<u8>, Error> {
+        Json::new(ctx.composer()).encode_message(message).await
+    }
+}
+
 /// Installs json support and its type registry (Go's `stdjson.Feature()`, which
 /// also installs `api.Feature()`).
 ///
@@ -1541,7 +1564,9 @@ impl Default for Feature {
 
 impl crate::Feature for Feature {
     fn install(self, setup: Setup) -> Setup {
-        setup.instance(JsonTypes(Arc::new(self.registry)))
+        setup
+            .instance(JsonTypes(Arc::new(self.registry)))
+            .handler::<MessageMapper>()
     }
 
     fn depends_on(&self) -> Vec<Box<dyn crate::DynFeature>> {

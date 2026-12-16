@@ -73,9 +73,9 @@ assert_eq!(reply, "Hello World");
 | `config`: typed configuration as `Load<T>` dependencies; provider over the `config` crate | Done (`config`, `config-rs` features) |
 | `security`: subjects and principals, `Authorizes` policy, authorization filter, login modules, callbacks and the login context; password module | Done (`security` feature) |
 | `security/jwt` and `security/jwt/jwks`: JWT login module, JWKS documents over http(s) | Done (`jwt`, `jwks` features) |
-| `api/http` (`miruken-http` crate): server `/process` and `/publish` with mapped error status codes; client router for `http(s)` routes with policies; request-scoped contexts; Basic/Bearer authentication and 401/403 for access denied; OpenAPI 3.1 document and Swagger UI | Done (`security`, `openapi` features) |
+| `api/http` (`miruken-http` crate): server `/process` and `/publish` in any mapped format, multipart included, with mapped error status codes; `serve` with Go's timeouts; client router for `http(s)` routes with policies; request-scoped contexts; http handlers and middleware resolved through miruken; Basic/Bearer authentication and 401/403 for access denied; OpenAPI 3.1 document from the handlers, and Swagger UI | Done (`security`, `openapi`, `swagger-ui` features) |
 
-There are 802 integration tests: 715 in `miruken` (556 with the default features; one of them runs the compile-fail cases) and 87 in `miruken-http` (54 without its `security` and `openapi` features). There are 71 doctests: 64 in `miruken` (41 with the default features; 5 more are `ignore`d illustrations) and 7 in `miruken-http` (2 of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 872 integration tests: 736 in `miruken` (574 with the default features; one of them runs the compile-fail cases) and 136 in `miruken-http` (87 without its `security` and `openapi` features). There are 84 doctests: 68 in `miruken` (43 with the default features; 5 more are `ignore`d illustrations) and 16 in `miruken-http` (some of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -127,7 +127,8 @@ miruken-rs/
 │   │   │   ├── json.rs     Json, TypeRegistry, Feature, surrogates (json feature)
 │   │   │   ├── content.rs  Go's api/{mime,parts,multipart}.go (content feature): Content, Part, PartContainer, builders, parse/format_media_type, headers
 │   │   │   └── content/
-│   │   │       └── multipart.rs write_multipart, read_multipart
+│   │   │       └── multipart.rs write_multipart, read_multipart, MultipartMapper
+│   │   │   ├── schema.rs   MessageSchema: json schemas of handled messages, as binding metadata (openapi feature)
 │   │   ├── layer.rs        per-call layers (Go's BuildUp): HandlerInstance, HandlerList, Semantics, Interceptor, Proceed
 │   │   ├── lifestyle.rs    custom lifestyles (Go's LifestyleProvider): LifestyleProvider, Create
 │   │   ├── options.rs      Options, Composer::with_options/options/options_into, FromOptions
@@ -142,8 +143,11 @@ miruken-rs/
     │   ├── server.rs       router(ctx): POST /process and /publish, StatusCodeMapper, STATUS_CODE
     │   ├── client.rs       HttpRouter for http(s) routes, HttpOptions, HttpError, policies
     │   ├── scope.rs        request_scope layer, RequestContext extractor
+    │   ├── handler.rs      Go's httpsrv H, M, Use, Pipe: HttpHandler, HttpMiddleware, Pipeline, Inject
+    │   ├── serve.rs        serve(ctx, ServerConfig), Server with Go's timeouts, app(&ctx)
     │   ├── auth.rs         Authentication layer, Basic and Bearer (security feature)
-    │   └── openapi.rs      ApiSchema, OpenAPI document, docs_router (openapi feature)
+    │   └── openapi.rs      ApiSchema, Config, OpenAPI document, docs_router (openapi feature)
+    ├── assets/swagger-ui/  Swagger UI's files (swagger-ui feature)
     └── tests/              one file per area (and common/ fixtures)
 ```
 
@@ -161,6 +165,7 @@ Dependencies:
 - `jsonwebtoken` 12 (optional, `jwt` feature; without default features, with the pure-Rust `rust_crypto`
   backend);
 - `reqwest` 0.13 with `json` (optional, `jwks` feature; its default rustls tls);
+- `schemars` 1 (optional, `openapi` feature, which also enables `json`);
 - `mime` 0.3, `multer` 3 and `bytes` 1 (optional, `content` feature, which also enables `json`);
 - `tokio` 1 with `rt` (optional, `tokio` feature, for `rt::TokioSpawn`); also a dev-dependency, for the tests in `tests/tokio.rs` and the JWKS test server in
   `tests/jwt.rs`; `tracing` and `tracing-subscriber`
@@ -169,11 +174,12 @@ Dependencies:
 There is no dependency on a particular async runtime, except that the `jwks` feature fetches with
 `reqwest`, which needs tokio.
 
-`miruken-http` depends on `miruken` (with `json`), `axum` 0.8, `reqwest` 0.13 (`json`), `tokio` 1
-(`rt-multi-thread`, `macros`, `net`), `serde`, `serde_json`, `futures`, `tower-layer` and `tower-service`
+`miruken-http` depends on `miruken` (with `json` and `content`), `axum` 0.8, `reqwest` 0.13 (`json`),
+`hyper` 1.13 and `hyper-util` 0.1 (for `Server`), `tokio` 1 (`rt-multi-thread`, `macros`, `net`, `sync`, `time`), `serde`, `serde_json`, `futures`, `tower-layer` and `tower-service`
 0.3 (its layers), behind its `tracing` feature `tracing` 0.1 (logs server failures), and behind its
-`security` feature `miruken`'s `security` feature and `base64` 0.23 (Basic credentials), and behind its
-`openapi` feature `schemars` 1 (message schemas). `tower` 0.5 (`util`, for `oneshot`) and `schemars` 1 are
+`security` feature `miruken`'s `security` and `config` features and `base64` 0.23 (Basic credentials), and behind its
+`openapi` feature `miruken`'s `openapi` feature and `schemars` 1 (message schemas). Its `swagger-ui` feature adds
+no crate, but 1.7 MB of files to the binary. `tower` 0.5 (`util`, for `oneshot`) and `schemars` 1 are
 dev-dependencies.
 
 ```bash
@@ -1387,6 +1393,10 @@ let photo = &read.parts()["photo"][0];                              // body: Vec
   other multipart types a `Content-Id` and `Content-Filename`. Byte and string bodies are written as they
   are; json parts are encoded through `Json` (`to_vec_any`, so with type info; a `serde_json::Value` as it
   is).
+- **Mapping.** `MultipartMapper`, installed by `api::Feature`, does both as `#[maps]` methods between
+  `Vec<u8>` and a `Message` holding a `PartContainer` (or the container itself), for the `multipart/*`
+  formats. `media_type_format("multipart/mixed; boundary=xyz", Direction::To)` makes the `Format`: its
+  `boundary` param is required, and it decides the subtype whatever the container says.
 - **Reading.** `read_multipart(content_type, bytes, &json)` parses with `multer`. The main part is the
   `start` one, or the first; a json main part is decoded with `decode_slice_any`, other bodies stay
   `Vec<u8>`. Keys come from the form name, `Content-Id`, or are generated.
@@ -1402,7 +1412,7 @@ fn feature() -> miruken_http::Feature {
 
 // Server: POST /process and POST /publish
 let server = Setup::new().install(feature()).handler::<Quotes>().build();
-axum::serve(listener, miruken_http::router(server)).await?;
+miruken_http::serve(server, ServerConfig::new().addr("127.0.0.1:8080")).await?;
 
 // Client: Routed messages with an http(s) route
 let client = Setup::new()
@@ -1421,10 +1431,25 @@ client.publish(&routed).await?;                            // POST http://quotes
   registered types included.
 - **Server.** `router(ctx)` is an axum `Router` with `POST /process` (send: request/response) and
   `POST /publish` (publish to every handler; none is fine), and the same under `/process/..` and
-  `/publish/..`. The body is Go's envelope `{"payload": {"@type": .., ..}}`. The answer is
+  `/publish/..`. In json, the body is Go's envelope `{"payload": {"@type": .., ..}}`. The answer is
   `{"payload": <response with type info>}`, or `{}` for a `()` response and for publish. A missing
-  `Content-Type` is 400, one other than `application/json` (parameters such as `charset` are fine) is 415,
-  and other methods are 405.
+  `Content-Type` is 400, one nothing maps messages from is 415, and other methods are 405.
+- **Serving.** `serve(ctx, ServerConfig)` listens until `ctx` ends: `app(&ctx)`, which is `router(ctx)` behind
+  the `Authentication` installed as a feature (if any) and a `request_scope`, in a `Server`. To add routes, pass
+  the router to `Server::bind(app, config)`, then `.until_ended(&ctx)` or `.until(future)`, and `.run()`; requests
+  being handled finish first. `ServerConfig` has Go's timeouts and defaults: 1 s for the headers and for the
+  whole request, **2 s for handling it and writing the response**, 30 s idle, and 8 KiB of headers (431 above).
+  A handler that takes longer is dropped and answered 503, so raise `write_timeout` for slow ones (`None` waits
+  forever). Http/1.1 without TLS, as in Go. `axum::serve(listener, router)` still works, without the timeouts.
+- **Formats.** Bodies are mapped through miruken: a request by its `Content-Type` with a `#[maps(from = "x/y")]`
+  method from `&Vec<u8>` to `Message`, a response by `Accept` (with `q`, `type/*` and `*/*`; json by default)
+  with a `#[maps(to = "x/y")]` method from `&Message` to `Vec<u8>`. `application/json` and `multipart/*` are built
+  in; write such methods to add a format. A response nothing maps is 406 (the handler has run by then, as in
+  Go). Errors are always json.
+- **Multipart and content.** The main part of a `multipart/*` request is the message (with its `@type`); its
+  handler takes the files as an `Arc<PartContainer>` (or `Arc<dyn Content>`) parameter. A handler returning a
+  `Part` answers with its media type, its metadata as headers and its bytes: a download. One returning a
+  `PartContainer` answers multipart.
 - **Errors.** Failures answer `{"payload": <error>}` with Go's surrogates: `json.Outcome` for
   `Error::Validation`, `json.Error {"Message"}` for the rest (`Json::encode_error_message`). The status
   code is mapped through miruken: `ctx.map_to::<u16>(&error, "http:status-code")`, answered by
@@ -1444,6 +1469,8 @@ client.publish(&routed).await?;                            // POST http://quotes
   `Error::Validation` or `Error::Failed(RemoteError)`, or `Error::Failed(HttpError { status, body })` when
   the body isn't one. Outside a batch a failure is returned by `send_routed` itself, inside one by the
   `Deferred`.
+  `HttpOptions::format("x/y")` sends another mapped format. A `PartContainer` message is sent as multipart, a
+  `Part` as the main part of one (not inside a batch, which is json).
 - **Client policies.** `HttpOptions::new().policy(p)` appends an `HttpPolicy` to the pipeline every
   request goes through, in order (Go's `http.Pipeline`). A policy is an `async fn apply(&self, request:
   reqwest::Request, next: PolicyNext<'_>) -> Result<reqwest::Response, Error>`: change the request and
@@ -1451,10 +1478,20 @@ client.publish(&routed).await?;                            // POST http://quotes
   routing composer. Built in: `BasicAuth::new(user, password)` and `WithClient(reqwest::Client)` (the rest
   of the pipeline sends through that client).
 - **Request contexts.** `router.layer(request_scope(ctx))` gives every request a child of `ctx` that
-  stores the request's `http::request::Parts` and is ended after the response (Go's `httpsrv.H`/`M`).
+  stores the request's `http::request::Parts` and is ended after the response.
   Axum handlers take it with the `RequestContext` extractor (`Option<RequestContext>` when optional) and
   resolve services from it, `scoped` ones once per request. `router(ctx)` sends messages through the
   request context when there is one, so message handlers can take `Arc<Parts>` or a stored `Subject`.
+- **Handlers and middleware** (Go's `httpsrv.H`, `M`, `Use` and `Pipe`). A type that implements `HttpHandler`
+  (`async fn serve(&self, request, &Composer) -> Response`) and is registered like any handler is routed with
+  `get(miruken_http::handler::<T>())`: it's resolved per request, with injection and its lifestyle. An
+  `HttpMiddleware` (`async fn call(&self, request, &Composer, next)`) is layered with `middleware::<M>()`;
+  `next.run(request)` goes on, and `next.run_with(request, composer)` goes on with another composer, which
+  everything after it sees, messages included. `.with(value)` on either gives its constructor an option.
+  `Pipeline::new().with(a).with(b)` is several middleware in one layer, instances and functions included, and
+  `use_(ctx, handler, pipeline)` a service without a router. Plain axum handlers take any dependency with the
+  `Inject<D>` extractor. All need a `request_scope` layer (`use_` brings its own); without one, or when
+  resolving fails, the answer is 500.
 - **Authentication** (`security` feature). `Authentication::flow(flow).basic()` (or `.bearer()`,
   `.basic_in_realm(..)`, `.with_flow(other).bearer()`, `.required()`) is a layer that logs the request in
   with a login flow, inside a `request_scope` layer (`router.layer(auth).layer(request_scope(ctx))`).
@@ -1464,25 +1501,38 @@ client.publish(&routed).await?;                            // POST http://quotes
   `WWW-Authenticate` challenge (`error_description` says why); otherwise the request goes on with an
   anonymous `Subject`, unless authentication is required (401). With the feature, `StatusCodeMapper`
   maps `Error::AccessDenied` to 401 for a missing or unauthenticated subject and 403 for an
-  authenticated one.
-- **OpenAPI** (`openapi` feature). `ApiSchema::new().title(..).version(..).register::<Req, Res>(id)`
-  collects the `schemars` schemas of each message and its response (`()` for none), under the id the
-  message has for json; `.register_example(value)` adds an example to the message or response of that
-  type. Install it in the context (`.install(schema)`), then merge `docs_router(ctx)` with `router(ctx)`:
-  `GET /openapi.json` is an OpenAPI 3.1 document (`ApiSchema::openapi(&ctx)` builds it) and `GET /docs`
-  is Swagger UI from a CDN. The document has `/process` (request body a `oneOf` of the registered messages
-  with their `@type`, 200 a `oneOf` of the responses, whose type ids come from the json registry) and
-  `/publish` (200 `{}`), and the error responses with the `json.Error`/`json.Outcome` surrogates and the
-  `StatusCodeMapper` codes (400, 404, 415, 422, 500; 401 and 403 with `security`).
+  authenticated one. Installed with `Setup::install`, it is the authentication of `serve` and `app`; it is
+  also an `HttpMiddleware`. `Authentication::flow_alias("login.flow1")` and `.with_flow_alias(..)` take the flow
+  from the configuration (`config::Feature`) instead; a missing or invalid one answers 500.
+- **OpenAPI** (`openapi` feature). Install an `ApiSchema`, then merge `docs_router(ctx)` with `router(ctx)` or
+  `app(&ctx)`: `GET /openapi.json` is an OpenAPI 3.1 document (`ApiSchema::openapi(&ctx)` builds it) and
+  `GET /docs` is Swagger UI. They are not behind the authentication of `app`.
+  - It documents the message of every `#[handles]` method that implements `schemars::JsonSchema` and has a json
+    id, with its response. A message without either is left out silently. `.register::<Req, Res>(id)` (`()` for no
+    response) adds one the macro can't see, such as one for a raw handler, or corrects one whose handler
+    returns an `Instance`. `.register_example(value)` adds an example to the messages or responses of its type;
+    one that matches none fails the setup.
+  - Each message has its operation, `/process/<name>`, named by the last part of its id. `/process` takes a
+    `oneOf` of all of them and answers a `oneOf` of the responses; `/publish` answers `{}`. The error responses
+    have the `json.Error`/`json.Outcome` surrogates and the `StatusCodeMapper` codes (400, 404, 415, 422, 500;
+    401 and 403 with `security`).
+  - `servers` starts with the url the document was asked at (`Host`, `X-Forwarded-Proto`, the prefix it is nested
+    under). `.base(json!({..}))` merges anything else in: the license, the contact, tags, more servers.
+    `.component::<T>()` adds a schema no message uses.
+  - `.config(Config::new().authorization_url(..).token_url(..).client_id(..).scope(name, description))` documents
+    OAuth (or `open_id_connect_url`) as security schemes and lets Swagger UI sign in, with PKCE. Register
+    `<url>/docs/oauth2-redirect.html` as the client's redirect url.
+  - Swagger UI comes from a CDN, or with the `swagger-ui` feature from the binary.
 
 ```rust
+#[handles]
+fn quote(get: &GetQuote) -> StockQuote { .. }           // GetQuote, StockQuote: JsonSchema
+
 let schema = ApiSchema::new()
     .title("Quotes")
-    .register::<GetQuote, StockQuote>("test.GetQuote")   // GetQuote, StockQuote: JsonSchema
-    .register::<SellStock, ()>("test.SellStock")
     .register_example(GetQuote { symbol: "MSFT".into() });
-let ctx = Setup::new().install(feature()).install(schema).handler::<Quotes>().build();
-let app = miruken_http::router(ctx.clone()).merge(docs_router(ctx));
+let ctx = Setup::new().install(feature()).install(schema).handler::<quote>().build();
+let app = miruken_http::app(&ctx).await?.merge(docs_router(ctx));
 ```
 
 ### Setup and features
@@ -1657,7 +1707,7 @@ ctx.shutdown().await?;
 | `Content.Body() any` (nil when absent) | `body() -> Option<&Instance>` | |
 | builders panic on an invalid media type or empty key | `build()` returns `Err(Error::Content)` | errors over panics |
 | `Parts()` is a Go map | `BTreeMap`, so parts are written in key order | stable output |
-| `MultipartMapper` as `#[maps]` to/from `/multipart//` formats | the functions `write_multipart` / `read_multipart` taking a `Json` | no `io.Reader`/`io.Writer` mapping targets; the http crate calls them directly |
+| `MultipartMapper` maps `io.Reader`s and to `io.Writer`s | `MultipartMapper` maps `Vec<u8>`s, over the functions `write_multipart` / `read_multipart` | bodies are in memory |
 | `ErrMissingBoundary` on write | a boundary is generated | a container built by hand still writes |
 | a non-json main part is decoded through the mapper for its media type | kept as `Vec<u8>` | only json has a decoder |
 | boundary from `crypto/rand` | randomly seeded `RandomState` hashes of the time and a counter | no `rand` dependency |
@@ -1675,7 +1725,10 @@ ctx.shutdown().await?;
 | `authorizes.Required` reads principals from binding metadata | `Requires` metadata (`#[meta(Requires::roles([..]))]`), plus `Required::principals([..])` on the filter instance | metadata is type-erased, so principals travel in a `Requires` value rather than as bare principals |
 | `AccessDeniedError{Action}` | `Error::AccessDenied { action: String }` (the action's type name) | `Error` is `Clone` and printable |
 | `http.Policy` with `Apply(req, composer, next)`; `http.Client(c)` ends the pipeline | `HttpPolicy::apply(request, next)` with `next.composer()`; `WithClient(c)` swaps the client and lets later policies run | async trait; a policy after it still applies |
-| `httpsrv.H[..]` / `httpsrv.M[..]` resolve http handlers and middleware through miruken | `request_scope(ctx)` layer and `RequestContext` extractor: a child context per request | axum handlers are plain functions; the context is the injection point |
+| `httpsrv.H[..]` / `M[..]` accept any type with a method taking `http` arguments and dependencies; `Use` any such function | `handler::<T>()` / `middleware::<M>()` need `HttpHandler` / `HttpMiddleware`; a function with dependencies is an axum handler with `Inject<D>` | no reflection over methods |
+| the options of `httpsrv.M[M](opts...)` reach everything after the middleware | `.with(value)` is only for resolving it; `next.run_with(request, composer)` passes values on | looks accidental in Go, and `H` doesn't do it |
+| `httpsrv.ListenAndServe(handler, config)` ignores `config`; a response past `WriteTimeout` closes the connection, and the handler runs on | `serve(ctx, ServerConfig)` uses it; the handler is dropped and the client gets a 503 | the first looks like a Go bug; a status says more than a closed connection |
+| `Config.MaxHeaderBytes` defaults to 1024, to which `net/http` adds 4096 | `max_header_bytes` is the limit, 8 KiB by default | bearer tokens are long |
 | `auth.Basic` challenges with `WWW-Authenticate: Bearer` | `Basic` challenges with `Basic` | looks like a Go bug |
 | `auth.Authentication` with `required` answers 401 with no challenge | a challenge per configured scheme | RFC 7235 requires one |
 | `callback.Name` / `callback.Password` with raw `Handle` handlers | `NameCallback` / `PasswordCallback` sent as commands; `NameHandler` / `PasswordHandler` are `#[handler]` types | ordinary handles bindings |
@@ -1693,12 +1746,16 @@ ctx.shutdown().await?;
 | `httpsrv.PolyHandler` (an `http.Handler`) | `miruken_http::router(ctx)`, an axum `Router` with `/process` and `/publish` routes | axum is the Rust idiom |
 | `/publish` sets `publish = false`, so it is handled like `/process` | `/publish` publishes | looks like a Go bug |
 | `StatusCodeMapper` methods per Go error type (`*NotHandledError`, `*validates.Outcome`, `*json.SyntaxError`, ..) | one `#[maps(to = "http:status-code")]` method on `&Error` returning `Option<u16>`; unmapped is 500 | errors are values of one enum, not distinct types |
-| response format negotiated from `Accept`; `api.Content` payloads and multipart bodies | json only; `Content-Type` must be `application/json` | only json has a mapper so far |
+| `Accept: */*` picks the first mapper registered | json if it can, then the first | most clients send `*/*` without meaning it |
+| a `Content` response of any type is mapped by its media type | `PartContainer` and `Part`; a `Part` holding bytes is written as it is | |
+| a message is sent as multipart when `http.Format` says so | when it is a `PartContainer` or a `Part` | the boundary comes from the container |
 | a nil payload is `400 missing payload` | a body without `payload` is 400 (`JsonError::Malformed`); `"payload": null` decodes as `()` | |
 | `HandleContext` struct with public fields; `Callback` interface with `Result(many)` returning a promise | `&HandleContext<'_>` with accessor methods; `Callback` with `result::<T>()` / `results_of::<T>()` | results are finished values: async handlers are awaited during dispatch |
-| `http.Options` from `miruken.BuildUp(h, http.Format(..))` | `HttpOptions` options (paths, timeout, pipeline) via `with_options`; a stored one is still read for one release | |
-| `openapi.Feature` builds OpenAPI 3.0 documents with kin-openapi from every exported handler binding, one per Go module, with an operation per message at `/process/<name>` | `ApiSchema` lists the messages explicitly (`register::<Req, Res>(id)`) and builds one OpenAPI 3.1 `serde_json::Value`; `/process` and `/publish` take a `oneOf` of the messages | Rust has no runtime reflection over handler bindings or types; schemas come from `schemars` |
-| `openapi.Handler` sets `servers` from the request's host and scheme; `ui.Handler` serves a bundled Swagger UI with OAuth (`openapi.Config`) | `docs_router(ctx)`: `/openapi.json` without `servers` (Swagger UI uses the page's origin) and `/docs` loading Swagger UI from a CDN; no OAuth settings | keeps the crate free of bundled assets |
+| `http.Options` from `miruken.BuildUp(h, http.Format(..))` | `HttpOptions` options (format, paths, timeout, pipeline) via `with_options`; a stored one is still read for one release | |
+| `openapi.Feature` builds OpenAPI 3.0 documents with kin-openapi, one per Go module, of every exported handler binding | `ApiSchema` builds one OpenAPI 3.1 `serde_json::Value` of the `#[handles]` methods whose message implements `JsonSchema` and has a json id; `/process` and `/publish` take a `oneOf` of the messages | schemas come from `schemars`, found by the macro; Rust modules aren't versioned apart |
+| `openapi.Surrogates` | implement `JsonSchema` for the type | |
+| `openapi.Config` is only used for Swagger UI's client id; `openapi.Handler` replaces the base document's `servers` | `Config` is also documented as security schemes, and its scopes and PKCE are given to Swagger UI; the base's `servers` follow the request's | the application wrote the schemes by hand from `ScopeMap` |
+| `ui.Handler` always serves the bundled Swagger UI | from a CDN unless the `swagger-ui` feature is on | 1.7 MB |
 | `logs.Feature(logr.Logger)`: a `logr.Logger` provided per handler, named after its type, with `verbosity` | `logs::Feature` installs a filter that opens a `tracing` span per handled callback; `logs::Logger` is a dependency whose events have the handler's type name as target; `Verbosity` maps to `INFO`/`DEBUG`/`TRACE`, per binding with `#[meta(logs::Verbosity(n))]`. Failures are logged whatever the verbosity; no `WithName`/`WithValues` (use spans) | `tracing` has a global subscriber, so there is no root logger to pass; spans are its contextual loggers |
 
 ## Known limitations
@@ -1749,8 +1806,11 @@ ctx.shutdown().await?;
 - **`miruken-http`:** messages and responses must serialize as json objects (a unit struct such as
   `struct Ping;` is `null`, which has no room for `@type`; use `struct Ping {}`), and a server handler that
   answers with a `Deferred` (a routed message, say) isn't awaited: its response can't be encoded (500).
-- The OpenAPI document (`openapi` feature) only knows the messages registered on `ApiSchema`, separately
-  from the json registration and the handlers; a message missing there is served but not documented.
+- The OpenAPI document leaves out, without a warning, messages that don't implement `JsonSchema` or have no json
+  id, and those of raw handlers, trait object parameters and handlers added to a context later. Register them
+  on the `ApiSchema`. It describes json bodies only.
+- `Server` drops a handler that runs past `write_timeout` (2 seconds by default) where it awaits, as axum does
+  when the client leaves, so work that must finish belongs in an `effect::Async`. It serves http/1.1 only.
 - `read_multipart` takes the whole body in memory (`multer` streams, but the port feeds it one chunk), and a
   media type with backslash-escaped quotes in a parameter can't be parsed (the `mime` crate rejects them;
   `format_media_type` writes them correctly).
@@ -1761,7 +1821,7 @@ ctx.shutdown().await?;
 |---|---|
 | `tests/results.rs` (27) | port of Go's result test (every `Or`/`And` table, combined errors), the `then`/`otherwise` blocks; stopping dispatch: `HANDLED_AND_STOP` ends a greedy call, `NOT_HANDLED_AND_STOP` vetoes, through instances, filters, context handlers and batcher handlers; Go's "NotHandled With Error" and `SingletonErrorHandler` Error/Panic |
 | `tests/builders.rs` (31) | per-call layers: `with` (overrides a stored value without leaking, before providers, trait objects), `with_handler`/`with_handlers` (before registered handlers, most recent first, greedy, raw handlers), nested calls see the layers, captive values from layers and layer handlers, `Setup::with`, ended contexts; semantics (Go's `CallSemantics` Broadcast and BestEffort, not reaching nested calls, best-effort requests and failures, `notify`, merging, `publish`); per-call filters (once per binding, Go's `Skip Pipeline` Implicit/Explicit/Override, skipping per-call filters); interceptors (Go's `Intercept` Default and Reentrant, short-circuit, one added by a handler); `HandlerList` (append, insert, remove, reset, clear) and context handler insert/remove seen by children |
-| `tests/options.rs` (14) | port of Go's options test (Inline, Creates, MergesInline, MergesCreate, Combines, AppendsSlice, NoMatch, FromOptions); per-call `FromOptions`, optional `FromOptions`, per-call before root options, `nested`/`skip` fields, tuple structs |
+| `tests/options.rs` (13) | port of Go's options test (Inline, Creates, MergesInline, MergesCreate, Combines, AppendsSlice, NoMatch, FromOptions); per-call `FromOptions`, optional `FromOptions`, per-call before root options, `nested`/`skip` fields, tuple structs |
 | `tests/handles.rs` (13) | commands, requests, `HandleResult`/`Option`/`Result`, greedy, `&dyn Any`, DI (required/optional/many/strict/keyed), custom resolver with metadata, composer injection, raw handlers |
 | `tests/constraints.rs` (17) | port of Go's constraint test (No Constraints Resolve/ResolveAll/Context, Named Resolve/ResolveAll/Inject, Metadata Resolve/ResolveAll/Inject, Qualifier); metadata must match every pair, qualifiers by type, constraints not reaching nested calls, stored and `with` values ignoring constrained calls, layered constraints combining; custom, required and implied constraints on commands; callback and binding constraint accessors |
 | `tests/provides_for.rs` (9) | port of Go's `provides.For` test (Default, Constructor, Method, Interface, Hierarchy); direct requests get the default; `for_type` on the immediate parent only and `for_graph` on any ancestor; `for_type` naming a trait the parent implements |
@@ -1802,7 +1862,8 @@ ctx.shutdown().await?;
 | `tests/login.rs` (17) | `security` feature, the login context (S5): rollback in reverse order, logout order, cached subject and modules, unknown module, factory errors, invalid flow; port of Go's login test (S6): succeed, fail, recover, no modules, logout, login required; with `config`: flows and configurations from a file and the environment, a configured flow, a missing flow, an empty path |
 | `tests/password.rs` (9) | `security` + `config` features, port of Go's password login test: json and environment configurations, success and failure (with logout), missing username and password, invalid `credentials` options, `Credentials` verification and redacted `Debug`, provided verifiers, the module on its own |
 | `tests/jwt.rs` (16) | `jwt` feature: principals and claims from a token, expired token, wrong audience, wrong issuer, wrong signature, key choice by `kid`, a `Token` credential with `login_with`, missing and empty tokens, a module over a `DecodingKey`, invalid options; with `jwks`, against a local http server: key by `kid` and caching, refetch for an unknown `kid`, refetch after the ttl, an unreachable url, login with `jwks.uri` |
-| `tests/content.rs` (16) | `content` feature: parsing, formatting and json detection of media types, headers from metadata, part and container builders (filenames, metadata strings, errors), write builder defaults and boundaries; the multipart writer (exact form-data output, mixed with `Content-Id` and `start`, json values, empty containers, errors) and reader (form-data and mixed round trips, a handwritten `multipart/related` body, an empty main part, errors) |
+| `tests/content.rs` (17) | `content` feature: parsing, formatting and json detection of media types, headers from metadata, part and container builders (filenames, metadata strings, errors), write builder defaults and boundaries; the multipart writer (exact form-data output, mixed with `Content-Id` and `start`, json values, empty containers, errors) and reader (form-data and mixed round trips, a handwritten `multipart/related` body, an empty main part, errors); `MultipartMapper` both ways by format (subtype and boundary from it, a missing one, other messages, wildcards) |
+| `tests/schema.rs` (2) | `openapi` feature: the `MessageSchema` metadata of `#[handles]` bindings (responses inside `Result`, `Option` and `Effects`, lists, commands, types without a schema), on methods and free functions |
 | `tests/discover.rs` (1) | link-time discovery |
 | `tests/setup.rs` (29) | port of Go's setup test (Specs, ExcludeSpecs, Installs once, Installs and Overrides Dependencies, Errors, Startup and Shutdown Timeout); breadth-first order, duplicates, closures, sets, direct registrations before features; after-install hooks; observed bindings; bootstraps: concurrent startup, reverse shutdown, partial failures, dependencies, ending the root with and without a spawner |
 | `tests/inference.rs` (13) | the binding index (registration order with exact, `any` and raw handlers mixed, greedy and not; groups, `named`, `maps` pairs with an `Any` part); inference (a transient built once for two matching methods, every instance of a type with two providers or an instance plus the type, a scoped handler, an unconstructible handler, free functions, `implements` with `resolve_all`); ports of Go's inference tests (`Command` Single/All, `Infer` Invariant/Open/Disable, `ResolveAll` Invariant/Covariant) and `without_inference` |
@@ -1811,9 +1872,12 @@ ctx.shutdown().await?;
 | `miruken-http/tests/client.rs` (11) | against local axum servers: requests, commands, publish to `/publish`, custom paths, validation errors, remote errors, 415 as not handled, non-json failures as `HttpError`, timeouts, unreachable servers, other schemes, a batch sent as one `ConcurrentBatch` |
 | `miruken-http/tests/policies.rs` (8) | client policies: a header added (also per call with `with_options`), per-call policies before stored ones, none, basic auth reaching the server, pipeline order, answering without sending, `WithClient` |
 | `miruken-http/tests/scope.rs` (5) | request contexts: scoped instances per request, `Parts` (method, path, headers) in handlers, the context ended after the response, the extractor rejected without the layer, `router` sending through the request context |
-| `miruken-http/tests/auth.rs` (14, `security` feature) | port of Go's `middleware_test` (authorize, anonymous, deny), no credentials with and without `required`, unreadable Basic credentials, no request scope (500), Bearer login and logout with a test module, a failed login's challenge, flows tried in order; access denied as 401 (anonymous, no subject) and 403 (authenticated), granted, and a `BasicAuth` client end to end |
-| `miruken-http/tests/openapi.rs` (19, `openapi` feature) | the schema registry (message and response schemas with their fields, `()` responses, replacing an id, examples, an unregistered example panics, provided by the context); the document (`/process` and `/publish` with their status codes, the request `oneOf`, the response `oneOf` with arrays as `@values`, unregistered response ids, commands only, the error surrogates, examples with their `@type`, no `ApiSchema`); `/openapi.json` and `/docs` (content types, the Swagger UI page, 404 without a schema, merged with `router`, nested under a prefix) |
-| `miruken-http/tests/poly.rs` (9) | end to end (port of Go's `poly_test` `Route` cases): a client context routing to a server on `127.0.0.1:0` with validated `CreateTeam` handlers; send (and the published `TeamCreated` seen by `GetTeamNotifications`), publish, a routed `ConcurrentBatch` with one request, one failing request and a mix, the same through `ctx.batch`, validation errors (422 → `Error::Validation`), an unknown content type (415) |
+| `miruken-http/tests/auth.rs` (18, `security` feature) | port of Go's `middleware_test` (authorize, anonymous, deny), no credentials with and without `required`, unreadable Basic credentials, no request scope (500), Bearer login and logout with a test module, a failed login's challenge, flows tried in order, flows from the configuration (a missing one is 500); access denied as 401 (anonymous, no subject) and 403 (authenticated), granted, and a `BasicAuth` client end to end |
+| `miruken-http/tests/openapi.rs` (29, `openapi` feature) | the schema registry (message and response schemas with their fields, `()` responses, replacing an id, examples, an example of an undocumented type failing the setup, provided by the context); the document (`/process` and `/publish` with their status codes, the request `oneOf`, the response `oneOf` with arrays as `@values`, unregistered response ids, commands only, the error surrogates, examples with their `@type`, no `ApiSchema`); `/openapi.json` and `/docs` (content types, the Swagger UI page, 404 without a schema, merged with `router`, nested under a prefix); the messages of every handler (port of Go's `openapi_test`: operations, examples, base document, ones without a schema or id left out), every `$ref` resolving, registrations over handlers, unique operation names, extra components, OAuth and OpenID Connect schemes, `servers` from the request, Swagger UI's sign-in and bundled files |
+| `miruken-http/tests/content.rs` (9) | formats: `Accept` (exact, wildcards, `q`, 406), `Content-Type`, json errors, the client's format; multipart requests (the message and its files, malformed ones), content sent by the client, `Part` and `PartContainer` responses |
+| `miruken-http/tests/handler.rs` (13) | ports of Go's `handler_test` and `pipeline_test`: handlers and middleware as instances, functions and resolved types, options, dependencies in axum handlers; unresolved ones, no scope, panics, scoped lifestyles, order, nested pipelines, answering without going on, going on with another composer (handlers, extractors and messages see it) |
+| `miruken-http/tests/serve.rs` (13; 11 without `security`) | `serve`, `app` and `Server`: a round trip until the context ends, an address in use, finishing requests when stopped, each timeout (headers, body, handler, a client that doesn't read, idle), the header limit, the installed `Authentication`, and in a pipeline |
+| `miruken-http/tests/poly.rs` (9) | end to end (port of Go's `poly_test` `Route` cases): a client context routing to a server on `127.0.0.1:0` with validated `CreateTeam` handlers; send (and the published `TeamCreated` seen by `GetTeamNotifications`), publish, a routed `ConcurrentBatch` with one request, one failing request and a mix, the same through `ctx.batch`, validation errors (422 → `Error::Validation`), an unknown format (415) |
 | `tests/ui.rs` (1) | `trybuild` compile-fail cases in `tests/ui/`: `#[init]` without a receiver, `&mut self` and `self` by value on `#[handles]`, conflicting lifestyles (`lifestyle = ..` included), `#[derive(Options)]` on an enum or with an unknown option, `#[maps]` with `key`, an empty format or both `to` and `from`, `disposable` with `no_constructor`, `filters_from` given twice or naming a field that isn't a `FilterSet`, `ensure` on a type that isn't an `Effect` |
 
 ---
@@ -3853,6 +3917,80 @@ reader).
   can't be added as a nested one that way. A comment in `tests/validates.rs` says so.
 - **Verification:** the five CI commands pass. 6 new tests in `tests/validates.rs`, outcome assertions in the
   ported ones, and 2 doctests.
+
+### 66. W1: `serve(ctx, config)`
+
+- **Request.** TASKS.md W1: Go's `httpsrv.ListenAndServe` and `Config`.
+- **Decisions.**
+  - `axum::serve` has no timeouts, so `Server` accepts connections itself and hands them to hyper. hyper has one
+    timer for reading headers, which also runs while a connection is idle, so a short header timeout would close
+    idle connections. The stream (`TimedStream`) has the deadlines instead, like Go's `SetReadDeadline`: what the
+    connection is doing decides which applies. The body's deadline is on the body, so that its handler fails.
+  - **A handler past `write_timeout` is answered 503** and dropped. Go lets it finish and then can't write.
+  - `serve` runs until the context ends. `Server` is separate for applications with their own routes, and because
+    `serve` can't tell the port it was given for port 0.
+  - "Auth from the installed features" needed `Authentication` to be a feature. The docs routes aren't added to
+    `app`: publishing the schema should be a decision.
+- **Verification:** see W4.
+
+### 67. W2: http handlers and middleware resolved through miruken
+
+- **Request.** TASKS.md W2: Go's `H[T]`, `M[T]`, `Handler`, `Middleware`, `Use` and `Pipe`.
+- **Decisions.**
+  - The traits take a `&Composer`, where the task says `&Context`. Go passes a `miruken.Handler`, and a
+    middleware can go on with another: `composer.with(..)` is a `Composer`, not a `Context`. The request's context
+    is still there as `RequestContext`.
+  - The composer a middleware goes on with travels in the request's extensions, so `handler::<T>()`, `Inject` and
+    `router(ctx)` see it past any axum layers in between.
+  - `Next` is owned, not borrowed, so that `async fn` functions can be middleware.
+  - Blanket impls for functions sit beside impls for types because the `Fn` traits are fundamental.
+- **Verification:** see W4. The Go cases that find a method by reflection resolve from the composer instead.
+
+### 68. W3: content negotiation, `api::Content` and multipart over http
+
+- **Request.** TASKS.md W3: formats picked through the maps, content messages and multipart bodies.
+- **Decisions.**
+  - Formats map between `Message` and `Vec<u8>`. The json one (`json::MessageMapper`) is in the json feature and the
+    multipart one in `api::Feature`, as in Go. Both skip filters, so an application's global filters don't see the
+    transport. `miruken-http` now enables `content`.
+  - For a wildcard the server must know which mapper answered. Go has `It.Matched`; here a required per-call filter
+    reads the binding's `Format`.
+  - `read_multipart` reports a malformed body as `Error::Content`, not `Error::Failed`, so the server can answer 400.
+  - The client names what it accepts: reqwest sends `*/*` otherwise.
+- **Verification:** see W4.
+
+### 69. W4: OpenAPI from bindings, servers, OAuth and a bundled UI
+
+- **Request.** TASKS.md W4: the document built from every handler, `servers`, `Config`, `ExtraComponents` and the UI.
+- **Decisions.**
+  - **`#[handler]` wraps `#[handles]` bindings in `__message_schema!`**, which is only the binding without
+    `miruken`'s new `openapi` feature. With it, autoref specialization on the concrete types attaches a
+    `MessageSchema` as binding metadata, so the core needed no new field.
+  - Json ids are only known once the context is built, so the `ApiSchema` is completed by an after-install hook.
+    An example can therefore no longer be checked when it is given: one that matches nothing fails the setup, where
+    it used to panic.
+  - Messages without a json id are left out, since they can't be sent.
+  - `base` takes json, in place of Go's `openapi3.T`, so every part of the document is open without a builder for
+    each.
+  - The client id is written into a script, so `<` is escaped.
+  - The bundled files are Go's (Swagger UI 5.9.1). `oauth2-redirect.html` is served with the CDN too: it must have the
+    page's origin.
+- **Verification (W1 to W4):** the five CI commands pass, and rustdoc and the tests also for `miruken-http` without
+  features and with `openapi` alone. 48 new tests and 11 doctests. The bundled page was opened in a browser, nested under a
+  prefix: it lists the operations, the server and the sign-in button. Its "Try it out" was not clicked through (the
+  same request was sent with curl), nor was a sign-in with a real provider.
+- **Found on the way.** The `miruken` test totals in Status were 18 short; they are measured again.
+  `WithFlowAlias` was marked as ported in `GO_FEATURE_MAP.md` and isn't.
+
+### 70. `WithFlowAlias`
+
+- **Request.** Port Go's `auth.WithFlowAlias`, found missing in entry 69.
+- **Decisions.**
+  - `flow_alias` and `with_flow_alias` use `login::Context::from_config`. The http crate's `security` feature now
+    enables `miruken`'s `config`, which adds no dependency.
+  - **A missing or invalid configured flow is a 500.** Go challenges with the error as its description, which
+    blames the client and shows it the configuration.
+- **Verification:** the five CI commands pass, with 4 new tests in `miruken-http/tests/auth.rs`.
 
 ### Possible next steps
 

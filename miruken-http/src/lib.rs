@@ -13,6 +13,10 @@
 //!   ([`client::BasicAuth`], [`client::WithClient`] or an application's own).
 //! - [`scope::request_scope`] gives every request its own child context, available
 //!   to axum handlers as the [`RequestContext`] extractor and used by the server.
+//! - [`handler::<T>()`](handler()) and [`middleware::<M>()`](middleware()) resolve http
+//!   handlers and middleware through miruken, per request.
+//! - [`serve()`] serves the messages of a context, with Go's timeouts ([`ServerConfig`]),
+//!   and [`Server`] any router.
 //! - With the `security` feature, `auth::Authentication` logs requests in with Basic
 //!   or Bearer credentials, and access denied is answered with 401 or 403.
 //! - With the `openapi` feature, `openapi::ApiSchema` collects the json schemas of the
@@ -52,8 +56,8 @@
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! // Server
 //! let server = Setup::new().install(feature()).handler::<Quotes>().build();
-//! let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
-//! tokio::spawn(async move { axum::serve(listener, miruken_http::server::router(server)).await });
+//! let config = miruken_http::ServerConfig::new().addr("127.0.0.1:8080");
+//! tokio::spawn(miruken_http::serve(server, config));
 //!
 //! // Client
 //! let client = Setup::new().install(feature()).build();
@@ -71,9 +75,11 @@
 #[cfg(feature = "security")]
 pub mod auth;
 pub mod client;
+pub mod handler;
 #[cfg(feature = "openapi")]
 pub mod openapi;
 pub mod scope;
+pub mod serve;
 pub mod server;
 
 use std::any::Any;
@@ -83,7 +89,9 @@ use miruken::api::json;
 use miruken::Setup;
 
 pub use client::{BasicAuth, HttpOptions, HttpPolicy, HttpRouter, WithClient};
+pub use handler::{handler, middleware, use_, HttpHandler, HttpMiddleware, Inject, Next, Pipeline};
 pub use scope::{request_scope, RequestContext};
+pub use serve::{app, serve, Server, ServerConfig};
 pub use server::{router, StatusCodeMapper, STATUS_CODE};
 
 /// Installs http support: polymorphic json (the wrapped

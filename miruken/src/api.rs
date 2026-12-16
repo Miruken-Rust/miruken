@@ -44,6 +44,8 @@ pub mod content;
 pub mod json;
 mod route;
 mod schedule;
+#[cfg(feature = "openapi")]
+pub mod schema;
 pub(crate) mod stash;
 
 use std::any::Any;
@@ -225,6 +227,9 @@ pub struct Feature;
 
 impl crate::Feature for Feature {
     fn install(self, setup: Setup) -> Setup {
-        setup.handler::<Scheduler>().handler::<PassThroughRouter>()
+        let setup = setup.handler::<Scheduler>().handler::<PassThroughRouter>();
+        #[cfg(feature = "content")]
+        let setup = setup.handler::<content::MultipartMapper>();
+        setup
     }
 }

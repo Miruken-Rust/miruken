@@ -176,10 +176,10 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] L3 | `logs`: per-handler logger and verbosity | D3 |
 | [x] S10 | `security`: principal parsing and principal metadata | D3 |
 | [x] V3 | Validation: outcome on the source, self-validating types | A1 |
-| [ ] W1 | HTTP: `serve(ctx, config)` | — |
-| [ ] W2 | HTTP handlers and middleware resolved through miruken | — |
-| [ ] W3 | HTTP content negotiation, `api::Content` and multipart | Q2 |
-| [ ] W4 | OpenAPI from bindings, servers, OAuth, bundled UI | U4 |
+| [x] W1 | HTTP: `serve(ctx, config)` | — |
+| [x] W2 | HTTP handlers and middleware resolved through miruken | — |
+| [x] W3 | HTTP content negotiation, `api::Content` and multipart | Q2 |
+| [x] W4 | OpenAPI from bindings, servers, OAuth, bundled UI | U4 |
 | [ ] T1 | Port the remaining core tests | R2, B6, D3, K2, A2, Q4, X6, Y2, F1, E2, U4 |
 | [ ] T2 | Port the remaining package tests | N3, L3, S10, V3, W2, W3, W4, U2, U3 |
 | [ ] T3 | Reconcile the feature map | T1, T2 |

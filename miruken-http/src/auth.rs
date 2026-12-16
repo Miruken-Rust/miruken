@@ -12,6 +12,9 @@
 //! - [`Scheme::Bearer`] reads `Authorization: Bearer <token>` and answers the
 //!   `NameCallback` with the token, as Go does, which the `login.jwt` module reads.
 //!
+//! A flow is given as a [`Flow`], or by its [alias](Authentication::flow_alias) in the
+//! application's configuration.
+//!
 //! For each request the flows are tried in order. The first whose scheme finds
 //! credentials and whose login authenticates the subject wins: the subject (with the
 //! scheme added as a credential) is [stored](miruken::Context::store_shared) as
@@ -56,7 +59,9 @@
 //! # use miruken::security::Principal;
 //! ```
 
+use std::convert::Infallible;
 use std::fmt;
+use std::future::Future;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 
@@ -67,10 +72,11 @@ use base64::Engine;
 use futures::future::BoxFuture;
 use miruken::security::login::{self, Flow, NameHandler, PasswordHandler};
 use miruken::security::Subject;
-use miruken::{Context, Error};
+use miruken::{handler, Composer, Context, Error, Setup};
 use tower_layer::Layer;
 use tower_service::Service;
 
+use crate::handler::{HttpMiddleware, Next};
 use crate::scope::RequestContext;
 
 /// How a request carries its credentials (Go's `auth.Scheme`).
@@ -177,9 +183,32 @@ impl Accepted {
     }
 }
 
+/// A login flow, or where the configuration has it.
+#[derive(Clone, Debug)]
+enum FlowSource {
+    Flow(Flow),
+    Alias(String),
+}
+
+impl FlowSource {
+    fn context(&self) -> Result<login::Context, Error> {
+        match self {
+            FlowSource::Flow(flow) => login::Context::new(flow.clone()),
+            FlowSource::Alias(alias) => Ok(login::Context::from_config(alias)),
+        }
+    }
+
+    /// Whether a login failed because the configuration has no valid flow, or (not
+    /// handled) there is no configuration.
+    fn is_fault(&self, cause: &Error) -> bool {
+        matches!(self, FlowSource::Alias(_))
+            && matches!(cause, Error::Config(_) | Error::NotHandled { .. })
+    }
+}
+
 #[derive(Clone, Debug)]
 struct FlowSpec {
-    flow: Flow,
+    flow: FlowSource,
     scheme: Scheme,
 }
 
@@ -201,7 +230,38 @@ impl Authentication {
 
     /// Adds another flow, tried after the ones already added.
     pub fn with_flow(self, flow: Flow) -> FlowBuilder {
-        FlowBuilder { auth: self, flow }
+        FlowBuilder {
+            auth: self,
+            flow: FlowSource::Flow(flow),
+        }
+    }
+
+    /// Starts an authentication with the flow at `alias` in the application's
+    /// configuration, such as `login.flow1` (Go's `auth.WithFlowAlias`).
+    ///
+    /// It is loaded through the [`config::Feature`](miruken::config::Feature) when a request
+    /// has credentials for its scheme; one that is missing or invalid answers `500`.
+    ///
+    /// # Panics
+    ///
+    /// When `alias` is empty.
+    pub fn flow_alias(alias: impl Into<String>) -> FlowBuilder {
+        Authentication::default().with_flow_alias(alias)
+    }
+
+    /// Adds another flow from the configuration, like
+    /// [`flow_alias`](Authentication::flow_alias).
+    ///
+    /// # Panics
+    ///
+    /// When `alias` is empty.
+    pub fn with_flow_alias(self, alias: impl Into<String>) -> FlowBuilder {
+        let alias = alias.into();
+        assert!(!alias.is_empty(), "flow alias cannot be empty");
+        FlowBuilder {
+            auth: self,
+            flow: FlowSource::Alias(alias),
+        }
     }
 
     /// Answers `401` when no flow authenticates the request, instead of going on
@@ -232,13 +292,98 @@ impl Authentication {
     }
 }
 
+impl Authentication {
+    /// Logs `request` in and goes on with `next`, or answers it.
+    async fn run<B, E, F>(
+        &self,
+        request: Request<B>,
+        next: impl FnOnce(Request<B>) -> F,
+    ) -> Result<Response, E>
+    where
+        F: Future<Output = Result<Response, E>>,
+    {
+        let Some(RequestContext(ctx)) = request.extensions().get::<RequestContext>().cloned()
+        else {
+            return Ok((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "authentication needs the `request_scope` layer",
+            )
+                .into_response());
+        };
+        for spec in &self.flows {
+            let accepted = match spec.scheme.accept(request.headers()) {
+                None => continue,
+                Some(Err(error)) => return Ok(self.unauthorized(Some((&spec.scheme, &error)))),
+                Some(Ok(accepted)) => accepted,
+            };
+            let login = match spec.flow.context() {
+                Ok(login) => login,
+                Err(error) => return Ok(misconfigured(&error)),
+            };
+            // The callbacks' answers live in a child, so they don't leak into
+            // the request's context.
+            let login_ctx = ctx.child();
+            accepted.install(&login_ctx);
+            match login.login(&login_ctx).await {
+                Ok(subject) if subject.authenticated() => {
+                    subject.add_credential(spec.scheme.clone());
+                    ctx.store_shared(subject);
+                    let response = next(request).await;
+                    let _ = login.logout(&login_ctx).await;
+                    login_ctx.end();
+                    return response;
+                }
+                Ok(_) => login_ctx.end(),
+                // The server's fault, and nothing to tell the client about.
+                Err(Error::LoginFailed(cause)) if spec.flow.is_fault(&cause) => {
+                    login_ctx.end();
+                    return Ok(misconfigured(&cause));
+                }
+                Err(error) => {
+                    login_ctx.end();
+                    let error = describe(&error);
+                    return Ok(self.unauthorized(Some((&spec.scheme, &error))));
+                }
+            }
+        }
+        if self.required {
+            return Ok(self.unauthorized(None));
+        }
+        ctx.store_shared(Arc::new(Subject::new()));
+        next(request).await
+    }
+}
+
+/// Installed as a feature, it is the authentication of [`serve()`](crate::serve()) and
+/// [`app`](crate::app), and can be resolved.
+impl miruken::Feature for Authentication {
+    fn install(self, setup: Setup) -> Setup {
+        setup.instance(Installed(Arc::new(self)))
+    }
+
+    fn depends_on(&self) -> Vec<Box<dyn miruken::DynFeature>> {
+        vec![Box::new(crate::Feature::new())]
+    }
+}
+
+/// Provides the installed [`Authentication`].
+struct Installed(Arc<Authentication>);
+
+#[handler(no_constructor)]
+impl Installed {
+    #[provides]
+    fn authentication(&self) -> Arc<Authentication> {
+        self.0.clone()
+    }
+}
+
 /// Picks the [`Scheme`] of a flow added to an [`Authentication`] (Go's
 /// `auth.FlowBuilder`).
 #[derive(Debug)]
 #[must_use]
 pub struct FlowBuilder {
     auth: Authentication,
-    flow: Flow,
+    flow: FlowSource,
 }
 
 impl FlowBuilder {
@@ -298,6 +443,14 @@ impl<S: fmt::Debug> fmt::Debug for AuthenticationService<S> {
     }
 }
 
+/// The answer when a flow itself is wrong.
+fn misconfigured(error: &Error) -> Response {
+    #[cfg(feature = "tracing")]
+    tracing::error!(%error, "invalid login flow");
+    let _ = error;
+    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+}
+
 /// The message of a login failure, without the "login failed" wrapping.
 fn describe(error: &Error) -> String {
     match error {
@@ -325,56 +478,18 @@ where
         let auth = self.auth.clone();
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
-        Box::pin(async move {
-            let Some(RequestContext(ctx)) = request.extensions().get::<RequestContext>().cloned()
-            else {
-                return Ok((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "authentication needs the `request_scope` layer",
-                )
-                    .into_response());
-            };
-            for spec in &auth.flows {
-                let accepted = match spec.scheme.accept(request.headers()) {
-                    None => continue,
-                    Some(Err(error)) => return Ok(auth.unauthorized(Some((&spec.scheme, &error)))),
-                    Some(Ok(accepted)) => accepted,
-                };
-                let login = match login::Context::new(spec.flow.clone()) {
-                    Ok(login) => login,
-                    Err(error) => {
-                        #[cfg(feature = "tracing")]
-                        tracing::error!(%error, "invalid login flow");
-                        let _ = error;
-                        return Ok(StatusCode::INTERNAL_SERVER_ERROR.into_response());
-                    }
-                };
-                // The callbacks' answers live in a child, so they don't leak into
-                // the request's context.
-                let login_ctx = ctx.child();
-                accepted.install(&login_ctx);
-                match login.login(&login_ctx).await {
-                    Ok(subject) if subject.authenticated() => {
-                        subject.add_credential(spec.scheme.clone());
-                        ctx.store_shared(subject);
-                        let response = inner.call(request).await;
-                        let _ = login.logout(&login_ctx).await;
-                        login_ctx.end();
-                        return response;
-                    }
-                    Ok(_) => login_ctx.end(),
-                    Err(error) => {
-                        login_ctx.end();
-                        let error = describe(&error);
-                        return Ok(auth.unauthorized(Some((&spec.scheme, &error))));
-                    }
-                }
-            }
-            if auth.required {
-                return Ok(auth.unauthorized(None));
-            }
-            ctx.store_shared(Arc::new(Subject::new()));
-            inner.call(request).await
-        })
+        Box::pin(async move { auth.run(request, |request| inner.call(request)).await })
+    }
+}
+
+/// Authentication in a [`Pipeline`](crate::handler::Pipeline), as Go's
+/// `httpsrv.Use(ctx, handler, auth)`.
+impl HttpMiddleware for Authentication {
+    async fn call(&self, request: axum::extract::Request, _: &Composer, next: Next) -> Response {
+        let next = |request| async move { Ok::<_, Infallible>(next.run(request).await) };
+        match self.run(request, next).await {
+            Ok(response) => response,
+            Err(never) => match never {},
+        }
     }
 }

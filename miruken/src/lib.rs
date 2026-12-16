@@ -393,3 +393,12 @@ macro_rules! __register_upcasts {
 macro_rules! __register_upcasts {
     ($ty:ty) => {};
 }
+
+#[cfg(not(feature = "openapi"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __message_schema {
+    ($binding:expr, $request:ty $(, $response:ty)?) => {
+        $binding
+    };
+}

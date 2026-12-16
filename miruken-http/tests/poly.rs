@@ -9,7 +9,8 @@ use std::sync::Mutex;
 
 use miruken::api::{ConcurrentBatch, Message, Routed, ScheduledResult};
 use miruken::validates::{self, Outcome, Validation};
-use miruken::{handler, Composer, Deferred, Error, Instance};
+use miruken::{handler, maps, Composer, Deferred, Error, Instance};
+use miruken_http::HttpOptions;
 use serde::{Deserialize, Serialize};
 
 // --- messages ---------------------------------------------------------------------------
@@ -302,21 +303,23 @@ async fn validation_error() {
     assert_name_required(outcome_of(&err));
 }
 
-/// Go sets a "bad" format on the client; the Rust client only speaks json, so the
-/// request is posted by hand. The client side of a 415 (`Error::NotHandled`) is
-/// covered in `tests/client.rs`.
+/// Go's `BadFormatter`: writes a format the server can't read.
+#[maps(to = "application/bad")]
+fn bad_formatter(_: &Message) -> Vec<u8> {
+    br#"{"Name":"Tottenham"}"#.to_vec()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn unknown_format() {
     let url = serve().await;
-    let response = reqwest::Client::new()
-        .post(format!("{url}/process"))
-        .header(reqwest::header::CONTENT_TYPE, "application/bad")
-        .body(r#"{"Name":"Tottenham"}"#)
-        .send()
+    let client = miruken::Setup::new()
+        .install(feature())
+        .handler::<bad_formatter>()
+        .build();
+    let error = client
+        .with_options(HttpOptions::new().format("application/bad"))
+        .send_routed(&Routed::new(create("Tottenham"), url.as_str()))
         .await
-        .unwrap();
-    assert_eq!(
-        response.status(),
-        reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE
-    );
+        .unwrap_err();
+    assert!(matches!(error, Error::NotHandled { .. }), "{error}");
 }

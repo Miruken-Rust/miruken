@@ -15,7 +15,7 @@ use miruken::api::json::Json;
 use miruken::api::{Message, Routed};
 use miruken::security::login::{AnyModule, Flow, Module, ModuleEntry, NameCallback};
 use miruken::security::{password, Principal, Required, Subject, User};
-use miruken::{handler, Composer, Context, Error, Setup};
+use miruken::{config, handler, Composer, Context, Error, Setup};
 use miruken_http::auth::Authentication;
 use miruken_http::client::BasicAuth;
 use miruken_http::scope::{request_scope, RequestContext};
@@ -366,4 +366,79 @@ async fn a_basic_auth_client_is_authorized() {
     );
     let quote = client.send_routed(&routed).await.unwrap().await.unwrap();
     assert_eq!(quote.get::<StockQuote>().unwrap().value, 1);
+}
+
+// --- flows from the configuration (Go's `WithFlowAlias`) --------------------------------
+
+fn configured(value: serde_json::Value) -> Context {
+    Setup::new()
+        .install(password::Feature)
+        .install(config::Feature::new(config::ValueProvider(value)))
+        .build()
+}
+
+#[tokio::test]
+async fn a_flow_alias_is_loaded_from_the_configuration() {
+    let ctx = configured(json!({
+        "login": {
+            "flow1": [{
+                "module": password::MODULE,
+                "options": { "credentials": { "user": "password" } },
+            }],
+        },
+    }));
+    let auth = Authentication::flow_alias("login.flow1").basic().required();
+    let app = app(ctx, auth);
+    let call = |authorization: Option<String>| {
+        let app = app.clone();
+        async move {
+            let request = request(authorization.as_deref());
+            app.oneshot(request).await.unwrap()
+        }
+    };
+    let response = call(Some(basic("user", "password"))).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(text(response).await, "Hello user");
+    for denied in [None, Some(basic("user", "wrong"))] {
+        assert_eq!(call(denied).await.status(), StatusCode::UNAUTHORIZED);
+    }
+}
+
+#[tokio::test]
+async fn aliases_and_flows_are_tried_in_order() {
+    let ctx = configured(json!({
+        "other": [{
+            "module": password::MODULE,
+            "options": { "credentials": { "ann": "secret" } },
+        }],
+    }));
+    let auth = Authentication::flow(password_flow("password"))
+        .basic()
+        .with_flow_alias("other")
+        .basic();
+    let app = app(ctx, auth);
+    for (user, password) in [("user", "password"), ("ann", "secret")] {
+        let request = request(Some(&basic(user, password)));
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(text(response).await, format!("Hello {user}"));
+    }
+}
+
+#[tokio::test]
+async fn a_missing_configured_flow_is_500() {
+    // No such flow, and no configuration at all.
+    for ctx in [configured(json!({})), setup()] {
+        let app = app(ctx, Authentication::flow_alias("login.flow1").basic());
+        let request = request(Some(&basic("user", "password")));
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(challenge(&response).is_empty());
+        assert_eq!(text(response).await, "");
+    }
+}
+
+#[test]
+#[should_panic(expected = "flow alias cannot be empty")]
+fn an_empty_flow_alias_panics() {
+    let _ = Authentication::flow_alias("");
 }
