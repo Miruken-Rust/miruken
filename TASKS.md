@@ -183,7 +183,7 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] T1 | Port the remaining core tests | R2, B6, D3, K2, A2, Q4, X6, Y2, F1, E2, U4 |
 | [x] T2 | Port the remaining package tests | N3, L3, S10, V3, W2, W3, W4, U2, U3 |
 | [x] T3 | Reconcile the feature map | T1, T2 |
-| [ ] M1 | A cascaded publish that nothing handles succeeds | — |
+| [x] M1 | A cascaded publish that nothing handles succeeds | — |
 | [ ] M2 | `Cascade::with_constraint` | M1 |
 | [ ] M3 | Effects and cascaded messages overlap | M1 |
 | [ ] M4 | Cycle detection across overlapping resolutions | — |

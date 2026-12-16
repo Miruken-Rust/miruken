@@ -141,9 +141,10 @@ impl<T> Effects<T> {
         self.effect(Cascade::new().command(command))
     }
 
-    /// Cascades a command to every handler that accepts it (Go's `cascade.Publish`).
+    /// Cascades an event to every handler that accepts it; none is fine (Go's
+    /// `cascade.Publish`).
     pub fn publish<C: Any + Send + Sync>(self, event: C) -> Self {
-        self.effect(Cascade::new().greedy().command(event))
+        self.effect(Cascade::new().publish(event))
     }
 
     /// Cascades several commands of one type, in order.
@@ -222,8 +223,21 @@ impl<C: Any + Send + Sync> Cascaded for Message<C> {
     }
 }
 
-/// The standard [`Effect`] for sending follow-up commands (Go's `miruken.Cascade` /
-/// `cascade.Handle`), through the composer that handled the original callback, or through
+/// A message for every handler, or none.
+struct Event<C>(C);
+
+impl<C: Any + Send + Sync> Cascaded for Event<C> {
+    fn send<'a>(
+        &'a self,
+        composer: &'a Composer,
+        _greedy: bool,
+    ) -> BoxFuture<'a, Result<(), Error>> {
+        Box::pin(composer.publish(&self.0))
+    }
+}
+
+/// The standard [`Effect`] for sending follow-up commands and events (Go's
+/// `miruken.Cascade` / `cascade.Handle`, and `cascade.Publish`), through the composer that handled the original callback, or through
 /// the one given to [`with_handler`](Self::with_handler).
 #[derive(Default)]
 #[must_use]
@@ -250,7 +264,15 @@ impl Cascade {
         self
     }
 
-    /// Send every command to every handler that accepts it.
+    /// Publishes `event` to every handler that accepts it, as [`Composer::publish`]
+    /// does; none is fine (Go's `cascade.Publish`).
+    pub fn publish<C: Any + Send + Sync>(mut self, event: C) -> Self {
+        self.messages.push(Box::new(Event(event)));
+        self
+    }
+
+    /// Send every command to every handler that accepts it. Unlike
+    /// [`publish`](Self::publish), a command that nothing handles is still an error.
     pub fn greedy(mut self) -> Self {
         self.greedy = true;
         self

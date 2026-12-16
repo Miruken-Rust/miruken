@@ -462,6 +462,130 @@ fn cascades_can_target_another_composer() {
     })
 }
 
+/// Returns whatever cascade the test gives it.
+struct Cascading(Mutex<Option<Cascade>>);
+
+impl Cascading {
+    fn ctx(cascade: Cascade) -> Setup {
+        Setup::new().instance(Cascading(Mutex::new(Some(cascade))))
+    }
+}
+
+#[handler(no_constructor)]
+impl Cascading {
+    #[handles]
+    fn run(&self, _baz: &Baz) -> Effects {
+        Effects::none().effect(self.0.lock().unwrap().take().unwrap())
+    }
+}
+
+/// A subscriber that always fails.
+#[derive(Default)]
+struct FailingSubscriber;
+
+#[handler]
+impl FailingSubscriber {
+    #[handles]
+    fn bar(_bar: &Bar) -> Result<(), Error> {
+        Err(Error::Invalid("bar is closed".into()))
+    }
+}
+
+/// Go's `cascade.Publish` sends through `api.Publish`, which ignores a `NotHandledError`.
+#[test]
+fn a_published_event_may_have_no_handler() {
+    #[derive(Default)]
+    struct Announcer;
+
+    #[handler]
+    impl Announcer {
+        #[handles]
+        fn run(_baz: &Baz) -> Effects<u32> {
+            Effects::new(42).publish(Bar::default())
+        }
+    }
+
+    block_on(async {
+        let ctx = Setup::new().handler::<Announcer>().build();
+        assert_eq!(ctx.request::<u32>(&Baz::default()).await.unwrap(), 42);
+
+        let ctx = Cascading::ctx(Cascade::new().publish(Bar::default())).build();
+        ctx.command(&Baz::default()).await.unwrap();
+    })
+}
+
+#[test]
+fn a_failing_subscriber_fails_the_call() {
+    block_on(async {
+        let ctx = Cascading::ctx(Cascade::new().publish(Bar::default()))
+            .handler::<FailingSubscriber>()
+            .build();
+        let err = ctx.command(&Baz::default()).await.unwrap_err();
+        assert_eq!(err.to_string(), "bar is closed");
+    })
+}
+
+#[test]
+fn unhandled_commands_fail_even_when_greedy() {
+    block_on(async {
+        for cascade in [
+            Cascade::new().command(Bar::default()),
+            Cascade::new().command(Bar::default()).greedy(),
+            // An event that may go unheard doesn't excuse the command after it.
+            Cascade::new()
+                .publish(Bar::default())
+                .command(Bar::default()),
+        ] {
+            let ctx = Cascading::ctx(cascade).build();
+            let err = ctx.command(&Baz::default()).await.unwrap_err();
+            assert!(matches!(&err, Error::Failed(_)), "{err:?}");
+            assert!(err.to_string().contains("not handled"), "{err}");
+        }
+    })
+}
+
+#[test]
+fn one_cascade_sends_commands_and_events() {
+    #[derive(Default)]
+    struct OtherCounter(Counted);
+
+    #[handler(single)]
+    impl OtherCounter {
+        #[handles]
+        fn bar(&self, _bar: &Bar) {
+            self.0.inc();
+        }
+    }
+
+    block_on(async {
+        let cascade = Cascade::new()
+            .command(Bar::default())
+            .publish(Bar::default());
+        let ctx = Cascading::ctx(cascade)
+            .handler::<BarCounter>()
+            .handler::<OtherCounter>()
+            .build();
+        ctx.command(&Baz::default()).await.unwrap();
+        // The command stops at the first handler; the event reaches both.
+        assert_eq!(ctx.require::<BarCounter>().await.unwrap().0.count(), 2);
+        assert_eq!(ctx.require::<OtherCounter>().await.unwrap().0.count(), 1);
+    })
+}
+
+#[test]
+fn events_can_be_published_through_another_composer() {
+    block_on(async {
+        let ctx_b = Setup::new().handler::<BarCounter>().build();
+        let cascade = Cascade::new()
+            .publish(Bar::default())
+            .with_handler(ctx_b.composer().clone());
+        let ctx_a = Cascading::ctx(cascade).handler::<BarCounter>().build();
+        ctx_a.command(&Baz::default()).await.unwrap();
+        assert_eq!(ctx_b.require::<BarCounter>().await.unwrap().0.count(), 1);
+        assert_eq!(ctx_a.require::<BarCounter>().await.unwrap().0.count(), 0);
+    })
+}
+
 // --- Go's `test/effect_test.go`: accounts --------------------------------------------------
 
 #[derive(Default)]

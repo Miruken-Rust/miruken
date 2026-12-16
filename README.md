@@ -891,7 +891,7 @@ ctx.policy::<Validates>().command_all(&order).await?;
 fn reserve(&self, cmd: &ReserveSeats) -> Effects<Reservation> {
     Effects::new(reservation)
         .commands(seats)              // cascade to the first handler (Go's cascade.Post)
-        .publish(ReservationMade{..}) // cascade to every handler (Go's cascade.Publish)
+        .publish(ReservationMade{..}) // cascade to every handler, or none (Go's cascade.Publish)
         .effect(SendEmail { .. })     // any custom Effect
 }
 ```
@@ -899,8 +899,10 @@ fn reserve(&self, cmd: &ReserveSeats) -> Effects<Reservation> {
 - Effects run in order, inside any filters, after the method returns a *handled* result. They're skipped
   for `None`, errors and not-handled results.
 - An `Effect` receives the same `HandleContext` filters see, so it can resolve services.
-- A failing effect fails the callback. A cascaded command that nothing handles is a **hard** error, so the
-  original handler doesn't look unmatched.
+- A failing effect fails the callback. A cascaded **command** that nothing handles is a **hard** error, so the
+  original handler doesn't look unmatched. A published event that nothing handles is fine, as with `ctx.publish`.
+- `Cascade::publish(event)` adds an event to a cascade built by hand, next to its commands. `Cascade::greedy()` sends
+  the *commands* to every handler, and still fails when there is none.
 - Cascades go through the composer that handled the original callback. To send them somewhere else,
   build a `Cascade` and give it a composer (Go's `Cascade.WithHandler`):
   `Effects::none().effect(Cascade::new().command(cmd).with_handler(other.composer().clone()))`.
@@ -1846,7 +1848,7 @@ ctx.shutdown().await?;
 | `tests/maps.rs` (19) | port of Go's maps test: `It` (Out, Into in place, IntoPtr as a returned value replacing the target, Open with an `Instance` result, ToMap, FromMap, Format with `to`/`from` and `map_into` under a `Format` constraint, All, Invalid as invalid formats), `Format` (StartsWith, EndsWith, Pattern with the `regex` feature); direction, formats vs plain maps, params, `*` on bindings and calls, parsing, `map_into` with nothing to map, `Format::to` panicking |
 | `tests/request_all.rs` (6) | `request_all`: every response in order (several per handler, commands adding nothing), nothing handling, only commands (empty), a wrong response type, a failure (Go's `ExecuteAll` error case); `PolicyCall::request_all` for a custom policy and `Maps`, wrong variance |
 | `tests/creates.rs` (9) | port of Go's creates test (Invariant, Key, InferKey, MultipleKeys, MultipleKeyCallbacks); a keyed binding answering only its key, repeated keys on `#[provides]`, `Scheduler`'s api types (Go's `Scheduler.New`), a type that creates itself (Go's Infer and Returns Promise) |
-| `tests/effects.rs` (20) | ports of Go's cascade test (reservations, also through `send` and `post`) and effect test (single, multiple, errors); groups (concurrent, first failure after all finish), `ensure` mixing types; `Async` (runs after the call, what it sees of it, `on_error`, services, no spawner); publish, custom effects, skipping, failures, provider cascades, `Cascade::with_handler` |
+| `tests/effects.rs` (25) | ports of Go's cascade test (reservations, also through `send` and `post`) and effect test (single, multiple, errors); groups (concurrent, first failure after all finish), `ensure` mixing types; `Async` (runs after the call, what it sees of it, `on_error`, services, no spawner); publish (with no handler, a failing one, next to commands, through another composer), custom effects, skipping, failures, provider cascades, `Cascade::with_handler` |
 | `tests/batch.rs` (17) | port of Go's batch test, completion results (order, tags, none when the batch fails), deferred results, failures, no batch after completion, await-inside guard, `no_batch`, batch tags, batchers that are also handlers |
 | `tests/validates.rs` (20) | port of Go's validates test: `Outcome` paths and formatting, groups, the filter, output validation, the outcome set on the source, self-validating types (`validate_me`, an open validator on `&dyn ValidateMe`) |
 | `tests/validates_validator.rs` (7) | `validator` adapter (feature): field, nested and list paths, message/code, alongside `#[validates]`, a failure stops later validators, other types ignored, the filter; Go's `play` users, with attributes and with a hand-written `Validate` |
@@ -4076,7 +4078,20 @@ reader).
     resolutions) comes before M5. It also covers the cross-task `single` deadlock.
 - **Verification:** documentation only; no code changed.
 
+### 75. M1: a cascaded publish that nothing handles
+
+- **Request.** TASKS.md M1: `Effects::publish` behaves like `ctx.publish`, so an event without a handler doesn't fail
+  the call, as in Go.
+- **Cause.** It was a greedy *command*, and a cascaded command that nothing handles is a hard error.
+- **Decisions.**
+  - `Cascade::publish(event)` is new and sends with `Composer::publish`. `Effects::publish` uses it. Each message
+    knows how it is delivered, so a cascade can mix commands and events.
+  - As with `ctx.publish`, and in Go, an event now gets a stash of its own, and a subscriber that panics is an
+    `api::Panicked` error.
+  - `Cascade::greedy()` keeps failing when nothing handles a command: it ports Go's `Cascade.Greedy`.
+- **Verification:** the five CI commands pass, with 5 new tests in `tests/effects.rs`.
+
 ### Possible next steps
 
-Tasks M1 to M12 in [TASKS.md](TASKS.md) close the remaining behaviour differences from miruken-go. Do them before
+Tasks M2 to M12 in [TASKS.md](TASKS.md) close the remaining behaviour differences from miruken-go. Do them before
 optimizing. The rest needs a decision from the project owner first (its "Decisions needed" section).
