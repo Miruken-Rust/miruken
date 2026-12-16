@@ -906,6 +906,9 @@ fn reserve(&self, cmd: &ReserveSeats) -> Effects<Reservation> {
 - Cascades go through the composer that handled the original callback. To send them somewhere else,
   build a `Cascade` and give it a composer (Go's `Cascade.WithHandler`):
   `Effects::none().effect(Cascade::new().command(cmd).with_handler(other.composer().clone()))`.
+- `Cascade::with_constraint(Named::new("express"))` (Go's `Cascade.WithConstraints`) sends the cascade's commands and
+  events only to bindings that satisfy the constraint. Call it again to require several. It adds to the constraints of
+  a composer given to `with_handler`, and doesn't reach the handlers' own nested calls.
 - **At the same time** (Go's `effect.Group`): `.effect(Group::new().effect(a).effect(b))`, or `.group([..])`
   for a collection, runs effects concurrently as one. The group waits for all of them, then fails with the
   first failure. `effect::ensure(e)` erases an effect's type, so a collection can mix them.
@@ -1848,7 +1851,7 @@ ctx.shutdown().await?;
 | `tests/maps.rs` (19) | port of Go's maps test: `It` (Out, Into in place, IntoPtr as a returned value replacing the target, Open with an `Instance` result, ToMap, FromMap, Format with `to`/`from` and `map_into` under a `Format` constraint, All, Invalid as invalid formats), `Format` (StartsWith, EndsWith, Pattern with the `regex` feature); direction, formats vs plain maps, params, `*` on bindings and calls, parsing, `map_into` with nothing to map, `Format::to` panicking |
 | `tests/request_all.rs` (6) | `request_all`: every response in order (several per handler, commands adding nothing), nothing handling, only commands (empty), a wrong response type, a failure (Go's `ExecuteAll` error case); `PolicyCall::request_all` for a custom policy and `Maps`, wrong variance |
 | `tests/creates.rs` (9) | port of Go's creates test (Invariant, Key, InferKey, MultipleKeys, MultipleKeyCallbacks); a keyed binding answering only its key, repeated keys on `#[provides]`, `Scheduler`'s api types (Go's `Scheduler.New`), a type that creates itself (Go's Infer and Returns Promise) |
-| `tests/effects.rs` (25) | ports of Go's cascade test (reservations, also through `send` and `post`) and effect test (single, multiple, errors); groups (concurrent, first failure after all finish), `ensure` mixing types; `Async` (runs after the call, what it sees of it, `on_error`, services, no spawner); publish (with no handler, a failing one, next to commands, through another composer), custom effects, skipping, failures, provider cascades, `Cascade::with_handler` |
+| `tests/effects.rs` (30) | ports of Go's cascade test (reservations, also through `send` and `post`) and effect test (single, multiple, errors); groups (concurrent, first failure after all finish), `ensure` mixing types; `Async` (runs after the call, what it sees of it, `on_error`, services, no spawner); publish (with no handler, a failing one, next to commands, through another composer), custom effects, skipping, failures, provider cascades, `Cascade::with_handler`, `Cascade::with_constraint` (commands, greedy, events, no match, several, with `with_handler`, not in nested calls) |
 | `tests/batch.rs` (17) | port of Go's batch test, completion results (order, tags, none when the batch fails), deferred results, failures, no batch after completion, await-inside guard, `no_batch`, batch tags, batchers that are also handlers |
 | `tests/validates.rs` (20) | port of Go's validates test: `Outcome` paths and formatting, groups, the filter, output validation, the outcome set on the source, self-validating types (`validate_me`, an open validator on `&dyn ValidateMe`) |
 | `tests/validates_validator.rs` (7) | `validator` adapter (feature): field, nested and list paths, message/code, alongside `#[validates]`, a failure stops later validators, other types ignored, the filter; Go's `play` users, with attributes and with a hand-written `Validate` |
@@ -4091,7 +4094,20 @@ reader).
   - `Cascade::greedy()` keeps failing when nothing handles a command: it ports Go's `Cascade.Greedy`.
 - **Verification:** the five CI commands pass, with 5 new tests in `tests/effects.rs`.
 
+### 76. M2: `Cascade::with_constraint`
+
+- **Request.** TASKS.md M2: port Go's `Cascade.WithConstraints`, so cascaded messages are sent with constraints.
+- **Decisions.**
+  - `Cascade::with_constraint(c)` adds one constraint and can be repeated. Go's method takes them all at once, and a
+    second call replaces the first.
+  - `apply` adds each one as a layer, as `Composer::with_constraint` does, on the composer it sends through. The
+    constraints that a `with_handler` composer already has therefore still apply, and nested calls don't see any.
+  - They apply to events too. Go's `cascade.Messages` (`Post`, `Publish`) has no constraints, but here one `Cascade`
+    holds both kinds of message.
+- **Problem hit.** A test handler took `&Composer` and was silently never matched. Handlers take `Composer` by value.
+- **Verification:** the five CI commands pass, with 5 new tests in `tests/effects.rs` and a doctest.
+
 ### Possible next steps
 
-Tasks M2 to M12 in [TASKS.md](TASKS.md) close the remaining behaviour differences from miruken-go. Do them before
+Tasks M3 to M12 in [TASKS.md](TASKS.md) close the remaining behaviour differences from miruken-go. Do them before
 optimizing. The rest needs a decision from the project owner first (its "Decisions needed" section).

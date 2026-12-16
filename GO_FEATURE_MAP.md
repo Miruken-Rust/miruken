@@ -175,9 +175,9 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 
 | Go | Rust | Status | Notes | Source |
 |---|---|---|---|---|
-| Multiple returns `(T, *cascade.Messages)`; `Effect`, `MakeEffect` | `Effects<T>` (`.command`, `.publish`, `.commands`, `.effect`) | ⚠️ | Async effects run one after the other; Go overlaps them (TASKS M3). | [`effect.rs`](miruken/src/effect.rs#L111)<br>[`effect.rs`](miruken/src/effect.rs#L45) |
-| `cascade.Post/Publish`, `Messages`, `WithHandler`, `Greedy` | `Cascade::new().command(..)`, `.publish(..)`, `.greedy()`, `.with_handler(..)` | ⚠️ | `WithConstraints` is missing (TASKS M2), and messages are sent one after the other (M3). | [`effect.rs`](miruken/src/effect.rs#L244) |
-| `effect.Async`, `effect.Group`, `effect.Ensure` | `effect::Async` on an `rt::Spawn` service (`rt::TokioSpawn`, `tokio` feature), `effect::Group` / `Effects::group`, `effect::ensure` | ⚠️ | `Async` isn't awaited; its failure goes to `on_error`. `ensure` is checked at compile time. Go's call waits for an `Async` effect and fails with it (TASKS M8). | [`effect.rs`](miruken/src/effect.rs#L384)<br>[`effect.rs`](miruken/src/effect.rs#L331)<br>[`rt.rs`](miruken/src/rt.rs#L70) |
+| Multiple returns `(T, *cascade.Messages)`; `Effect`, `MakeEffect` | `Effects<T>` (`.command`, `.publish`, `.commands`, `.effect`) | ⚠️ | Async effects run one after the other; Go overlaps them (TASKS M3). | [`effect.rs`](miruken/src/effect.rs#L112)<br>[`effect.rs`](miruken/src/effect.rs#L46) |
+| `cascade.Post/Publish`, `Messages`, `WithHandler`, `WithConstraints`, `Greedy` | `Cascade::new().command(..)`, `.publish(..)`, `.greedy()`, `.with_handler(..)`, `.with_constraint(..)` | ⚠️ | Messages are sent one after the other; Go overlaps them (TASKS M3). `with_constraint` adds one constraint per call, and covers events too. | [`effect.rs`](miruken/src/effect.rs#L246) |
+| `effect.Async`, `effect.Group`, `effect.Ensure` | `effect::Async` on an `rt::Spawn` service (`rt::TokioSpawn`, `tokio` feature), `effect::Group` / `Effects::group`, `effect::ensure` | ⚠️ | `Async` isn't awaited; its failure goes to `on_error`. `ensure` is checked at compile time. Go's call waits for an `Async` effect and fails with it (TASKS M8). | [`effect.rs`](miruken/src/effect.rs#L436)<br>[`effect.rs`](miruken/src/effect.rs#L383)<br>[`rt.rs`](miruken/src/rt.rs#L70) |
 
 ## 12. Batching (`batch.go`)
 
@@ -284,7 +284,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 
 ## Summary
 
-The ⚠️ rows above are the known gaps. Tasks M2 to M12 in `TASKS.md` close them. Every case of miruken-go's tests has a Rust test, or a
+The ⚠️ rows above are the known gaps. Tasks M3 to M12 in `TASKS.md` close them. Every case of miruken-go's tests has a Rust test, or a
 comment in the nearest Rust test file saying why it can't apply; the README's Tests section lists those.
 
 Not ported, because Rust can't express it or makes it moot (➖):

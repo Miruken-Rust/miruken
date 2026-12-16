@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use common::*;
+use miruken::constraint::{Metadata, Named};
 use miruken::effect::{ensure, Async, Group};
 use miruken::rt::Spawn;
 use miruken::{
@@ -583,6 +584,165 @@ fn events_can_be_published_through_another_composer() {
         ctx_a.command(&Baz::default()).await.unwrap();
         assert_eq!(ctx_b.require::<BarCounter>().await.unwrap().0.count(), 1);
         assert_eq!(ctx_a.require::<BarCounter>().await.unwrap().0.count(), 0);
+    })
+}
+
+/// Handles `Bar` under different constraints, recording which binding answered.
+#[derive(Default)]
+struct Couriers(Log);
+
+#[handler(single)]
+impl Couriers {
+    #[handles]
+    fn any(&self, _bar: &Bar) {
+        self.0.lock().unwrap().push("any".into());
+    }
+
+    #[handles(named = "express")]
+    fn express(&self, _bar: &Bar) {
+        self.0.lock().unwrap().push("express".into());
+    }
+
+    #[handles(meta(region = "eu"))]
+    fn eu(&self, _bar: &Bar) {
+        self.0.lock().unwrap().push("eu".into());
+    }
+
+    #[handles(named = "express", meta(region = "eu"))]
+    fn express_eu(&self, _bar: &Bar) {
+        self.0.lock().unwrap().push("express eu".into());
+    }
+}
+
+/// Sends `cascade` from a context with [`Couriers`]; which of its bindings answered.
+async fn delivered_by(cascade: Cascade) -> Result<Vec<String>, Error> {
+    let ctx = Cascading::ctx(cascade).handler::<Couriers>().build();
+    ctx.command(&Baz::default()).await?;
+    let log = ctx.require::<Couriers>().await?.0.lock().unwrap().clone();
+    Ok(log)
+}
+
+fn eu() -> Metadata {
+    Metadata::new().with("region", "eu")
+}
+
+/// Go's `Cascade.WithConstraints`.
+#[test]
+fn a_constrained_cascade_reaches_only_matching_handlers() {
+    block_on(async {
+        let command = || Cascade::new().command(Bar::default());
+        let express = || Named::new("express");
+        assert_eq!(delivered_by(command()).await.unwrap(), ["any"]);
+        assert_eq!(
+            delivered_by(command().with_constraint(express()))
+                .await
+                .unwrap(),
+            ["express"]
+        );
+        // Every command, and events too.
+        let cascade = command().greedy().with_constraint(express());
+        assert_eq!(
+            delivered_by(cascade).await.unwrap(),
+            ["express", "express eu"]
+        );
+        let cascade = Cascade::new()
+            .publish(Bar::default())
+            .command(Bar::default())
+            .with_constraint(eu());
+        assert_eq!(
+            delivered_by(cascade).await.unwrap(),
+            ["eu", "express eu", "eu"]
+        );
+    })
+}
+
+#[test]
+fn a_constrained_cascade_without_a_match_is_unhandled() {
+    block_on(async {
+        let drone = || Named::new("drone");
+        let command = Cascade::new()
+            .command(Bar::default())
+            .with_constraint(drone());
+        let err = delivered_by(command).await.unwrap_err();
+        assert!(matches!(&err, Error::Failed(_)), "{err:?}");
+        assert!(err.to_string().contains("not handled"), "{err}");
+
+        let event = Cascade::new()
+            .publish(Bar::default())
+            .with_constraint(drone());
+        assert!(delivered_by(event).await.unwrap().is_empty());
+    })
+}
+
+#[test]
+fn cascade_constraints_combine() {
+    block_on(async {
+        let cascade = Cascade::new()
+            .command(Bar::default())
+            .greedy()
+            .with_constraint(Named::new("express"))
+            .with_constraint(eu());
+        assert_eq!(delivered_by(cascade).await.unwrap(), ["express eu"]);
+    })
+}
+
+#[test]
+fn a_constrained_cascade_can_target_another_composer() {
+    block_on(async {
+        let ctx_b = Setup::new().handler::<Couriers>().build();
+        let sent = |composer: Composer| {
+            // The order of the two calls doesn't matter.
+            Cascade::new()
+                .command(Bar::default())
+                .greedy()
+                .with_constraint(Named::new("express"))
+                .with_handler(composer)
+        };
+        let elsewhere = delivered_by(sent(ctx_b.composer().clone())).await.unwrap();
+        assert!(elsewhere.is_empty(), "{elsewhere:?}");
+        // The composer's own constraints still apply.
+        delivered_by(sent(ctx_b.with_constraint(eu())))
+            .await
+            .unwrap();
+        let couriers = ctx_b.require::<Couriers>().await.unwrap();
+        assert_eq!(
+            *couriers.0.lock().unwrap(),
+            ["express", "express eu", "express eu"]
+        );
+    })
+}
+
+/// Handles `Bar` only as "relay", then makes a nested call and cascades in turn.
+#[handles(named = "relay")]
+async fn relay(_bar: &Bar, composer: Composer) -> Result<Effects, Error> {
+    composer.command(&Foo::default()).await?;
+    Ok(Effects::none().command(Foo::default()))
+}
+
+#[derive(Default)]
+struct FooCounter(Counted);
+
+#[handler(single)]
+impl FooCounter {
+    #[handles]
+    fn foo(&self, _foo: &Foo) {
+        self.0.inc();
+    }
+}
+
+#[test]
+fn cascade_constraints_do_not_reach_nested_calls() {
+    block_on(async {
+        let cascade = Cascade::new()
+            .command(Bar::default())
+            .with_constraint(Named::new("relay"));
+        let ctx = Cascading::ctx(cascade)
+            .handler::<relay>()
+            .handler::<FooCounter>()
+            .build();
+        // `FooCounter` declares no constraint, so it would not answer a constrained call.
+        ctx.command(&Baz::default()).await.unwrap();
+        assert_eq!(ctx.require::<FooCounter>().await.unwrap().0.count(), 2);
     })
 }
 

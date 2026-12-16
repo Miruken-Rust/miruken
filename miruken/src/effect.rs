@@ -9,8 +9,9 @@ use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 
+use crate::layer::Layer;
 use crate::rt::Spawn;
-use crate::{BoxFuture, Composer, Error, HandleContext};
+use crate::{BoxFuture, Composer, Constraint, Error, HandleContext};
 
 /// An action performed after a handler method succeeds (Go's `miruken.Effect`):
 /// usually I/O such as saving, sending or publishing. Return effects with
@@ -237,14 +238,16 @@ impl<C: Any + Send + Sync> Cascaded for Event<C> {
 }
 
 /// The standard [`Effect`] for sending follow-up commands and events (Go's
-/// `miruken.Cascade` / `cascade.Handle`, and `cascade.Publish`), through the composer that handled the original callback, or through
-/// the one given to [`with_handler`](Self::with_handler).
+/// `miruken.Cascade` / `cascade.Handle`, and `cascade.Publish`), through the composer that
+/// handled the original callback, or through the one given to
+/// [`with_handler`](Self::with_handler).
 #[derive(Default)]
 #[must_use]
 pub struct Cascade {
     messages: Vec<Box<dyn Cascaded>>,
     greedy: bool,
     handler: Option<Composer>,
+    constraints: Vec<Arc<dyn Constraint>>,
 }
 
 impl Cascade {
@@ -284,13 +287,61 @@ impl Cascade {
         self.handler = Some(composer);
         self
     }
+
+    /// Send every message, commands and events alike, requiring `constraint`: only
+    /// bindings declaring a constraint that satisfies it answer (Go's
+    /// `Cascade.WithConstraints`). Call it again to require several.
+    ///
+    /// As with [`Composer::with_constraint`], it doesn't apply to the nested calls the
+    /// handlers make.
+    ///
+    /// ```
+    /// use miruken::constraint::Named;
+    /// use miruken::{block_on, handles, Cascade, Effects, Error, Setup};
+    ///
+    /// struct Order;
+    /// struct Ship;
+    ///
+    /// #[handles]
+    /// fn order(_: &Order) -> Effects {
+    ///     Effects::none().effect(
+    ///         Cascade::new().command(Ship).with_constraint(Named::new("express")),
+    ///     )
+    /// }
+    ///
+    /// #[handles]
+    /// fn standard(_: &Ship) -> Result<(), Error> {
+    ///     Err(Error::Invalid("too slow".into()))
+    /// }
+    ///
+    /// #[handles(named = "express")]
+    /// fn express(_: &Ship) {}
+    ///
+    /// let ctx = Setup::new()
+    ///     .handler::<order>()
+    ///     .handler::<standard>()
+    ///     .handler::<express>()
+    ///     .build();
+    /// block_on(ctx.command(&Order))?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn with_constraint(mut self, constraint: impl Constraint) -> Self {
+        self.constraints.push(Arc::new(constraint));
+        self
+    }
 }
 
 impl Effect for Cascade {
     async fn apply(&self, ctx: &HandleContext<'_>) -> Result<(), Error> {
         let composer = self.handler.as_ref().unwrap_or(ctx.composer());
+        let composer = self
+            .constraints
+            .iter()
+            .fold(composer.clone(), |composer, constraint| {
+                composer.with_layer(Layer::Constraint(constraint.clone()))
+            });
         for message in &self.messages {
-            message.send(composer, self.greedy).await?;
+            message.send(&composer, self.greedy).await?;
         }
         Ok(())
     }
@@ -302,6 +353,7 @@ impl fmt::Debug for Cascade {
             .field("messages", &self.messages.len())
             .field("greedy", &self.greedy)
             .field("handler", &self.handler.is_some())
+            .field("constraints", &self.constraints)
             .finish()
     }
 }
