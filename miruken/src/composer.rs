@@ -2,7 +2,7 @@ use std::any::{type_name, Any};
 use std::borrow::Cow;
 use std::fmt;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::api::stash::{Lookup, StashFrame};
 use crate::batch::BatchState;
@@ -11,7 +11,9 @@ use crate::constraint::Constraint;
 use crate::context::Scope;
 use crate::layer::{self, Layer, LayerNode};
 use crate::maps::{Direction, Format, IntoFormat};
+use crate::rt::InstanceCell;
 use crate::upcast::Upcasts;
+use crate::waits::{BuildGuard, Building};
 use std::marker::PhantomData;
 use std::ops::ControlFlow;
 
@@ -104,6 +106,8 @@ struct Frame {
     /// binding's address. Open providers are offered every key speculatively, so
     /// their frames do not count as cycles for other bindings.
     open: Option<usize>,
+    /// Set once the frame's binding builds its cached instance, holding the cell's lock.
+    building: OnceLock<Arc<Building>>,
     parent: Option<Arc<Frame>>,
 }
 
@@ -979,8 +983,15 @@ impl Composer {
         false
     }
 
+    /// The keys being resolved on this chain, outermost first, then `key`.
     pub(crate) fn resolution_path(&self, key: &Key) -> Vec<String> {
-        let mut path = vec![key.to_string()];
+        let mut path = self.resolving_path();
+        path.push(key.to_string());
+        path
+    }
+
+    fn resolving_path(&self) -> Vec<String> {
+        let mut path = Vec::new();
         let mut frame = self.stack.as_deref();
         while let Some(f) = frame {
             path.push(f.key.to_string());
@@ -988,6 +999,48 @@ impl Composer {
         }
         path.reverse();
         path
+    }
+
+    /// Locks the cell of the cached instance this composer's innermost frame resolves,
+    /// waiting for another resolution that is building it. `Error::Cycle` if that one
+    /// waits, perhaps through others, for an instance this chain is building: neither
+    /// could ever finish.
+    pub(crate) async fn lock_cell<'a>(
+        &self,
+        cell: &'a InstanceCell,
+    ) -> Result<futures::lock::MutexGuard<'a, Option<crate::Outcome>>, Error> {
+        if let Some(guard) = cell.try_lock() {
+            return Ok(guard);
+        }
+        // Every instance being built up the chain waits, not only the nearest.
+        let mut waiting = Vec::new();
+        let mut frame = self.stack.as_deref();
+        while let Some(f) = frame {
+            waiting.extend(f.building.get().filter(|b| b.is_active()).cloned());
+            frame = f.parent.as_deref();
+        }
+        if waiting.is_empty() {
+            return Ok(cell.lock().await);
+        }
+        let _wait = self
+            .scope
+            .waits()
+            .wait(waiting, cell_id(cell))
+            .map_err(|rest| {
+                let mut path = self.resolving_path();
+                path.extend(rest.iter().map(Key::to_string));
+                Error::Cycle { path }
+            })?;
+        Ok(cell.lock().await)
+    }
+
+    /// Marks the innermost frame as building the instance of `cell`, whose lock it holds,
+    /// until the guard is dropped.
+    pub(crate) fn building(&self, cell: &InstanceCell) -> Option<BuildGuard> {
+        let frame = self.stack.as_ref()?;
+        let building = Building::new(cell_id(cell), frame.key.clone());
+        frame.building.set(building.clone()).ok()?;
+        Some(BuildGuard(building))
     }
 
     /// The binding that would hold what this resolution produces, if it must
@@ -1049,6 +1102,7 @@ impl Composer {
                 lifestyle,
                 owner,
                 open,
+                building: OnceLock::new(),
                 parent: self.stack.clone(),
             })),
             ..self.clone()
@@ -1111,6 +1165,10 @@ impl Composer {
     pub(crate) fn scope(&self) -> &Arc<Scope> {
         &self.scope
     }
+}
+
+fn cell_id(cell: &InstanceCell) -> usize {
+    Arc::as_ptr(cell) as usize
 }
 
 fn take<R: Send + Sync + 'static>(instances: Vec<Instance>) -> Result<R, Error> {

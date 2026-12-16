@@ -134,6 +134,7 @@ miruken-rs/
 │   │   ├── options.rs      Options, Composer::with_options/options/options_into, FromOptions
 │   │   ├── error.rs        Error, HandleResult
 │   │   ├── timespan.rs     Timespan: a Duration as [d.]hh:mm:ss.ffffff
+│   │   ├── waits.rs        which cached instances being built wait for which (cycles across resolutions)
 │   │   └── rt.rs           re-exports of futures' BoxFuture/block_on; Spawn; overlap; the single/scoped/rooted instance cell
 │   └── tests/              one file per feature area (see "Tests")
 ├── miruken-macros/         the #[handler] proc-macro (syn 2 / quote)
@@ -373,7 +374,8 @@ cache, and it can read `#[meta]` values. This is the equivalent of Go's tag-driv
 
 An unresolvable dependency is a *soft* error, as with Go's `UnresolvedArgError`: that binding doesn't match
 and dispatch tries the next one. Dependency **cycles** are detected through a resolution stack carried by
-the `Composer`. That stack travels across `.await` points and uses no thread-locals.
+the `Composer`. That stack travels across `.await` points and uses no thread-locals. A cycle that spans tasks
+(see [Async](#async)) is an `Error::Cycle` too.
 
 ### Variance: declared assignability
 
@@ -573,7 +575,9 @@ The core is async and doesn't depend on any particular runtime. Any handler, pro
   twins, where it needs trait objects.
 - **Messages:** they must be `Send + Sync`, because handlers can hold them across `.await`.
 - **Singles under concurrency:** a `single` is built once even when requested concurrently. Other callers
-  wait asynchronously. If construction is cancelled or fails, the next caller retries.
+  wait asynchronously. If construction is cancelled or fails, the next caller retries. If two tasks (or two
+  overlapping effects) each build a cached instance (`single`, `scoped` or `rooted`) that needs the other's, they
+  fail with `Error::Cycle` instead of waiting for each other forever.
 
 ### Lifestyles and contexts
 
@@ -1778,8 +1782,9 @@ ctx.shutdown().await?;
 
 ## Known limitations
 
-- Two concurrent tasks, or two overlapping effects, each building a `single` that depends on the other can deadlock.
-  Cycle detection only covers one resolution chain. The sync version had the same problem with threads.
+- A constructor that awaits something resolved outside its own chain, such as a `Lazy` or a call on a stored
+  `Context`, can still wait forever if that needs the instance being constructed. Cycle detection can't see that the
+  constructor is waiting.
 - A scoped instance that holds its own `Context`, and a `Contextual` object with a context (they hold
   each other), keep the context alive until it is ended (or the context cleared). Ending breaks the cycle.
 - Transient open providers registered by type may be constructed just to answer "not mine". Register them
@@ -1870,7 +1875,7 @@ ctx.shutdown().await?;
 | `tests/api.rs` (31) | port of Go's api tests: post/send/publish (panics, publish to all), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access; not created implicitly; the same by key, injected with `#[key]`), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes and their `RouteReply`s) |
 | `tests/json.rs` (36) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding, untyped arrays into `Vec<Instance>`), the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes), nested `json::Any`/`Poly<T>` fields (exact round trips, `$type`/`$values`, unknown ids, unregistered types, wrong ids, inside a message payload, outside the codec) and `Poly<dyn Trait>` fields (round trip with trait calls, a type without the cast, an unregistered concrete type); type ids from `#[creates]` `JsonType`s (several keys, `*id`, `[]id`, `$type`, nested, in messages, ids nothing creates); Go's primitive ids round-tripping; `Vec<json::Any>` as `[]interface {}` |
 | `tests/timespan.rs` (6) | Go's log format both ways, days, precision, shorter forms, rejected text, json |
-| `tests/tokio.rs` (9) | tokio multi-threaded runtime: an `Async` effect on `TokioSpawn` (`tokio` feature); handlers awaiting tokio timers, a `single` built once across 32 spawned tasks, batch `Deferred`s awaited after the batch, the await-inside-batch guard after the task may have moved threads, overlapping `concurrent` requests, effects and cascaded commands |
+| `tests/tokio.rs` (15) | tokio multi-threaded runtime: an `Async` effect on `TokioSpawn` (`tokio` feature); handlers awaiting tokio timers, a `single` built once across 32 spawned tasks, batch `Deferred`s awaited after the batch, the await-inside-batch guard after the task may have moved threads, overlapping `concurrent` requests, effects and cascaded commands; `single`, `scoped` and `rooted` instances built by two tasks that need each other are a cycle (nested constructions and sibling contexts too), a diamond isn't, a cancelled wait can be retried |
 | `tests/functions.rs` (8) | role attributes on free functions: handles with injection, provides with `single`, async, `#[maps]`, `#[validates]`, `#[filter]` stacking, calling the function through its type, discovery |
 | `tests/stateless.rs` (6) | methods without `&self`: handles, provides, `#[maps]` and `#[creates]`, async, and the same construction and `single` lifestyle behaviour as with `&self` |
 | `tests/logs.rs` (19) | `logs` feature: "handling"/"completed" inside a `miruken.handle` span with the handler and callback fields, "failed" with the error, handler events nested in the span, no span for `provides`, configurable span level, nothing without the feature installed; port of the rest of Go's log test (`Logger` in constructors, methods, async methods and functions; Suppressed), nested handlers' own loggers, verbosity levels, errors, logger spans, `Verbosity` metadata over the handler's over the feature's, failures always logged |
@@ -1990,7 +1995,7 @@ detail in the source before relying on it for something subtle.
 |---|---|
 | change how a callback reaches handlers | `composer.rs` (`Composer::handle`), `setup.rs` (`Registry::handle`, `candidates`, `dispatch_type`, `infer`), `binding.rs` (`HandlerDescriptor::dispatch_bindings`, `provides_guard`, `invoke`) |
 | add a dependency (parameter) type | `dependency.rs` (`Dependency`, `DepSpec`, `Lazy` as a model) |
-| add a lifestyle or change caching | `lifestyle.rs` (`LifestyleProvider`, `Create`) for a custom one; `binding.rs` (`Lifestyle`, invoke), `context.rs` (`Scope::cell`), `rt.rs` (`InstanceCell`) |
+| add a lifestyle or change caching | `lifestyle.rs` (`LifestyleProvider`, `Create`) for a custom one; `binding.rs` (`Lifestyle`, invoke), `context.rs` (`Scope::cell`), `rt.rs` (`InstanceCell`), `waits.rs` (`WaitGraph`) |
 | change captive checks | `Composer::captive_holder`, `captive_in`, `handle_ancestors_checked` (`composer.rs`), `invoke` (`binding.rs`), `layer::walk` |
 | add a policy or `Composer` call shape | `policy.rs` (`Policy`, `Variance`, `PolicyRef`), `composer.rs` (`PolicyCall`) |
 | add a filter | `filter.rs` (`Filter`, `DynFilter`, `FilterSpec`); `validates.rs` (`Required`) and `api/route.rs` (`Routes`) as models |
@@ -2077,7 +2082,11 @@ detail in the source before relying on it for something subtle.
         `Error::ScopeInactive`;
       - the composer then **pushes a frame** (key, lifestyle, open flag) onto the resolution stack.
    3. `Single`/`Scoped`/`Rooted` bindings lock their `InstanceCell` (an async mutex) and return the cached
-      outcome if present. `Rooted` uses the root scope's cell (`Scope::root`). The lock is held while constructing.
+      outcome if present. `Rooted` uses the root scope's cell (`Scope::root`). The lock is held while constructing,
+      and the frame is marked as building the cell. `Composer::lock_cell` takes a free lock at once. For a
+      contended one it first records in the `WaitGraph` (`waits.rs`, shared by a root context and its children)
+      that every instance being built up the chain waits for the cell. If that closes a loop, it fails with
+      `Error::Cycle`. A guard removes the record, also when the wait is cancelled.
    4. Filters are created: global and handler-level ones (then a snapshot of the instance's `FilterSet`)
       for every policy except `Provides`, plus the binding's own. `skip_filters` drops the non-required ones. They are sorted by `order`.
    5. `Next::pipe` runs the filters and then the generated binding closure, with an `Invocation` built from
@@ -4154,7 +4163,25 @@ reader).
 - **Verification:** the five CI commands pass, with 6 unit tests in `rt.rs`, 3 new tests in `tests/effects.rs`, and 2
   in `tests/tokio.rs` that finish only if the effects, or the cascaded commands, overlap.
 
+### 79. M4: cycle detection across overlapping resolutions
+
+- **Request.** TASKS.md M4: two overlapping resolutions that each build a cached instance the other needs fail with
+  `Error::Cycle` instead of waiting forever. M5 needs this, and it ends the cross-task `single` deadlock.
+- **Decisions.**
+  - `waits.rs` holds a graph of waits, shared by a root context and its children. A wait that would close a loop is
+    refused. Only a contended lock gets there, so a cached instance costs no more than before.
+  - The design had only the *nearest* instance being built wait. That misses a deadlock: `Outer` builds `Inner`
+    itself, `Inner` waits for `Other`, and `Other` waits for `Outer`. So every instance being built up the chain is
+    recorded as waiting. A test covers it, and hangs with the nearest alone.
+  - A frame is marked as building only while it holds the cell. A composer kept after the construction still carries
+    the frame, but no longer counts as waiting.
+  - The error's path is the chain's own keys, then those the graph leads through, so it ends where the loop started.
+- **Problem hit.** The tests first stored their fixtures in the context, which a `single` may not capture
+  (`Error::Captive`). They are `single` handlers now.
+- **Verification:** the five CI commands pass, with 5 unit tests in `waits.rs` and 6 new tests in `tests/tokio.rs`.
+  Without the graph, the 4 that expect a cycle time out.
+
 ### Possible next steps
 
-Tasks M4 to M12 in [TASKS.md](TASKS.md) close the remaining behaviour differences from miruken-go. Do them before
+Tasks M5 to M12 in [TASKS.md](TASKS.md) close the remaining behaviour differences from miruken-go. Do them before
 optimizing. The rest needs a decision from the project owner first (its "Decisions needed" section).

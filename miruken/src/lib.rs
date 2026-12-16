@@ -238,6 +238,7 @@ mod setup;
 mod timespan;
 mod upcast;
 pub mod validates;
+mod waits;
 
 pub use batch::{Batcher, Deferred, Fulfill, Settled};
 pub use binding::{Binding, BindingKind, Describe, HandlerDescriptor, Invocation, Lifestyle};

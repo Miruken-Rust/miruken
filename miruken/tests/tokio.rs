@@ -68,6 +68,260 @@ async fn single_is_constructed_once_across_spawned_tasks() {
     assert!(pools.iter().all(|p| Arc::ptr_eq(p, &pools[0])));
 }
 
+// --- cached instances that wait for each other ----------------------------------------
+
+/// Cycles that span resolutions. Each test ends with a timeout instead of hanging.
+mod cycles {
+    use super::*;
+    use miruken::Context;
+    use tokio::sync::{Barrier, Notify};
+    use tokio::time::timeout;
+
+    const LIMIT: Duration = Duration::from_secs(10);
+
+    /// Holds the first two constructions until both have started, so each has locked its
+    /// own instance before it asks for the other's. Later ones pass.
+    struct Gate {
+        both: Barrier,
+        arrived: AtomicUsize,
+    }
+
+    #[handler(single)]
+    impl Gate {
+        #[constructor]
+        fn new() -> Self {
+            Gate {
+                both: Barrier::new(2),
+                arrived: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Gate {
+        async fn meet(&self) {
+            if self.arrived.fetch_add(1, Ordering::SeqCst) < 2 {
+                self.both.wait().await;
+            }
+        }
+    }
+
+    /// A type whose construction meets at the gate, then requires another.
+    macro_rules! requires {
+        ($lifestyle:ident: $($name:ident -> $needs:ident),*) => {$(
+            struct $name;
+
+            #[handler($lifestyle)]
+            impl $name {
+                #[constructor]
+                async fn new(gate: Arc<Gate>, composer: Composer) -> Result<Self, Error> {
+                    gate.meet().await;
+                    composer.require::<$needs>().await?;
+                    Ok($name)
+                }
+            }
+        )*};
+    }
+
+    requires!(single: SingleA -> SingleB, SingleB -> SingleA);
+    requires!(scoped: ScopedA -> ScopedB, ScopedB -> ScopedA);
+    requires!(rooted: RootedA -> RootedB, RootedB -> RootedA);
+
+    /// Resolves `A` and `B` at the same time, in two tasks; what failed.
+    async fn resolve_both<A, B>(a: &Context, b: &Context) -> Vec<Error>
+    where
+        A: Send + Sync + 'static,
+        B: Send + Sync + 'static,
+    {
+        let (a, b) = (Composer::clone(a), Composer::clone(b));
+        let a = tokio::spawn(async move { a.require::<A>().await.map(|_| ()) });
+        let b = tokio::spawn(async move { b.require::<B>().await.map(|_| ()) });
+        let (a, b) = timeout(LIMIT, async { tokio::join!(a, b) })
+            .await
+            .expect("the two resolutions should not wait for each other");
+        [a.unwrap(), b.unwrap()]
+            .into_iter()
+            .filter_map(Result::err)
+            .collect()
+    }
+
+    fn assert_cycles(errors: &[Error]) {
+        assert!(!errors.is_empty());
+        for error in errors {
+            let Error::Cycle { path } = error else {
+                panic!("expected a cycle, got {error:?}");
+            };
+            // Whichever resolution found it, the path comes back to where it started.
+            assert_eq!(path.len(), 3, "{path:?}");
+            assert_eq!(path[0], path[2], "{path:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn singles_that_need_each_other_are_a_cycle() {
+        let ctx = Setup::new()
+            .handler::<Gate>()
+            .handler::<SingleA>()
+            .handler::<SingleB>()
+            .build();
+        assert_cycles(&resolve_both::<SingleA, SingleB>(&ctx, &ctx).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn scoped_instances_that_need_each_other_are_a_cycle() {
+        let ctx = Setup::new()
+            .handler::<Gate>()
+            .handler::<ScopedA>()
+            .handler::<ScopedB>()
+            .build();
+        let child = ctx.child();
+        assert_cycles(&resolve_both::<ScopedA, ScopedB>(&child, &child).await);
+    }
+
+    /// Sibling contexts share the root's instances, so they share the waits too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rooted_instances_resolved_from_siblings_are_a_cycle() {
+        let ctx = Setup::new()
+            .handler::<Gate>()
+            .handler::<RootedA>()
+            .handler::<RootedB>()
+            .build();
+        let (one, two) = (ctx.child(), ctx.child());
+        assert_cycles(&resolve_both::<RootedA, RootedB>(&one, &two).await);
+    }
+
+    // `Outer` builds `Inner` itself; only `Inner` waits for `Other`, which needs `Outer`.
+    requires!(single: Inner -> Other, Other -> Outer);
+
+    struct Outer;
+
+    #[handler(single)]
+    impl Outer {
+        #[constructor]
+        fn new(_inner: Arc<Inner>) -> Self {
+            Outer
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_enclosing_construction_waits_too() {
+        let ctx = Setup::new()
+            .handler::<Gate>()
+            .handler::<Outer>()
+            .handler::<Inner>()
+            .handler::<Other>()
+            .build();
+        let errors = resolve_both::<Outer, Other>(&ctx, &ctx).await;
+        assert!(!errors.is_empty());
+        for error in errors {
+            assert!(matches!(error, Error::Cycle { .. }), "{error:?}");
+        }
+    }
+
+    #[derive(Default)]
+    struct Built(AtomicUsize);
+
+    #[handler(single)]
+    impl Built {}
+
+    struct Shared;
+
+    #[handler(single)]
+    impl Shared {
+        #[constructor]
+        async fn new(built: Arc<Built>) -> Self {
+            built.0.fetch_add(1, Ordering::SeqCst);
+            sleep(Duration::from_millis(20)).await;
+            Shared
+        }
+    }
+
+    requires!(single: Left -> Shared, Right -> Shared);
+
+    struct Top;
+
+    #[handler(single)]
+    impl Top {
+        #[constructor]
+        async fn new(composer: Composer) -> Result<Self, Error> {
+            let (left, right) =
+                tokio::join!(composer.require::<Left>(), composer.require::<Right>());
+            left?;
+            right?;
+            Ok(Top)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_diamond_is_not_a_cycle() {
+        let ctx = Setup::new()
+            .handler::<Gate>()
+            .handler::<Top>()
+            .handler::<Left>()
+            .handler::<Right>()
+            .handler::<Shared>()
+            .handler::<Built>()
+            .build();
+        timeout(LIMIT, ctx.require::<Top>()).await.unwrap().unwrap();
+        let built = ctx.require::<Built>().await.unwrap();
+        assert_eq!(built.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[derive(Default)]
+    struct Signals {
+        started: Notify,
+        finish: Notify,
+    }
+
+    #[handler(single)]
+    impl Signals {}
+
+    /// Finishes when told to.
+    struct Slow;
+
+    #[handler(single)]
+    impl Slow {
+        #[constructor]
+        async fn new(signals: Arc<Signals>) -> Self {
+            signals.started.notify_one();
+            signals.finish.notified().await;
+            Slow
+        }
+    }
+
+    struct NeedsSlow;
+
+    #[handler(single)]
+    impl NeedsSlow {
+        #[constructor]
+        fn new(_slow: Arc<Slow>) -> Self {
+            NeedsSlow
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cancelled_wait_can_be_retried() {
+        let ctx = Setup::new()
+            .handler::<Slow>()
+            .handler::<NeedsSlow>()
+            .handler::<Signals>()
+            .build();
+        let signals = ctx.require::<Signals>().await.unwrap();
+        let composer = Composer::clone(&ctx);
+        let slow = tokio::spawn(async move { composer.require::<Slow>().await.map(|_| ()) });
+        timeout(LIMIT, signals.started.notified()).await.unwrap();
+        // `Slow` is being built, so this waits for it, until it is dropped.
+        let waiting = timeout(Duration::from_millis(20), ctx.require::<NeedsSlow>()).await;
+        assert!(waiting.is_err());
+
+        signals.finish.notify_one();
+        timeout(LIMIT, slow).await.unwrap().unwrap().unwrap();
+        timeout(LIMIT, ctx.require::<NeedsSlow>())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
 // --- batching -------------------------------------------------------------------------
 
 struct Confirm(&'static str);

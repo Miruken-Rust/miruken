@@ -186,7 +186,7 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] M1 | A cascaded publish that nothing handles succeeds | — |
 | [x] M2 | `Cascade::with_constraint` | M1 |
 | [x] M3 | Effects and cascaded messages overlap | M1 |
-| [ ] M4 | Cycle detection across overlapping resolutions | — |
+| [x] M4 | Cycle detection across overlapping resolutions | — |
 | [ ] M5 | Dependencies of a method overlap | M3, M4 |
 | [ ] M6 | Greedy dispatch: results apart from the callback | — |
 | [ ] M7 | Greedy calls and `map_all` overlap | M3, M4, M6 |
@@ -2414,9 +2414,6 @@ up autonomously.
 - **Panicking constructors vs `Result`:** `Routed::new` (empty route), `Routes::schemes` (no schemes) and
   validation paths like `Players[]` panic on programming errors, as Go does. Should they also get
   fallible `try_*` variants?
-- **Cross-task `single` deadlock:** two concurrent tasks building `single`s that depend on each other can
-  deadlock (README → Known limitations). Fixing it needs a design, for example a global in-flight graph or
-  timeouts. M4 has that design, because overlapping dependencies need it; doing M4 resolves this item.
 - **Return-shape detection through type aliases:** the macro recognizes `Option`/`Result`/`Effects` by how
   they're written. A trait-based approach needs specialization, which stable Rust lacks; autoref tricks
   might cover some cases. This is research, not a 30-minute task.

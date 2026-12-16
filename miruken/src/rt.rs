@@ -14,7 +14,8 @@ use crate::{Error, Outcome};
 
 /// The cached instance of a `single` or `scoped` binding. The lock is held while the
 /// instance is built, so concurrent callers wait for that one construction; dropping
-/// the guard (cancellation, failure) lets the next caller try.
+/// the guard (cancellation, failure) lets the next caller try. Lock it with
+/// `Composer::lock_cell`, which finds resolutions waiting for each other.
 pub(crate) type InstanceCell = Arc<futures::lock::Mutex<Option<Outcome>>>;
 
 /// Runs the futures `next` returns, until `None`, as Go does promises. Each is polled

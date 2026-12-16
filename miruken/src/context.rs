@@ -9,6 +9,7 @@ use crate::bootstrap::Running;
 use crate::contextual::{ContextualHook, ContextualObserver, DynContextual};
 use crate::rt::InstanceCell;
 use crate::upcast::Upcasts;
+use crate::waits::WaitGraph;
 use crate::{
     Callback, Composer, DepSpec, Dependency, Describe, Error, HandleResult, HandlerInstance,
     HandlerList, Instance, Key, Outcome,
@@ -361,6 +362,8 @@ pub(crate) struct Scope {
     managed: Mutex<Vec<Managed>>,
     /// The bootstraps to shut down when the (root) scope ends.
     running: Mutex<Option<Running>>,
+    /// The waits for cached instances being built, shared with the root.
+    waits: Arc<WaitGraph>,
 }
 
 impl Scope {
@@ -377,6 +380,7 @@ impl Scope {
             next_observer: AtomicU64::new(1),
             managed: Mutex::new(Vec::new()),
             running: Mutex::new(None),
+            waits: Arc::default(),
         })
     }
 
@@ -398,6 +402,7 @@ impl Scope {
             next_observer: AtomicU64::new(1),
             managed: Mutex::new(Vec::new()),
             running: Mutex::new(None),
+            waits: self.waits.clone(),
         });
         if !ended {
             let mut children = lock(&self.children);
@@ -449,6 +454,10 @@ impl Scope {
 
     pub(crate) fn is_ended(&self) -> bool {
         self.state() == ContextState::Ended
+    }
+
+    pub(crate) fn waits(&self) -> &WaitGraph {
+        &self.waits
     }
 
     /// The cache cell for a scoped binding in this scope.

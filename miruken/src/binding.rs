@@ -690,7 +690,8 @@ impl HandlerDescriptor {
 
         // Single and scoped lifestyles: one caller at a time builds the instance while
         // concurrent callers wait (asynchronously) for it. Re-entrance on the same
-        // binding from the same resolution chain is a cycle, caught above.
+        // binding from the same resolution chain is a cycle, caught above; one that spans
+        // chains waiting for each other is caught by `lock_cell`.
         // Cached by the requested key (open providers answer many), except that a match
         // through an upcast shares the instance of the binding's own key.
         let cell_key = if binding.key.accepts(cb.key()) {
@@ -704,15 +705,21 @@ impl HandlerDescriptor {
             Lifestyle::Rooted => Some(composer.scope().root().cell(addr, cell_key)),
             Lifestyle::Transient | Lifestyle::Custom => None,
         };
-        let mut slot = match cell.as_deref() {
+        let mut slot = match &cell {
             Some(cell) => {
-                let guard = cell.lock().await;
+                let guard = composer.lock_cell(cell).await?;
                 if let Some(outcome) = guard.as_ref() {
                     return Ok(outcome.clone());
                 }
                 Some(guard)
             }
             None => None,
+        };
+        // Only a `Provides` callback pushed a frame of its own. Declared after `slot`, so
+        // the construction ends before the lock is released.
+        let _building = match &cell {
+            Some(cell) if cb.policy().is::<Provides>() => composer.building(cell),
+            _ => None,
         };
 
         let inv = Invocation {
