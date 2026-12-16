@@ -183,6 +183,18 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] T1 | Port the remaining core tests | R2, B6, D3, K2, A2, Q4, X6, Y2, F1, E2, U4 |
 | [x] T2 | Port the remaining package tests | N3, L3, S10, V3, W2, W3, W4, U2, U3 |
 | [x] T3 | Reconcile the feature map | T1, T2 |
+| [ ] M1 | A cascaded publish that nothing handles succeeds | — |
+| [ ] M2 | `Cascade::with_constraint` | M1 |
+| [ ] M3 | Effects and cascaded messages overlap | M1 |
+| [ ] M4 | Cycle detection across overlapping resolutions | — |
+| [ ] M5 | Dependencies of a method overlap | M3, M4 |
+| [ ] M6 | Greedy dispatch: results apart from the callback | — |
+| [ ] M7 | Greedy calls and `map_all` overlap | M3, M4, M6 |
+| [ ] M8 | `effect::Async` is waited for, as in Go | M3 |
+| [ ] M9 | Validation groups exclude validators without a group | — |
+| [ ] M10 | Best-effort requests without an answer | — |
+| [ ] M11 | Translated validation messages | — |
+| [ ] M12 | Reconcile the feature map again | M1 to M11 |
 
 ---
 
@@ -2109,6 +2121,291 @@ declared once.
 
 ---
 
+## M — Matching Go's behaviour
+
+An audit after T3 ran the same small program against both libraries and compared Go's exported functions with
+the port. It found behaviour the tests ported from Go don't cover. Each async step below takes 100 ms. The port's
+results for M8 and M9 come from its code and tests, not from that program:
+
+| Scenario | Go | Port | Task |
+|---|---|---|---|
+| a handler returns `cascade.Publish(x)`, and nothing handles `x` | succeeds | `Failed(NotHandled)` | M1 |
+| two async commands in one cascade | 106 ms | 208 ms | M3 |
+| a handler with two async dependencies | 101 ms | 209 ms | M5 |
+| `command_all` reaching two async handlers | 101 ms | 209 ms | M7 |
+| `effect.Async` around an effect that fails | the call waits, then fails | the call succeeds | M8 |
+| `validates.Groups("G")` or `("*")`, with validators in `G` and in no group | only `G`'s run | both run | M9 |
+
+**How Go overlaps async work.** Go calls each handler, dependency or effect in order. A synchronous one finishes
+there and then, and can stop the loop. An asynchronous one returns a promise, and the loop goes on to the next.
+The promises are awaited together at the end (`promise.All`). The same rule in Rust is: **poll each future once,
+in order; go on to the next if it is pending; then await the pending ones together**. M3 adds one helper for it,
+and M5 to M7 use it. Nothing is spawned: the futures share the current task, as `rt::join_all` and
+`effect::Group` do, so the core stays independent of a runtime.
+
+Do these before optimizing: M3 to M7 change how dispatch waits, and benchmarks taken before them measure
+something else.
+
+### M1. A cascaded publish that nothing handles succeeds
+
+- **Goal:** `Effects::publish` behaves like `ctx.publish`: it reaches every handler, and having none is fine.
+- **Read first:**
+  - Go: `cascade/intents.go` (`Publish` sends through `api.Publish`), `api/message.go` (`Publish` ignores a
+    `NotHandledError`).
+  - Rust: `miruken/src/effect.rs` (`Effects::publish`, `Cascade`, `Cascaded`, `apply`), `miruken/src/api.rs`
+    (`Composer::publish`).
+- **Problem:** `Effects::publish` builds `Cascade::new().greedy().command(event)`. A greedy command with no handler
+  is `NotHandled`, which `apply` turns into `Error::Failed`.
+- **Design:**
+  - Add `Cascade::publish(event)`, sent with `Composer::publish`. `Effects::publish` uses it.
+  - Delivery is chosen per message, so one `Cascade` can hold commands and events.
+  - Leave `Cascade::greedy()` as it is: it ports Go's `Cascade.Greedy` (`CommandAll`), which does fail when
+    nothing handles the command.
+- **Tests:** in `miruken/tests/effects.rs`:
+  - a published event with no handler succeeds;
+  - a handler of the event that fails still fails the call;
+  - a command and `greedy()` with no handler still fail;
+  - `publish` with `with_handler` goes through that composer.
+- **README:** Guide → Effects and cascades (only a *command* that nothing handles is a hard error), the Tests
+  table, and a log entry.
+
+### M2. `Cascade::with_constraint`
+
+- **Goal:** Go's `Cascade.WithConstraints`: the cascaded messages are sent with constraints.
+- **Read first:**
+  - Go: `effect.go` (`Cascade.WithConstraints`, `Apply`).
+  - Rust: `miruken/src/effect.rs` (`Cascade`), `Composer::with_constraint` (`miruken/src/composer.rs`),
+    `miruken/src/constraint.rs`.
+- **Depends on:** M1.
+- **Design:** `Cascade::with_constraint(impl Constraint)`, which can be called several times. `apply` adds each one to
+  the composer it sends through, the one from `with_handler` included.
+- **Tests:** in `miruken/tests/effects.rs`: a constrained cascade reaches only the matching handler; two constraints
+  combine; it works with `with_handler`; the constraints don't reach the handlers' own nested calls.
+- **README:** Guide → Effects and cascades, the Tests table, and a log entry.
+
+### M3. Effects and cascaded messages overlap
+
+- **Goal:** the effects of one result, and the messages of one `Cascade`, overlap as Go's do.
+- **Read first:**
+  - Go: `describe.go` (`processEffects`), `effect.go` (`Cascade.Apply`), `cascade/intents.go` (`Messages.Apply`).
+  - Rust: `miruken/src/effect.rs` (`apply`, `Cascade::apply`, `Group`), `miruken/src/rt.rs`.
+- **Depends on:** M1.
+- **Design:**
+  - Add a `pub(crate)` helper to `rt.rs` for the rule above. It takes futures in order and a test for "stop
+    here", doesn't start the futures after one that is ready and stops, and returns the results in order.
+    M5 to M7 reuse it.
+  - A ready failure stops later effects from starting. Those already started are finished, not dropped, and then
+    the first failure in order is returned, as `Group` does.
+  - Keep turning soft errors into `Error::Failed`.
+- **Tests:**
+  - Unit tests of the helper in `rt.rs`: order of results, a ready stop, a stop after pending futures.
+  - In `miruken/tests/tokio.rs`: two effects, and two cascaded commands, that each wait on one
+    `tokio::sync::Barrier` of 2, inside a `tokio::time::timeout`. They finish only if they overlap. Don't
+    assert on elapsed time.
+  - In `miruken/tests/effects.rs`: synchronous effects still run in order, and a failing one stops the next.
+- **README:** Guide → Effects and cascades ("Effects run in order" becomes the rule above; say what `Group` still
+  adds), Internals, the Tests table, and a log entry.
+
+### M4. Cycle detection across overlapping resolutions
+
+- **Goal:** two overlapping resolutions that each build a cached instance the other needs fail with `Error::Cycle`
+  instead of waiting forever.
+- **Why first:** today, cycles are found on one resolution chain (`Frame`). When a handler's dependencies resolve one
+  after the other, a cycle `A → B → A` is always on one chain. Once they overlap (M5), `A` can hold its cell while
+  it waits for `B`'s, and `B` the reverse, on two chains. That would turn an error into a deadlock.
+  This also fixes the cross-task `single` deadlock listed under "Decisions needed".
+- **Read first:**
+  - Rust: `miruken/src/binding.rs` (`invoke`: the cell lock of `single`, `scoped` and `rooted`), `miruken/src/rt.rs`
+    (the cell), `Frame` and the cycle check in `miruken/src/composer.rs`, README → Known limitations.
+- **Design:**
+  - Keep a graph of waits shared by a root context and its children. A node is a cell being built. There is an
+    edge from `x` to `y` while the construction of `x` waits for `y`'s lock.
+  - `x` is the nearest enclosing frame that holds a cell, so `Frame` must carry its cell's identity. A resolution with
+    no such frame can wait without adding an edge.
+  - Before waiting on a contended lock, add the edge. If it closes a loop, return `Error::Cycle` and don't wait. An
+    uncontended lock adds nothing, so a cached instance costs no more than today.
+  - Remove the edge with a guard, so that a cancelled wait removes it too.
+  - Never hold the graph's mutex across an `.await`.
+- **Tests:** in `miruken/tests/tokio.rs`, each inside a timeout:
+  - two tasks that build `A → B` and `B → A` at the same time: neither hangs, and at least one gets `Error::Cycle`;
+  - the same for `scoped`;
+  - a diamond (`A → C`, `B → C`, overlapping) builds `C` once and succeeds;
+  - a cancelled wait leaves no edge: the next resolution succeeds.
+- **README:** Known limitations (remove the deadlock), Guide → Async (singles under concurrency), Internals, the Tests
+  table, and a log entry. Remove the item from "Decisions needed" below.
+
+### M5. Dependencies of a method overlap
+
+- **Goal:** the dependencies of a handler method, constructor or `#[init]` resolve together, as Go's do.
+- **Read first:**
+  - Go: `funcbind.go` (`resolveArgs`).
+  - Rust: `miruken-macros/src/lib.rs` (the code pushed to `args.resolve`, and its three uses: methods, `#[init]`,
+    constructors), `miruken/src/dependency.rs`.
+- **Depends on:** M3, M4.
+- **Design:**
+  - The macro now emits one `let arg = <T as Dependency>::resolve(..).await?;` per parameter. Emit the futures
+    instead, and await them together through a hidden `__private` function or macro built on M3's rule.
+  - The dependencies have different types, so M3's helper can't take them as they are. Either box each future to
+    `()`, storing into a slot, or add a small tuple version.
+  - When several fail, report the first in parameter order.
+  - Keep today's code for no or one dependency: it has nothing to overlap. `&HandleContext`, attachments, keys
+    and the `&mut` target don't await, and stay as they are.
+  - The generated futures must stay `Send`, and errors must keep pointing at the parameter (`quote_spanned!`).
+- **Tests:**
+  - In `miruken/tests/tokio.rs`: two async providers that wait on one `Barrier` of 2, for a method, a
+    constructor and an `#[init]`.
+  - The first failure in parameter order; a dependency with `#[resolver]` next to an ordinary one.
+  - The cycle tests in `miruken/tests/provides.rs` still pass, and one more: a handler that needs both `A` and
+    `B`, where `A → B → A`, fails with `Error::Cycle` and doesn't hang.
+  - `miruken/tests/ui` output is unchanged, or updated on purpose.
+- **README:** Guide → Dependency injection and Async, Internals → How `#[handler]` generates code, the Tests table,
+  and a log entry.
+
+### M6. Greedy dispatch: results apart from the callback
+
+- **Goal:** a refactor with no change in behaviour. Each handler of a greedy call gets its own place for results, so
+  that M7 can run them together. Today every handler gets the same `&mut Callback`, which allows one at a time.
+- **Read first:**
+  - Go: `callback.go` (`AddResult` reserves a position for a promise's result).
+  - Rust: `miruken/src/callback.rs` (`Callback`, `receive`, `into_results`), and every loop that stops on
+    `is_stop() || (is_handled() && !greedy)`: `composer.rs` (`dispatch_instances` and the scope and ancestor
+    loops), `setup.rs` (`Registry::handle`, `Registry::infer` and the loop over bindings), `binding.rs`
+    (`dispatch_bindings`).
+- **Design:**
+  - `Callback::fork()` gives a callback with the same policy, key, input, constraints, groups, attachment and
+    target, and no results. `merge(fork)` appends a fork's results. Forks are merged in dispatch order, so
+    `request_all` and `resolve_all` keep their order.
+  - The `map_into` target is still handed out once: forks share it.
+  - Use forks for greedy calls only. A non-greedy call keeps the one callback and allocates nothing more.
+  - A raw `Handler` gets a fork too. Check that one reading `result_count()` still makes sense, and document it.
+- **Tests:** the existing tests pass unchanged. Add unit tests for `fork` and `merge`, and a greedy call mixing raw,
+  context and inferred handlers that checks the order of results.
+- **README:** Internals → How a callback is handled, and a log entry.
+
+### M7. Greedy calls and `map_all` overlap
+
+- **Goal:** the async handlers of `command_all`, `request_all`, `resolve_all`, `broadcast`, `notify` and `publish`
+  overlap, and so do the elements of `map_all`.
+- **Read first:**
+  - Go: `describe.go` (`Dispatch`), `callback.go` (`Result`), `maps/it.go` (`All`).
+  - Rust: the loops listed in M6, and `Composer::map_all`.
+- **Depends on:** M3, M4, M6.
+- **Design:**
+  - Use M3's helper in each greedy loop. A handler that is ready and stops (`HANDLED_AND_STOP`, a failure) keeps
+    later ones from starting, as today. One that stops after being pending can't: later handlers have started.
+    Go does the same: there, a second handler runs although the first one's promise is later rejected.
+  - Handlers that have started are finished, and then the results are combined in order with `HandleResult::or`.
+  - **Non-greedy calls stay one at a time.** Go counts a pending handler as handled and never tries the next one. The
+    port can fall through once it knows the answer. Keep that, and record it in Differences.
+  - In `map_all`, results keep the order of the sources. Go overlaps the elements too, but then panics (`index out of
+    range`) when a mapper returns a promise: port the intent, and record the bug in Differences.
+- **Tests:**
+  - In `miruken/tests/tokio.rs`, with a `Barrier` of 2: two handlers of `command_all`, two providers of
+    `resolve_all`, handlers in two contexts, two instances of one inferred type, two elements of `map_all`.
+  - A synchronous stop keeps later handlers from starting; a stop after an await doesn't.
+  - A failure after an await fails the call, after the other handlers finish.
+  - The greedy tests in `results.rs`, `request_all.rs`, `batch.rs` and `axis.rs` still pass.
+- **README:** Guide → Handlers and policies and Async, Differences, the Tests table, and a log entry. Say that handlers
+  of one greedy call may now interleave at their `.await`s, since **this is a visible change**.
+
+### M8. `effect::Async` is waited for, as in Go
+
+- **Goal:** a call waits for its `Async` effects and fails when they do. Running an effect in the background stays
+  available under a name of its own.
+- **Read first:**
+  - Go: `effect/async.go`, `describe.go` (`processEffects` awaits the effect's promise).
+  - Rust: `miruken/src/effect.rs` (`Async`), `miruken/src/rt.rs` (`Spawn`).
+- **Depends on:** M3.
+- **Design:**
+  - Rename today's `Async` to `effect::Detached`, with its `on_error`, its detached context and `Error::NoSpawner`
+    unchanged.
+  - The new `effect::Async` runs its effect on the `Spawn` service and awaits it, through a oneshot channel. Its
+    failure fails the call, so it has no `on_error`. A spawned effect that panics, or is dropped by its
+    runtime, is an error and not a hang.
+  - Because of M3, other effects go on while it runs. What it adds over a plain effect is another thread for work that
+    blocks, as Go's goroutine does. Say so in its docs.
+- **Tests:** in `miruken/tests/effects.rs`: today's `async_effects_*` tests move to `Detached`; `Async` finishes before
+  the call does, fails it, reports a panic, and needs a spawner. One on `TokioSpawn` in `tokio.rs`.
+- **README:** Guide → Effects and cascades, Differences (the `effect.Async` row), the mentions of `effect::Async` under
+  Known limitations, the Tests table, and a log entry. **This is a breaking change:** uses of `Async` become
+  `Detached`.
+
+### M9. Validation groups exclude validators without a group
+
+- **Goal:** a validation that asks for groups runs only the validators in those groups, as in Go.
+- **Read first:**
+  - Go: `constraint.go` (`constraintFilter.Next`: a callback with constraints rejects a binding with none),
+    `validates/it.go` (`Group.Satisfies`).
+  - Rust: `constraint::Group` and the matching rules (`miruken/src/constraint.rs`), `Callback::group`,
+    `miruken/src/validates.rs`, the two adapters in `miruken/src/validates/`.
+- **Design:**
+  - A callback with groups doesn't match a binding without a `Group`. `"*"` means every group, so it leaves out
+    validators without one too: Go does, checked by running it.
+  - The rule belongs to the groups of any callback, so it holds for custom policies (`#[policy(P, group = "..")]`).
+  - The `validator` and `garde` adapters are raw handlers, which no binding rule reaches. They have no group, so they
+    must skip callbacks that have any. Go's adapters don't run then either.
+  - A type's own `ValidateMe` has no group, and is skipped as well.
+  - A validation without groups is unchanged.
+- **Tests:** in `miruken/tests/validates.rs`: validators in a group, in another and in none, validated without groups,
+  with one and with `"*"`; a custom policy. One test per adapter. Update the tests that relied on the old rule, such as
+  `validate_me_sees_the_groups`.
+- **README:** Guide → Validation (the groups, and "it has no group, so it always runs" for the adapters), Differences
+  (remove the `validates.Group` row), the Tests table, and a log entry. **This is a breaking change:** to run the
+  ungrouped validators as well, validate twice.
+
+### M10. Best-effort requests without an answer
+
+- **Goal:** a request that may go unanswered, without an error to match on. Go's `BestEffort` request returns a zero
+  value and no error. Rust has no zero value for every type, so the answer is an `Option`.
+- **Read first:**
+  - Go: `semantics.go` (`callSemantics.Handle`), `test/handles_test.go` (Execute/BestEffort).
+  - Rust: `Composer::request` and `best_effort` (`miruken/src/composer.rs`), `send` (`miruken/src/api.rs`),
+    `Error::is_soft`.
+- **Design:**
+  - `Composer::request_optional::<R>(&req) -> Result<Option<R>, Error>`, and `send_optional` next to `send`.
+  - It is `None` when nothing handles the request, or when it is handled without a value. Other failures stay errors,
+    as under `best_effort()`.
+  - It needs no `best_effort()` layer. `request` and `send` are unchanged, and still fail with `Error::NoResponse`
+    under one.
+- **Tests:** in `miruken/tests/builders.rs` and `api.rs`: an answer, no handler, a handler without a value, a failure, an
+  answer of the wrong type. Port Execute/BestEffort with it.
+- **README:** Guide → Per-call builders, Differences (the `BestEffort` row), the Tests table, and a log entry.
+
+### M11. Translated validation messages
+
+- **Goal:** Go's `playvalidator.Installer.UseTranslator`: an application chooses the language or wording of the
+  adapters' messages.
+- **Read first:**
+  - Go: `validates/play/feature.go` (`UseTranslator`), `validates/play/validator.go` (`translateErrors`).
+  - Rust: `miruken/src/validates/validator.rs` (`add_errors`), `miruken/src/validates/garde.rs`.
+- **Design:**
+  - `validator`: a trait `Translator { fn translate(&self, field: &str, error: &ValidationError) -> Option<String>; }`.
+    The error has the rule's `code` and `params`. `None` keeps the error's own message, or its code.
+  - `garde`: its errors are finished text, so translation happens while validating. It has its own hook,
+    `garde::i18n::with_i18n(impl I18n, || value.validate())`, so take an `I18n` rather than inventing a trait. Check how
+    to share one between calls, since `with_i18n` takes it by value.
+  - `register::<T>().translated_by(t)` sets it for a type. Also resolve a shared one from the composer, as Go does, so
+    that a layer (`ctx.with_shared(..)`) can pick the language of one request. The type's own comes first.
+  - No new dependency: which translation library to use is the application's choice.
+- **Tests:** in `validates_validator.rs` and `validates_garde.rs`: a translated message, an untranslated rule, nested and
+  list paths, a per-call translator, none installed.
+- **README:** Guide → Validation, Differences (the adapters' row), the Tests table, and a log entry.
+
+### M12. Reconcile the feature map again
+
+- **Depends on:** M1 to M11.
+- **Goal:** every row of `GO_FEATURE_MAP.md` is ✅ or ➖ again, and its claims were checked by running both libraries.
+- **Steps:**
+  - Run each scenario of the table at the top of this section against Go and the port, and put both results in the log
+    entry. Keep the programs out of the repository.
+  - Check that the README's Differences lists every ✅ row whose behaviour differs on purpose.
+  - Send a message from a Go client to the port's server, and the reverse, with a result, a validation error and a
+    `ConcurrentBatch`. So far the wire format was only compared by reading and with Rust on both ends. If Go can't
+    be run, say so in the log entry.
+- **README:** **Status**, **Differences** and Possible next steps, and a log entry.
+
+---
+
 ## Decisions needed (not tasks)
 
 These came up but need a decision from the project owner before anyone works on them. Don't pick them
@@ -2119,7 +2416,7 @@ up autonomously.
   fallible `try_*` variants?
 - **Cross-task `single` deadlock:** two concurrent tasks building `single`s that depend on each other can
   deadlock (README → Known limitations). Fixing it needs a design, for example a global in-flight graph or
-  timeouts.
+  timeouts. M4 has that design, because overlapping dependencies need it; doing M4 resolves this item.
 - **Return-shape detection through type aliases:** the macro recognizes `Option`/`Result`/`Effects` by how
   they're written. A trait-based approach needs specialization, which stable Rust lacks; autoref tricks
   might cover some cases. This is research, not a 30-minute task.

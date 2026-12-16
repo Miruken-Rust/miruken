@@ -4059,7 +4059,24 @@ reader).
   - None of the "Decisions needed" in TASKS.md was resolved by a task, so all four stay.
 - **Verification (T1 to T3):** the five CI commands pass. 22 new tests.
 
+### 74. Tasks for the remaining behaviour differences
+
+- **Request.** Check that the port is at parity with miruken-go before optimizing it, then write tasks for the gaps.
+- **How.** Compared Go's exported functions and test cases with the port, then ran the same small programs against both
+  libraries where the code looked different.
+- **Found.**
+  - A cascaded `publish` that nothing handles fails the call. Go ignores it.
+  - Async handlers of a greedy call, async dependencies, and async effects run one after the other. Go overlaps them.
+  - `Cascade.WithConstraints` and the play validator's `UseTranslator` are missing.
+  - Three differences were recorded but can be closed: `effect::Async` isn't waited for, requested validation groups
+    don't exclude validators without one, and a best-effort request has no form without an error.
+- **Decisions.**
+  - The tasks are M1 to M12 in `TASKS.md`. The rows concerned in `GO_FEATURE_MAP.md` are ⚠️ again.
+  - Overlapping dependencies would turn some `Error::Cycle`s into deadlocks, so M4 (cycle detection across
+    resolutions) comes before M5. It also covers the cross-task `single` deadlock.
+- **Verification:** documentation only; no code changed.
+
 ### Possible next steps
 
-Every task in [TASKS.md](TASKS.md) is done. What is left there needs a decision from the project owner first (its
-"Decisions needed" section).
+Tasks M1 to M12 in [TASKS.md](TASKS.md) close the remaining behaviour differences from miruken-go. Do them before
+optimizing. The rest needs a decision from the project owner first (its "Decisions needed" section).
