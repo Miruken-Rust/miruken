@@ -151,6 +151,16 @@ impl Error {
         }
     }
 
+    /// Whether nothing handled a message: [`NotHandled`](Error::NotHandled), also when an
+    /// effect made it a hard error by wrapping it in [`Failed`](Error::Failed).
+    pub(crate) fn is_unhandled(&self) -> bool {
+        match self {
+            Error::NotHandled { .. } => true,
+            Error::Failed(e) => e.downcast_ref::<Error>().is_some_and(Error::is_unhandled),
+            _ => false,
+        }
+    }
+
     /// Soft errors mean "this binding does not apply"; dispatch keeps looking.
     pub fn is_soft(&self) -> bool {
         matches!(self, Error::NotHandled { .. } | Error::Unresolved { .. })

@@ -760,7 +760,8 @@ ctx.with(TenantId(7))                                // a value for this call (G
 - **Semantics** (Go's `CallWith`). `broadcast()` makes every call greedy, `best_effort()` makes a call
   nothing handles succeed (other failures are kept; a request with no answer still fails with
   `Error::NoResponse`, since there is no value to return), and `notify()` is both, which is what `publish`
-  uses. `call_with(Semantics::NONE.with_broadcast(false))` sets one explicitly; the most recently added
+  uses. A best-effort call skips a handler that fails because nothing handled a message it sent in turn, and goes on.
+  `call_with(Semantics::NONE.with_broadcast(false))` sets one explicitly; the most recently added
   layer's setting wins, and `semantics()` reports the result. Semantics apply to the whole call wherever
   the layer sits, and never to the nested calls its handlers make.
 - **Options** (Go's `options.go`). A type implementing `Options` merges: `#[derive(Options)]` fills an
@@ -901,6 +902,8 @@ fn reserve(&self, cmd: &ReserveSeats) -> Effects<Reservation> {
 - An `Effect` receives the same `HandleContext` filters see, so it can resolve services.
 - A failing effect fails the callback. A cascaded **command** that nothing handles is a **hard** error, so the
   original handler doesn't look unmatched. A published event that nothing handles is fine, as with `ctx.publish`.
+  A publish (or another `best_effort()` call) skips a subscriber whose cascaded command nothing handles, and still
+  reaches the others.
 - `Cascade::publish(event)` adds an event to a cascade built by hand, next to its commands. `Cascade::greedy()` sends
   the *commands* to every handler, and still fails when there is none.
 - Cascades go through the composer that handled the original callback. To send them somewhere else,
@@ -1651,6 +1654,7 @@ ctx.shutdown().await?;
 | Reflection over method signatures and struct tags | `#[handler]` attributes, checked at compile time | Rust has no runtime reflection |
 | Implicit interface satisfaction | Declare it once: `#[derive(Implements)] #[implements(dyn Trait)]` + `Setup::implements::<T>()`, `Setup::assignable(upcast!(T => dyn Trait))`, or `#[handler(implements(dyn Trait))]` for handlers | Rust can't test trait impls at runtime |
 | Assignability decides variance (`AssignableTo` in `MatchesKey`): interface handlers, interface requests, implied resolution | the same three, through declared `Upcast`s: `&dyn Trait` handlers, providers of declared types answering `dyn Trait`, stored/layered values answering their traits | declarations are per `Setup` and not transitive; `maps` pairs match exactly; constructors answer for traits through `implements` |
+| A cascaded command that nothing handles makes its handler look unmatched | It is a hard error (`Error::Failed`), except in best-effort calls such as `publish`, which skip the handler as Go does | the error names the cascaded command instead of the original one |
 | Multiple return values `(T, *cascade.Messages)` | `Effects<T>` wrapper | tuples are already ordinary results |
 | `promise.Promise[T]` | `async fn` / `Future`; `Deferred<T>` for batching | native async |
 | `effect.Async(ctx, e)` returns a promise the callback still waits for | `effect::Async` on an `rt::Spawn` service; the call doesn't wait, failures go to `on_error` | awaited effects are already async; the core has no runtime to spawn on |
@@ -1851,7 +1855,7 @@ ctx.shutdown().await?;
 | `tests/maps.rs` (19) | port of Go's maps test: `It` (Out, Into in place, IntoPtr as a returned value replacing the target, Open with an `Instance` result, ToMap, FromMap, Format with `to`/`from` and `map_into` under a `Format` constraint, All, Invalid as invalid formats), `Format` (StartsWith, EndsWith, Pattern with the `regex` feature); direction, formats vs plain maps, params, `*` on bindings and calls, parsing, `map_into` with nothing to map, `Format::to` panicking |
 | `tests/request_all.rs` (6) | `request_all`: every response in order (several per handler, commands adding nothing), nothing handling, only commands (empty), a wrong response type, a failure (Go's `ExecuteAll` error case); `PolicyCall::request_all` for a custom policy and `Maps`, wrong variance |
 | `tests/creates.rs` (9) | port of Go's creates test (Invariant, Key, InferKey, MultipleKeys, MultipleKeyCallbacks); a keyed binding answering only its key, repeated keys on `#[provides]`, `Scheduler`'s api types (Go's `Scheduler.New`), a type that creates itself (Go's Infer and Returns Promise) |
-| `tests/effects.rs` (30) | ports of Go's cascade test (reservations, also through `send` and `post`) and effect test (single, multiple, errors); groups (concurrent, first failure after all finish), `ensure` mixing types; `Async` (runs after the call, what it sees of it, `on_error`, services, no spawner); publish (with no handler, a failing one, next to commands, through another composer), custom effects, skipping, failures, provider cascades, `Cascade::with_handler`, `Cascade::with_constraint` (commands, greedy, events, no match, several, with `with_handler`, not in nested calls) |
+| `tests/effects.rs` (32) | ports of Go's cascade test (reservations, also through `send` and `post`) and effect test (single, multiple, errors); groups (concurrent, first failure after all finish), `ensure` mixing types; `Async` (runs after the call, what it sees of it, `on_error`, services, no spawner); publish (with no handler, a failing one, next to commands, through another composer), custom effects, skipping, failures, provider cascades, `Cascade::with_handler`, `Cascade::with_constraint` (commands, greedy, events, no match, several, with `with_handler`, not in nested calls), a publish going on after an unhandled cascade |
 | `tests/batch.rs` (17) | port of Go's batch test, completion results (order, tags, none when the batch fails), deferred results, failures, no batch after completion, await-inside guard, `no_batch`, batch tags, batchers that are also handlers |
 | `tests/validates.rs` (20) | port of Go's validates test: `Outcome` paths and formatting, groups, the filter, output validation, the outcome set on the source, self-validating types (`validate_me`, an open validator on `&dyn ValidateMe`) |
 | `tests/validates_validator.rs` (7) | `validator` adapter (feature): field, nested and list paths, message/code, alongside `#[validates]`, a failure stops later validators, other types ignored, the filter; Go's `play` users, with attributes and with a hand-written `Validate` |
@@ -2222,7 +2226,8 @@ The macro is in `miruken-macros/src/lib.rs`:
 - Open providers (`#[provides(any)]`) are offered every `Provides` key, so keep their checks cheap.
 - Filters never run for `Provides` (dependency resolution).
 - Effects that fail with a soft error are turned into hard errors (`effect.rs`), so a cascade that
-  nothing handles doesn't make the original handler look unmatched.
+  nothing handles doesn't make the original handler look unmatched. Best-effort calls skip that handler instead
+  (`Callback::skips`).
 - **Never hold a `std::sync::Mutex` guard across `.await`.** Clone what you need out first. Poisoned
   locks are recovered with `PoisonError::into_inner`.
 - **Batches:** a `Deferred` awaited inside its own batch returns `Error::AwaitedInBatch` (a thread-local
@@ -4106,6 +4111,19 @@ reader).
     holds both kinds of message.
 - **Problem hit.** A test handler took `&Composer` and was silently never matched. Handlers take `Composer` by value.
 - **Verification:** the five CI commands pass, with 5 new tests in `tests/effects.rs` and a doctest.
+
+### 77. Publish goes on after an unhandled cascade
+
+- **Request.** Check that no publish fails because nothing handles a message, with or without effects, as in Go.
+- **Found.** Running the same cases against both libraries, one differed: a subscriber cascading a command that nothing
+  handles failed the publish, and the subscribers after it never ran. Go skips that subscriber and runs the others. A
+  subscriber that fails for another reason, or panics, fails the publish in both.
+- **Decisions.**
+  - A best-effort call marks its callback, and the dispatch loop (`Callback::skips`) then treats an unhandled message as
+    soft even when an effect wrapped it in `Error::Failed`. Ignoring the error only at the end of the call would have
+    hidden the skipped subscribers.
+  - `command` and `command_all` keep the hard error (log entry 7). In Go they skip the handler too.
+- **Verification:** the five CI commands pass, with 2 new tests in `tests/effects.rs`.
 
 ### Possible next steps
 

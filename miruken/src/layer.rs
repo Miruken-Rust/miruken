@@ -17,8 +17,8 @@ use crate::binding::Source;
 use crate::composer::DynHandler;
 use crate::constraint::Constraint;
 use crate::{
-    BoxFuture, Callback, Composer, Describe, Error, FilterSpec, HandleResult, Handler,
-    HandlerDescriptor, Instance, Key, Options, Outcome, Provides, TraversingAxis,
+    BoxFuture, Callback, Composer, Describe, FilterSpec, HandleResult, Handler, HandlerDescriptor,
+    Instance, Key, Options, Outcome, Provides, TraversingAxis,
 };
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -534,8 +534,8 @@ pub(crate) fn merge_options<T: Options>(head: Option<&Arc<LayerNode>>, into: &mu
 /// handled something, is handled.
 pub(crate) fn best_effort(result: HandleResult) -> HandleResult {
     match result.error() {
-        None | Some(Error::NotHandled { .. }) => HandleResult::HANDLED,
-        Some(_) => result,
+        Some(e) if !e.is_unhandled() => result,
+        _ => HandleResult::HANDLED,
     }
 }
 

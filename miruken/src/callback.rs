@@ -4,7 +4,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::constraint::{Constraint, Named};
-use crate::{Handles, Instance, Key, PolicyRef, Provides, Variance};
+use crate::{Error, Handles, Instance, Key, PolicyRef, Provides, Variance};
 
 /// What a binding produced.
 #[derive(Clone, Debug)]
@@ -85,6 +85,9 @@ pub struct Callback<'a> {
     /// Handler instances don't answer for their own type (Go's `provides.Explicit`):
     /// set on the resolution inference sends for a handler type.
     explicit: bool,
+    /// The call is best effort: a binding that fails because nothing handled a message it
+    /// sent in turn is skipped.
+    best_effort: bool,
     /// The value to fill in place ([`Composer::map_into`](crate::Composer::map_into)),
     /// handed once to the first binding that asks for it.
     target: Option<&'a (dyn TargetSlot + 'a)>,
@@ -152,6 +155,7 @@ impl<'a> Callback<'a> {
             groups: Vec::new(),
             attachment: None,
             explicit: false,
+            best_effort: false,
             target: None,
             results: Vec::new(),
         }
@@ -181,6 +185,7 @@ impl<'a> Callback<'a> {
             groups: Vec::new(),
             attachment: None,
             explicit: false,
+            best_effort: false,
             target: None,
             results: Vec::new(),
         }
@@ -194,6 +199,7 @@ impl<'a> Callback<'a> {
             constraints: self.constraints.clone(),
             groups: self.groups.clone(),
             explicit: self.explicit,
+            best_effort: self.best_effort,
             ..Callback::new(self.policy, self.key.clone())
         }
     }
@@ -213,6 +219,17 @@ impl<'a> Callback<'a> {
 
     pub(crate) fn is_explicit(&self) -> bool {
         self.explicit
+    }
+
+    /// Marks the call as [best effort](crate::Composer::best_effort).
+    pub(crate) fn set_best_effort(&mut self) {
+        self.best_effort = true;
+    }
+
+    /// Whether a binding failing with `error` is skipped, so dispatch goes on: a soft
+    /// error or, in a best-effort call, any unhandled message.
+    pub(crate) fn skips(&self, error: &Error) -> bool {
+        error.is_soft() || (self.best_effort && error.is_unhandled())
     }
 
     /// Only bindings carrying the same `named` constraint will match (requires

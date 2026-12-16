@@ -587,6 +587,78 @@ fn events_can_be_published_through_another_composer() {
     })
 }
 
+/// A subscriber of `Bar` that cascades a command nothing handles.
+#[handles]
+fn unheard(_bar: &Bar) -> Effects {
+    Effects::none().command(Boo::default())
+}
+
+/// As in Go, a publish skips a subscriber whose cascaded command nothing handles, and
+/// still reaches the subscribers after it.
+#[test]
+fn publish_goes_on_after_an_unhandled_cascade() {
+    block_on(async {
+        let ctx = Setup::new()
+            .handler::<unheard>()
+            .handler::<BarCounter>()
+            .build();
+        let bar = Bar::default();
+        let count = || async { ctx.require::<BarCounter>().await.unwrap().0.count() };
+        ctx.publish(&bar).await.unwrap();
+        assert_eq!(count().await, 1);
+        ctx.publish_message(&miruken::api::Message::new(Bar::default()))
+            .await
+            .unwrap();
+        assert_eq!(count().await, 2);
+        ctx.best_effort().command(&bar).await.unwrap();
+        assert_eq!(count().await, 3);
+
+        // Without best effort it stays a hard error.
+        for result in [ctx.command(&bar).await, ctx.command_all(&bar).await] {
+            let err = result.unwrap_err();
+            assert!(matches!(&err, Error::Failed(_)), "{err:?}");
+        }
+        assert_eq!(count().await, 3);
+
+        // With no other subscriber the publish succeeds too.
+        let ctx = Setup::new().handler::<unheard>().build();
+        ctx.publish(&bar).await.unwrap();
+    })
+}
+
+/// The command nothing handles may be several calls away from the publish.
+#[test]
+fn publish_goes_on_after_an_unhandled_nested_cascade() {
+    /// Cascades `Bar`, whose handler cascades the unhandled `Boo`.
+    #[handles]
+    fn cascades(_baz: &Baz) -> Effects {
+        Effects::none().command(Bar::default())
+    }
+
+    /// Sends `Bar` itself.
+    #[handles]
+    async fn sends(_baz: &Baz, composer: Composer) -> Result<(), Error> {
+        composer.command(&Bar::default()).await
+    }
+
+    #[handles]
+    fn last(baz: &Baz) {
+        baz.inc();
+    }
+
+    block_on(async {
+        let ctx = Setup::new()
+            .handler::<unheard>()
+            .handler::<cascades>()
+            .handler::<sends>()
+            .handler::<last>()
+            .build();
+        let baz = Baz::default();
+        ctx.publish(&baz).await.unwrap();
+        assert_eq!(baz.count(), 1);
+    })
+}
+
 /// Handles `Bar` under different constraints, recording which binding answered.
 #[derive(Default)]
 struct Couriers(Log);

@@ -617,7 +617,7 @@ impl HandlerDescriptor {
                         result = result.or(HandleResult::NOT_HANDLED_AND_STOP);
                     }
                 }
-                Err(e) if e.is_soft() => {}
+                Err(e) if cb.skips(&e) => {}
                 Err(e) => result = result.or(HandleResult::NOT_HANDLED.with_error(e)),
             }
         }

@@ -199,6 +199,9 @@ impl Composer {
         for constraint in layer::constraints(self.layers.as_ref(), self.boundary.as_ref()) {
             cb.push_constraint(constraint);
         }
+        if semantics.is_best_effort() {
+            cb.set_best_effort();
+        }
         let greedy = semantics.broadcast.unwrap_or(greedy);
         // Handlers get a composer whose layers all count as inherited.
         let composed = self.inherited();
@@ -565,6 +568,9 @@ impl Composer {
     /// A composer whose calls succeed when nothing handles them (Go's `BestEffort`).
     /// A command then returns `Ok`; a request still fails, with
     /// [`Error::NoResponse`], as it has no value to return. Other failures are kept.
+    ///
+    /// A handler that fails because nothing handled a message it sent in turn, a
+    /// cascaded command included, is skipped, and the call goes on to the next one.
     #[must_use]
     pub fn best_effort(&self) -> Composer {
         self.call_with(Semantics::BEST_EFFORT)
