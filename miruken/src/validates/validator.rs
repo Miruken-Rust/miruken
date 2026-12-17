@@ -31,14 +31,16 @@ use std::marker::PhantomData;
 
 use ::validator::{Validate, ValidationErrors, ValidationErrorsKind};
 
-use super::{Outcome, Validates, Validation};
+use super::{ungrouped, Outcome};
 use crate::{Callback, Composer, Feature, HandleResult, Handler, Setup};
 
 /// Validates `T` with [`validator::Validate`] under the
-/// [`Validates`] policy. Each field error becomes an [`Outcome`] error at its path
-/// (`name`, `inner.field`, `items[0].name`), with the error's `message`, or its `code`
-/// when it has none. Struct-level (`#[validate(schema(..))]`) errors are recorded on
-/// the struct itself.
+/// [`Validates`](super::Validates) policy. Each field error becomes an [`Outcome`]
+/// error at its path (`name`, `inner.field`, `items[0].name`), with the error's
+/// `message`, or its `code` when it has none. Struct-level
+/// (`#[validate(schema(..))]`) errors are recorded on the struct itself.
+///
+/// It has no group, so a validation that asks for groups skips it.
 ///
 /// Install it with [`register`] (or [`Setup::raw`]).
 #[must_use]
@@ -69,11 +71,7 @@ impl<T: Validate + Any + Send + Sync> Handler for ValidatorAdapter<T> {
         _greedy: bool,
         _composer: &Composer,
     ) -> HandleResult {
-        if !cb.policy().is::<Validates>() {
-            return HandleResult::NOT_HANDLED;
-        }
-        let (Some(source), Some(validation)) = (cb.input::<T>(), cb.attachment::<Validation>())
-        else {
+        let Some((source, validation)) = ungrouped::<T>(cb) else {
             return HandleResult::NOT_HANDLED;
         };
         // Like Go's adapters, a failure stops the remaining validators.

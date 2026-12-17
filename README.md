@@ -480,11 +480,11 @@ let local = ctx.with_constraint(Named::new("local")).require::<dyn AppSettings>(
 - **Matching** (Go's `constraintFilter`). A call that requires nothing matches any binding without
   *required* constraints whose *implied* ones hold. A call that requires something matches only a binding
   with constraints: each required one satisfied by one of the binding's, and the binding's required ones
-  all matched. Stored values and `with(..)` values never answer a constrained call (Go's
-  `provides.With`).
+  all matched. A call that requests groups matches only bindings in one of them. Stored values and
+  `with(..)` values never answer a constrained call (Go's `provides.With`).
 - **Built-ins:** `Named` and `Metadata` (equal names, equal maps), `Qualifier<Q>` (same `Q`), `Group`
-  (validation groups, required and implied: it checks the callback's groups, so bindings without groups
-  still run for any group), `For<P>` and `ForGraph<P>` below.
+  (validation groups, required and implied: it checks the callback's groups; a call with groups skips
+  bindings without one, whatever the policy), `For<P>` and `ForGraph<P>` below.
 - **Your own:** implement `Constraint` (`required()`, `implied()`, `satisfies(required, &HandleContext)`);
   `required.downcast_ref::<C>()` reads what the call asked for. An implied constraint is checked against the
   `HandleContext` alone (the callback, the binding, `greedy()`, the composer).
@@ -1009,10 +1009,14 @@ fn must_have_name(player: &Player, it: &Validation) {
 fn ten_or_under(player: &Player, it: &Validation) { ... }
 
 let outcome = ctx.validate(&player).await?;                          // groupless validators only
-let outcome = ctx.validate_groups(&player, ["Recreational"]).await?; // "*" = all groups
+let outcome = ctx.validate_groups(&player, ["Recreational"]).await?; // only that group; "*" = every group
 Setup::new()....filter_spec(validates::filter()).build();            // or filter_output()
 ```
 
+- **Groups:** a validation that asks for groups runs only the validators in one of them, as in Go. `"*"` asks for
+  every group, and still leaves out the validators without one. A validator in group `"*"` runs whichever groups
+  are asked for. To run the validators without a group as well, validate twice and combine the outcomes with
+  `Outcome::merge`.
 - `validates::Outcome` keeps errors by path, such as `Company.Name`, `Players[0]` or `Players.0`. Its
   display format matches Go: `Company: (Name: ...); Name: ...`. When a field has both its own messages
   and nested errors, its own messages print first.
@@ -1046,8 +1050,9 @@ Setup::new()
     .build();
 ```
 
-- `validate_me::<T>()` runs alongside `T`'s `#[validates]` methods. It has no group, so it always runs; check
-  `it.in_group("..")` for rules that belong to one.
+- `validate_me::<T>()` runs alongside `T`'s `#[validates]` methods. It has no group, so a validation that
+  asks for groups skips it. For rules that belong to a group, call `validate` from a `#[validates(group = "..")]`
+  method, and check `it.in_group("..")`.
 - To cover every self-validating type with one validator, as Go's `OpenValidator` does, declare
   `dyn ValidateMe` on the types and write `#[validates] fn open(target: &dyn ValidateMe, it: &Validation)
   { target.validate(it) }`. Use one way or the other: with both, the rules run twice.
@@ -1074,8 +1079,8 @@ Setup::new()
 ```
 
 - The adapter is a raw `Handler` under the `Validates` policy, so it runs alongside `#[validates]` methods
-  for the same type and with `ctx.validate`, `validate_groups` (it has no group, so it always runs) and the
-  filter. Like Go's adapters, it returns `HANDLED_AND_STOP` when the value is invalid, so validators
+  for the same type, with `ctx.validate` and the filter. It has no group, so `validate_groups` skips it, as in
+  Go. Like Go's adapters, it returns `HANDLED_AND_STOP` when the value is invalid, so validators
   registered after it don't run then. Installed features come after the setup's own handlers: use
   `.raw(register::<Order>())` to put the adapter before `#[validates]` methods.
 - Errors land at their paths: `name`, `address.city`, `lines[1].quantity`. `validator` errors use their
@@ -1727,7 +1732,6 @@ ctx.shutdown().await?;
 | Constraints from struct tags (`constraint.Named` with a `name` tag, embedded `Metadata`, `Qualifier[T]`) | binding options `named`, `meta(k = "v")`, `qualifier = T`, `constraint = expr` | `Metadata` holds strings (all a tag can give) |
 | `provides.For[T]`/`ForGraph[T]` match by assignability to `T` | `for_type`/`for_graph` match a frame's key, provided type, constructed handler or its `implements` traits | no runtime assignability |
 | Constraints checked by a filter (`constraintFilter`) | checked when a binding is matched | the binding is skipped before its filters run |
-| `validates.Group` on a callback rejects bindings without groups | bindings without groups run for every group (unchanged) | keeps the port's documented validation behaviour |
 | `api.Send(h, msg)` returns a value *or* a promise | `ctx.send(&msg)` is async; routed sends return `Deferred<Instance>` | Rust has no transparent promises |
 | `api.Post/Send/Publish(handler, ..)`, `api.StashPut(handler, ..)` free functions | methods: `ctx.post(..)`, `ctx.stash().put(..)` | methods are discoverable on the type |
 | `either.Monad[error, any]` results | `Result<Instance, Error>` (`api::Response`) | native `Result` |
@@ -1898,9 +1902,9 @@ ctx.shutdown().await?;
 | `tests/creates.rs` (9) | port of Go's creates test (Invariant, Key, InferKey, MultipleKeys, MultipleKeyCallbacks); a keyed binding answering only its key, repeated keys on `#[provides]`, `Scheduler`'s api types (Go's `Scheduler.New`), a type that creates itself (Go's Infer and Returns Promise) |
 | `tests/effects.rs` (44) | ports of Go's cascade test (reservations, also through `send` and `post`) and effect test (single, multiple, errors); effects that don't wait run in order and a failure stops the next, started effects finish after a failure, a failed message stops its cascade; groups (concurrent, first failure after all finish), `ensure` mixing types; `Detached` (runs after the call, what it sees of it, `on_error`, services, no spawner); `Async` (finishes before the call, on another thread, fails it, a panic, dropped by its spawner, no spawner, stays in the batch, awaiting its own batch, dependency cycles); publish (with no handler, a failing one, next to commands, through another composer), custom effects, skipping, failures, provider cascades, `Cascade::with_handler`, `Cascade::with_constraint` (commands, greedy, events, no match, several, with `with_handler`, not in nested calls), a publish going on after an unhandled cascade |
 | `tests/batch.rs` (17) | port of Go's batch test, completion results (order, tags, none when the batch fails), deferred results, failures, no batch after completion, await-inside guard, `no_batch`, batch tags, batchers that are also handlers |
-| `tests/validates.rs` (20) | port of Go's validates test: `Outcome` paths and formatting, groups, the filter, output validation, the outcome set on the source, self-validating types (`validate_me`, an open validator on `&dyn ValidateMe`) |
-| `tests/validates_validator.rs` (7) | `validator` adapter (feature): field, nested and list paths, message/code, alongside `#[validates]`, a failure stops later validators, other types ignored, the filter; Go's `play` users, with attributes and with a hand-written `Validate` |
-| `tests/validates_garde.rs` (6) | `garde` adapter (feature): the same cases as `validates_validator.rs` |
+| `tests/validates.rs` (23) | port of Go's validates test: `Outcome` paths and formatting, groups (validators in one, another, several, `*` and none; a custom policy, also with `named`), the filter, output validation, the outcome set on the source, self-validating types (`validate_me`, skipped when groups are requested, an open validator on `&dyn ValidateMe`) |
+| `tests/validates_validator.rs` (8) | `validator` adapter (feature): field, nested and list paths, message/code, alongside `#[validates]`, a failure stops later validators, skipped when groups are requested, other types ignored, the filter; Go's `play` users, with attributes and with a hand-written `Validate` |
+| `tests/validates_garde.rs` (7) | `garde` adapter (feature): the same cases as `validates_validator.rs` |
 | `tests/api.rs` (31) | port of Go's api tests: post/send/publish (panics, publish to all), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access; not created implicitly; the same by key, injected with `#[key]`), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes and their `RouteReply`s) |
 | `tests/json.rs` (36) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding, untyped arrays into `Vec<Instance>`), the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes), nested `json::Any`/`Poly<T>` fields (exact round trips, `$type`/`$values`, unknown ids, unregistered types, wrong ids, inside a message payload, outside the codec) and `Poly<dyn Trait>` fields (round trip with trait calls, a type without the cast, an unregistered concrete type); type ids from `#[creates]` `JsonType`s (several keys, `*id`, `[]id`, `$type`, nested, in messages, ids nothing creates); Go's primitive ids round-tripping; `Vec<json::Any>` as `[]interface {}` |
 | `tests/timespan.rs` (6) | Go's log format both ways, days, precision, shorter forms, rejected text, json |
@@ -4301,7 +4305,25 @@ reader).
 - **Verification:** the five CI commands pass, with 10 new tests. The tokio one runs two effects that block on
   a `Barrier` of 2, so it finishes only if each has a thread.
 
+### 84. M9: validation groups exclude validators without a group
+
+- **Request.** TASKS.md M9: a validation that asks for groups runs only the validators in those groups, as in Go.
+- **Decisions.**
+  - The rule is in `constraint::check`, before the other constraints: a callback with groups doesn't match a binding
+    without a `Group`. It holds for every policy. `Group` stays implied and still compares the groups itself.
+  - `validate_me` and the `validator` and `garde` adapters are raw handlers, which no binding rule reaches. They share
+    `validates::ungrouped`, which skips callbacks with groups.
+  - A binding in group `"*"` now runs for any requested group, as in Go's `Group.Satisfies`. Before, only a request for
+    `"*"` reached it.
+- **Problems.** `Binding::matches` returned early when neither side had constraints. Groups aren't among a callback's
+  constraints, so that shortcut let validators without a group through; it now checks the groups too.
+- **This is a breaking change:** `validate_groups` no longer runs validators without a group, `validate_me` types or the
+  adapters. To run those as well, call `validate` too. A source that is `ValidationAware` keeps the outcome of the
+  later call.
+- **Verification:** the five CI commands pass, with 5 new tests. `tests/inference.rs` and the module's doctest asserted the
+  old rule and now expect the new one.
+
 ### Possible next steps
 
-Tasks M9 to M12 in [TASKS.md](TASKS.md) close the remaining behaviour differences from miruken-go. Do them before
+Tasks M10 to M12 in [TASKS.md](TASKS.md) close the remaining behaviour differences from miruken-go. Do them before
 optimizing. The rest needs a decision from the project owner first (its "Decisions needed" section).

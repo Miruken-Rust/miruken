@@ -116,7 +116,8 @@ impl Setup {
 
     /// Validates `T` with its own [`ValidateMe`] rules, alongside its `#[validates]`
     /// methods (Go's `OpenValidator`, which finds such types at runtime). It has no
-    /// group, so it always runs. Registering a type again does nothing.
+    /// group, so a validation that asks for groups skips it. Registering a type again does
+    /// nothing.
     pub fn validate_me<T: ValidateMe + 'static>(mut self) -> Self {
         if self.types.insert(TypeId::of::<SelfValidator<T>>()) {
             self.raw(SelfValidator::<T>::new())

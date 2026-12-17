@@ -117,6 +117,20 @@ fn failure_stops_later_validators() {
     assert_eq!(outcome.fields(), ["name"]);
 }
 
+/// The adapter has no group, so it runs only when none is requested.
+#[test]
+fn requested_groups_skip_the_adapter() {
+    let ctx = Setup::new()
+        .install(validates::validator::register::<Order>())
+        .build();
+    let invalid = order("", "", &[0]);
+    assert!(!block_on(ctx.validate(&invalid)).unwrap().is_valid());
+    for group in ["Strict", "*"] {
+        let outcome = block_on(ctx.validate_groups(&invalid, [group])).unwrap();
+        assert!(outcome.is_valid(), "group {group}");
+    }
+}
+
 #[test]
 fn ignores_other_types() {
     let ctx = Setup::new()

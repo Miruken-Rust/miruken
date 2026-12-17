@@ -325,7 +325,7 @@ impl Binding {
         if !self.key.accepts(cb.key()) && !self.is_variant(cb, composer) {
             return false;
         }
-        if self.constraints.is_empty() && cb.constraints().is_empty() {
+        if self.constraints.is_empty() && cb.constraints().is_empty() && cb.groups().is_empty() {
             return true;
         }
         let ctx = HandleContext::new(cb, self, handler, composer, greedy);

@@ -8,7 +8,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use miruken::validates::{Outcome, ValidateMe, Validation, ValidationAware};
-use miruken::{block_on, handler, handles, validates, Error, Implements, Setup};
+use miruken::{
+    block_on, handler, handles, validates, Callback, Error, Implements, Key, Policy, PolicyRef,
+    Setup, Variance,
+};
 
 // --- Outcome ---------------------------------------------------------------------------
 
@@ -339,6 +342,126 @@ fn validates_group() {
     })
 }
 
+struct Sample;
+
+/// Records which of these ran.
+#[derive(Default)]
+struct GroupRules;
+
+#[handler]
+impl GroupRules {
+    #[validates]
+    fn no_group(_: &Sample, it: &Validation) {
+        it.add_error("none", "ran");
+    }
+
+    #[validates(group = "A")]
+    fn a(_: &Sample, it: &Validation) {
+        it.add_error("a", "ran");
+    }
+
+    #[validates(group = "B")]
+    fn b(_: &Sample, it: &Validation) {
+        it.add_error("b", "ran");
+    }
+
+    #[validates(group = "A", group = "B")]
+    fn both(_: &Sample, it: &Validation) {
+        it.add_error("both", "ran");
+    }
+
+    #[validates(group = "*")]
+    fn every(_: &Sample, it: &Validation) {
+        it.add_error("every", "ran");
+    }
+}
+
+#[test]
+fn groups_run_only_their_validators() {
+    block_on(async {
+        // Through an inferred handler and through an instance.
+        for setup in [
+            Setup::new().handler::<GroupRules>(),
+            Setup::new().without_inference().instance(GroupRules),
+        ] {
+            let ctx = setup.build();
+            let outcome = ctx.validate(&Sample).await.unwrap();
+            assert_eq!(outcome.fields(), ["none"]);
+            for (groups, ran) in [
+                (vec![], vec!["none"]),
+                (vec!["A"], vec!["a", "both", "every"]),
+                (vec!["B"], vec!["b", "both", "every"]),
+                (vec!["A", "B"], vec!["a", "b", "both", "every"]),
+                (vec!["*"], vec!["a", "b", "both", "every"]),
+                (vec!["C"], vec!["every"]),
+            ] {
+                let outcome = ctx.validate_groups(&Sample, groups.clone()).await.unwrap();
+                assert_eq!(outcome.fields(), ran, "groups {groups:?}");
+            }
+        }
+    })
+}
+
+/// The rule belongs to the groups of any callback, not only to validation.
+struct Audits;
+
+impl Policy for Audits {
+    const VARIANCE: Variance = Variance::Contravariant;
+}
+
+#[derive(Default)]
+struct Auditor;
+
+#[handler]
+impl Auditor {
+    #[policy(Audits)]
+    fn no_group(log: &Mutex<Vec<&'static str>>) {
+        log.lock().unwrap().push("none");
+    }
+
+    #[policy(Audits, group = "A")]
+    fn a(log: &Mutex<Vec<&'static str>>) {
+        log.lock().unwrap().push("a");
+    }
+
+    #[policy(Audits, named = "n")]
+    fn named(log: &Mutex<Vec<&'static str>>) {
+        log.lock().unwrap().push("named");
+    }
+
+    #[policy(Audits, group = "A", named = "n")]
+    fn named_a(log: &Mutex<Vec<&'static str>>) {
+        log.lock().unwrap().push("named a");
+    }
+}
+
+#[test]
+fn groups_of_a_custom_policy() {
+    block_on(async {
+        let ctx = Setup::new().handler::<Auditor>().build();
+        for (group, name, ran) in [
+            (None, None, vec!["none", "named"]),
+            (Some("A"), None, vec!["a", "named a"]),
+            (Some("*"), None, vec!["a", "named a"]),
+            (Some("B"), None, vec![]),
+            (None, Some("n"), vec!["named"]),
+            (Some("A"), Some("n"), vec!["named a"]),
+        ] {
+            let log = Mutex::new(Vec::<&str>::new());
+            let mut cb = Callback::with_input(PolicyRef::of::<Audits>(), Key::of_val(&log), &log);
+            if let Some(group) = group {
+                cb = cb.group(group);
+            }
+            if let Some(name) = name {
+                cb = cb.constrain(miruken::constraint::Named::new(name));
+            }
+            let result = ctx.handle(&mut cb, true).await;
+            assert_eq!(result.is_handled(), !ran.is_empty());
+            assert_eq!(log.into_inner().unwrap(), ran, "{group:?} {name:?}");
+        }
+    })
+}
+
 #[test]
 fn nothing_to_validate_is_valid() {
     block_on(async {
@@ -476,10 +599,32 @@ fn validate_me_is_registered_once_per_type() {
     })
 }
 
+/// Runs the rules of `Rename` in a group: `validate_me` has none.
+#[validates(group = "Strict")]
+fn strict_rename(rename: &Rename, it: &Validation) {
+    rename.validate(it);
+}
+
 #[test]
-fn validate_me_sees_the_groups() {
+fn validate_me_has_no_group() {
     block_on(async {
         let ctx = Setup::new().validate_me::<Rename>().build();
+        let rename = Rename::default();
+        assert!(!ctx.validate(&rename).await.unwrap().is_valid());
+        for group in ["Strict", "*"] {
+            let outcome = ctx.validate_groups(&rename, [group]).await.unwrap();
+            assert!(outcome.is_valid(), "group {group}");
+        }
+    })
+}
+
+#[test]
+fn validate_me_in_a_group_sees_it() {
+    block_on(async {
+        let ctx = Setup::new()
+            .validate_me::<Rename>()
+            .handler::<strict_rename>()
+            .build();
         let rename = Rename {
             name: "ab",
             ..Rename::default()

@@ -38,7 +38,7 @@
 //! let outcome = block_on(ctx.validate(&player))?;
 //! assert_eq!(outcome.to_string(), r#"FirstName: "First Name" is required"#);
 //! let outcome = block_on(ctx.validate_groups(&player, ["Recreational"]))?;
-//! assert_eq!(outcome.fields(), ["Age", "FirstName"]);
+//! assert_eq!(outcome.fields(), ["Age"]); // only the group's validators
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
@@ -68,7 +68,7 @@ impl Policy for Validates {
     const VARIANCE: Variance = Variance::Contravariant;
 }
 
-/// Requests every validation group.
+/// Requests every validation group. Validators without a group don't run then either.
 pub const ALL_GROUPS: &str = "*";
 
 /// Order of the validation [`filter`]: before filters with the default order.
@@ -355,6 +355,10 @@ pub trait ValidationAware: Send + Sync {
 /// A type that validates itself (Go's `ValidateMe`), registered with
 /// [`Setup::validate_me`](crate::Setup::validate_me).
 ///
+/// Registered that way it has no group, so it runs only when no groups are requested. For
+/// rules that belong to a group, call [`validate`](ValidateMe::validate) from a
+/// `#[validates(group = "..")]` method, and check [`Validation::in_group`].
+///
 /// ```
 /// use miruken::{block_on, Setup};
 /// use miruken::validates::{ValidateMe, Validation};
@@ -379,6 +383,16 @@ pub trait ValidateMe: Send + Sync {
     fn validate(&self, it: &Validation);
 }
 
+/// What a raw validator of `T` validates: the source and the validation in progress.
+/// `None` if `cb` isn't a validation of a `T`, or if it requests groups: a raw handler has
+/// no binding to declare one, so it is skipped like any validator without a group.
+fn ungrouped<'a, T: Any>(cb: &Callback<'a>) -> Option<(&'a T, &'a Validation)> {
+    if !cb.policy().is::<Validates>() || !cb.groups().is_empty() {
+        return None;
+    }
+    Some((cb.input::<T>()?, cb.attachment::<Validation>()?))
+}
+
 /// Runs [`ValidateMe`] for `T`: [`Setup::validate_me`](crate::Setup::validate_me).
 pub(crate) struct SelfValidator<T>(PhantomData<fn() -> T>);
 
@@ -395,11 +409,7 @@ impl<T: ValidateMe + Any> Handler for SelfValidator<T> {
         _greedy: bool,
         _composer: &Composer,
     ) -> HandleResult {
-        if !cb.policy().is::<Validates>() {
-            return HandleResult::NOT_HANDLED;
-        }
-        let (Some(source), Some(validation)) = (cb.input::<T>(), cb.attachment::<Validation>())
-        else {
+        let Some((source, validation)) = ungrouped::<T>(cb) else {
             return HandleResult::NOT_HANDLED;
         };
         source.validate(validation);
@@ -442,7 +452,9 @@ impl Composer {
         run(self, Key::of::<T>(), source, Vec::new()).await
     }
 
-    /// Also runs validators in the given groups (`"*"` for all).
+    /// Runs only the validators in one of the given groups (`"*"` for every group). Those
+    /// without a group don't run: call [`validate`](Composer::validate) too for them.
+    /// Without any groups it is the same as `validate`.
     pub async fn validate_groups<T: Any + Send + Sync, G: Into<Cow<'static, str>>>(
         &self,
         source: &T,

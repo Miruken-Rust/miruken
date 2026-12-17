@@ -28,13 +28,15 @@ use std::marker::PhantomData;
 
 use ::garde::Validate;
 
-use super::{Validates, Validation};
+use super::ungrouped;
 use crate::{Callback, Composer, Feature, HandleResult, Handler, Setup};
 
-/// Validates `T` with [`garde::Validate`] (using the default
-/// context) under the [`Validates`] policy. Each entry of garde's `Report` becomes an
+/// Validates `T` with [`garde::Validate`] (using the default context) under the
+/// [`Validates`](super::Validates) policy. Each entry of garde's `Report` becomes an
 /// [`Outcome`](super::Outcome) error at its path (`name`, `inner.field`,
 /// `items[0].name`; the struct itself for an empty path) with the error's message.
+///
+/// It has no group, so a validation that asks for groups skips it.
 ///
 /// Install it with [`register`] (or [`Setup::raw`]).
 #[must_use]
@@ -69,11 +71,7 @@ where
         _greedy: bool,
         _composer: &Composer,
     ) -> HandleResult {
-        if !cb.policy().is::<Validates>() {
-            return HandleResult::NOT_HANDLED;
-        }
-        let (Some(source), Some(validation)) = (cb.input::<T>(), cb.attachment::<Validation>())
-        else {
+        let Some((source, validation)) = ungrouped::<T>(cb) else {
             return HandleResult::NOT_HANDLED;
         };
         // Like Go's adapters, a failure stops the remaining validators.

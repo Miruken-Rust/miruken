@@ -286,9 +286,9 @@ impl<'a> Callback<'a> {
         &self.constraints
     }
 
-    /// Requests bindings in `group` (e.g. validation groups). Bindings declaring
-    /// groups only match callbacks requesting one of them, or `"*"`; bindings without
-    /// groups always match.
+    /// Requests only the bindings in `group` (e.g. validation groups), or in any of the
+    /// groups if called again; `"*"` requests every group. Bindings without a group don't
+    /// match then, and bindings with one match no callback without groups.
     pub fn group(mut self, group: impl Into<Cow<'static, str>>) -> Self {
         self.groups.push(group.into());
         self

@@ -20,7 +20,9 @@
 //!   is [required](Constraint::required);
 //! - the callback requires something: the binding has constraints, every required
 //!   constraint is satisfied by one of the binding's non-implied constraints, every
-//!   implied one is satisfied, and every required one matched a callback constraint.
+//!   implied one is satisfied, and every required one matched a callback constraint;
+//! - the callback requests [groups](crate::Callback::group): the binding also has a
+//!   [`Group`] with one of them.
 //!
 //! ```
 //! use std::sync::Arc;
@@ -112,6 +114,11 @@ pub fn first<C: Constraint>(constraints: &[Arc<dyn Constraint>]) -> Option<&C> {
 /// Go's `constraintFilter`: whether a binding declaring `constraints` may answer the
 /// callback in `ctx`.
 pub(crate) fn check(constraints: &[Arc<dyn Constraint>], ctx: &HandleContext<'_>) -> bool {
+    if !ctx.callback().groups().is_empty() && first::<Group>(constraints).is_none() {
+        // The callback requests groups and the binding is in none. Whether a binding's
+        // group is one of them is its `Group`'s own (implied) check.
+        return false;
+    }
     let required = ctx.callback().constraints();
     if required.is_empty() {
         // The binding's implied constraints must hold, and none may be required.
@@ -266,8 +273,8 @@ impl<Q: ?Sized + 'static> Constraint for Qualifier<Q> {
 
 /// The groups a binding belongs to (Go's `validates.Group`): `group = ".."` on a
 /// binding. Required and implied: it matches only callbacks requesting one of its
-/// groups, or `"*"`, with [`Callback::group`](crate::Callback::group). A callback's
-/// groups don't exclude bindings without groups.
+/// groups, or `"*"`, with [`Callback::group`](crate::Callback::group). A binding in group
+/// `"*"` is in every group. A callback that requests groups skips bindings without one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Group(Vec<Cow<'static, str>>);
 
@@ -298,12 +305,13 @@ impl Constraint for Group {
     }
 
     fn satisfies(&self, required: Option<&dyn Constraint>, ctx: &HandleContext<'_>) -> bool {
+        let in_every_group = self.0.iter().any(|g| g == "*");
         required.is_none()
             && ctx
                 .callback()
                 .groups()
                 .iter()
-                .any(|g| g == "*" || self.0.contains(g))
+                .any(|g| in_every_group || g == "*" || self.0.contains(g))
     }
 }
 

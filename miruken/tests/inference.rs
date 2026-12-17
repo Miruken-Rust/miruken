@@ -183,7 +183,7 @@ fn index_honors_groups_names_and_any_pairs() {
         let mut cb = Callback::with_input(PolicyRef::of::<Checks>(), Key::of::<Trace>(), &trace)
             .group("strict");
         assert!(ctx.handle(&mut cb, true).await.is_handled());
-        assert_eq!(trace.take(), ["strict", "always"]);
+        assert_eq!(trace.take(), ["strict"]);
 
         let backup = ctx
             .resolve_named::<String>("backup")
