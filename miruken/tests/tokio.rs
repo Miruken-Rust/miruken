@@ -876,8 +876,8 @@ mod greedy {
 
     #[tokio::test]
     async fn a_context_handler_overlaps_a_registered_one() {
-        let ctx = Setup::new().instance(Guest(2)).build();
-        ctx.add_handler(Guest(1));
+        let ctx = Setup::new().instance(Guest(1)).build();
+        ctx.add_handler(Guest(2));
         assert_eq!(all_meet(&ctx).await, [1, 2]);
     }
 

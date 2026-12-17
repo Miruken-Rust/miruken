@@ -24,6 +24,9 @@ enum Entry {
         descriptor: HandlerDescriptor,
     },
     Raw(Box<dyn DynHandler>),
+    /// A hand-written handler that takes its turn as a type whose bindings accept anything
+    /// would: see [`Setup::catch_all`].
+    CatchAll(Box<dyn DynHandler>),
 }
 
 type Exclude = Box<dyn Fn(&HandlerDescriptor) -> bool + Send>;
@@ -95,7 +98,8 @@ impl Setup {
         self
     }
 
-    /// Registers an existing handler instance.
+    /// Registers an existing handler instance. Instances are offered a callback before the
+    /// handler types, in registration order (Go's `Handlers`).
     pub fn instance<T: Describe>(self, handler: T) -> Self {
         self.shared(Arc::new(handler))
     }
@@ -108,9 +112,18 @@ impl Setup {
         self
     }
 
-    /// Registers a hand-written [`Handler`].
+    /// Registers a hand-written [`Handler`], which takes its turn with the
+    /// [instances](Self::instance), before the handler types.
     pub fn raw(mut self, handler: impl Handler) -> Self {
         self.entries.push(Entry::Raw(Box::new(handler)));
+        self
+    }
+
+    /// Registers a hand-written [`Handler`] that comes with the handler types, among their
+    /// least specific bindings. It is for the validators Go registers as a spec taking
+    /// `any`: the application's own rules come first.
+    pub(crate) fn catch_all(mut self, handler: impl Handler) -> Self {
+        self.entries.push(Entry::CatchAll(Box::new(handler)));
         self
     }
 
@@ -120,7 +133,7 @@ impl Setup {
     /// nothing.
     pub fn validate_me<T: ValidateMe + 'static>(mut self) -> Self {
         if self.types.insert(TypeId::of::<SelfValidator<T>>()) {
-            self.raw(SelfValidator::<T>::new())
+            self.catch_all(SelfValidator::<T>::new())
         } else {
             self
         }
@@ -375,7 +388,7 @@ type Position = (usize, usize);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Slot {
     /// Where the entry comes: at its own position, except that the types come together,
-    /// where the first of them does.
+    /// after everything else.
     place: usize,
     rank: Rank,
     entry: usize,
@@ -393,11 +406,11 @@ struct PolicyIndex {
 
 /// Dispatches callbacks to the registered handlers.
 ///
-/// The handler types act as one handler, whose bindings are tried from the most specific
+/// Instances and raw handlers come first, in registration order, then the types, as in Go
+/// (`setup.Builder`: "Context overrides"). The types act as one handler, whose bindings are tried from the most specific
 /// to the least: the callback's own key, then those related by a declared upcast, then
 /// [`Key::Any`]. Equals keep their registration order. They are dispatched through
-/// inference (Go's `inferenceHandler`, `infer.go`): see [`Registry::infer`]. Instances and
-/// raw handlers aren't sorted between them, as in Go.
+/// inference (Go's `inferenceHandler`, `infer.go`): see [`Registry::infer`].
 ///
 /// Bindings are indexed by policy and key, so a callback visits only those that can
 /// match it, plus the raw handlers.
@@ -417,7 +430,7 @@ impl Registry {
             let (descriptor, by_type) = match entry {
                 Entry::Instance { descriptor, .. } => (descriptor, false),
                 Entry::Type { descriptor } => (descriptor, true),
-                Entry::Raw(_) => {
+                Entry::Raw(_) | Entry::CatchAll(_) => {
                     raw.push(e);
                     continue;
                 }
@@ -450,7 +463,10 @@ impl Registry {
     /// handlers. The slots of an instance are consecutive; those of a type may not be.
     fn candidates(&self, cb: &Callback<'_>, composer: &Composer) -> Vec<Slot> {
         let slot = |rank, (entry, binding)| Slot {
-            place: entry,
+            place: match self.entries.get(entry) {
+                Some(Entry::Type { .. } | Entry::CatchAll(_)) => self.entries.len(),
+                _ => entry,
+            },
             rank,
             entry,
             binding,
@@ -458,7 +474,10 @@ impl Registry {
         let mut slots: Vec<Slot> = self
             .raw
             .iter()
-            .map(|&entry| slot(Rank::Exact, (entry, 0)))
+            .map(|&entry| match self.entries.get(entry) {
+                Some(Entry::CatchAll(_)) => slot(Rank::Wild(1), (entry, 0)),
+                _ => slot(Rank::Exact, (entry, 0)),
+            })
             .collect();
         if let Some(policy) = self.index.get(&cb.policy()) {
             let keyed = |key: &Key, rank| {
@@ -475,14 +494,6 @@ impl Registry {
             slots.extend(policy.wild.iter().map(|&(rank, at)| slot(rank, at)));
         }
         if slots.len() > 1 {
-            let is_type =
-                |slot: &Slot| matches!(self.entries.get(slot.entry), Some(Entry::Type { .. }));
-            let first = slots.iter().filter(|s| is_type(s)).map(|s| s.entry).min();
-            if let Some(first) = first {
-                for slot in slots.iter_mut().filter(|s| is_type(s)) {
-                    slot.place = first;
-                }
-            }
             slots.sort_unstable();
         }
         slots
@@ -502,7 +513,7 @@ impl Registry {
     ) -> Option<Step<'a>> {
         while let Some((&slot, rest)) = slots.split_first() {
             let step = match self.entries.get(slot.entry)? {
-                Entry::Raw(handler) => {
+                Entry::Raw(handler) | Entry::CatchAll(handler) => {
                     *slots = rest;
                     Some(Step::Raw(handler.as_ref()))
                 }

@@ -560,7 +560,8 @@ fn upcast_accessors() {
 #[test]
 fn discover_finds_derived_upcasts() {
     block_on(async {
-        let ctx = Setup::discover(Setup::new()).build();
+        // In a child, whose values come before the discovered providers.
+        let ctx = Setup::discover(Setup::new()).build().child();
         ctx.store(Deleted("found"));
         let event = ctx.resolve::<dyn Event>().await.unwrap().unwrap();
         assert_eq!(event.name(), "deleted found");

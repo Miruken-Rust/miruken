@@ -91,9 +91,8 @@ impl ExactLast {
     }
 }
 
-/// The types come together, where the first matching one was registered, most specific
-/// binding first; a type's methods go together, where its first binding stands. Instances
-/// and raw handlers keep their place.
+/// Instances and raw handlers come first, in registration order. Then the types, most
+/// specific binding first; a type's methods go together, where its first binding stands.
 #[test]
 fn index_orders_types_by_specificity() {
     block_on(async {
@@ -107,15 +106,14 @@ fn index_orders_types_by_specificity() {
         ctx.command_all(&trace).await.unwrap();
         assert_eq!(
             trace.take(),
-            ["exact-first", "exact-after-any", "any", "raw", "exact-last"]
+            ["raw", "exact-last", "exact-first", "exact-after-any", "any"]
         );
         ctx.command(&trace).await.unwrap();
-        assert_eq!(trace.take(), ["exact-first"]);
+        assert_eq!(trace.take(), ["raw"]);
 
-        // A raw handler keeps its place when it comes first.
         let ctx = Setup::new()
-            .raw(RawTrace)
             .handler::<AnyThenExact>()
+            .raw(RawTrace)
             .handler::<ExactFirst>()
             .build();
         ctx.command_all(&trace).await.unwrap();

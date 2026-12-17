@@ -94,9 +94,22 @@ fn reports_field_nested_and_list_errors() {
 
 #[test]
 fn runs_alongside_validates_methods() {
+    // After them, so its failure doesn't stop them, whether they are a type's or an
+    // instance's.
+    for setup in [
+        Setup::new().handler::<OrderRules>(),
+        Setup::new().instance(OrderRules),
+    ] {
+        let ctx = setup.install(validates::garde::register::<Order>()).build();
+        let outcome = block_on(ctx.validate(&order("test", "", &[]))).unwrap();
+        assert_eq!(outcome.fields(), ["address", "name"]);
+    }
     let ctx = Setup::new()
-        .handler::<OrderRules>()
-        .install(validates::garde::register::<Order>())
+        .install(|setup: Setup| {
+            setup
+                .install(validates::garde::register::<Order>())
+                .handler::<OrderRules>()
+        })
         .build();
     let outcome = block_on(ctx.validate(&order("test", "", &[]))).unwrap();
     assert_eq!(outcome.fields(), ["address", "name"]);
@@ -111,7 +124,7 @@ fn runs_alongside_validates_methods() {
 #[test]
 fn failure_stops_later_validators() {
     let ctx = Setup::new()
-        // `raw`, not `install`: features are installed after the setup's own handlers.
+        // `raw`, not `install`: raw handlers come before types.
         .raw(validates::garde::register::<Order>())
         .handler::<OrderRules>()
         .build();

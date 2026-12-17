@@ -13,9 +13,9 @@ use std::sync::{Arc, Mutex};
 
 use common::*;
 use miruken::{
-    block_on, handler, Callback, Composer, Error, Filter, FilterSpec, HandleContext, HandleResult,
-    Handler, HandlerInstance, HandlerList, Instance, Interceptor, Next, Outcome, Proceed,
-    Semantics, Setup,
+    block_on, handler, Callback, Composer, Context, Error, Filter, FilterSpec, HandleContext,
+    HandleResult, Handler, HandlerInstance, HandlerList, Instance, Interceptor, Next, Outcome,
+    Proceed, Semantics, Setup,
 };
 
 // ---------------------------------------------------------------------------------------
@@ -802,13 +802,70 @@ fn context_handlers_can_be_inserted_and_removed() {
     ctx.insert_handler(0, Named("first"));
     let who: &str = block_on(child.request(&foo)).unwrap();
     assert_eq!(who, "first");
-    assert_eq!(ctx.handlers().len(), 2);
+    // The registered handlers are in the list too.
+    assert_eq!(ctx.handlers().len(), 3);
     assert!(ctx.remove_handler::<Named>());
     // Removing them from the parent hides them from the child too.
     let who: &str = block_on(child.request(&foo)).unwrap();
     assert_eq!(who, "registered");
     // The context's list is shared.
-    ctx.handlers().append(Named("via list"));
+    ctx.handlers().insert(0, Named("via list"));
     let who: &str = block_on(child.request(&foo)).unwrap();
     assert_eq!(who, "via list");
+}
+
+/// The registered handlers are the first of a root context's list (Go's `context.New`), so
+/// indexes count them.
+#[test]
+fn handlers_are_inserted_around_the_registered_ones() {
+    let ctx = Setup::new().handler::<Registered>().build();
+    let all = |ctx: &Context| -> Vec<&'static str> {
+        block_on(ctx.request_all(&Foo::default())).unwrap()
+    };
+    let registry_at = || {
+        let handlers = ctx.handlers().handlers();
+        handlers.iter().position(HandlerInstance::is_registry)
+    };
+    assert_eq!(registry_at(), Some(0));
+    ctx.add_handler(Named("added"));
+    ctx.insert_handler(1, Named("second"));
+    assert_eq!(all(&ctx), ["registered", "second", "added"]);
+    ctx.insert_handler(0, Named("first"));
+    assert_eq!(registry_at(), Some(1));
+    assert_eq!(all(&ctx), ["first", "registered", "second", "added"]);
+    ctx.insert_handler(1, Named("before"));
+    ctx.insert_handler(99, Named("last"));
+    let order = ["first", "before", "registered", "second", "added", "last"];
+    assert_eq!(all(&ctx), order);
+    assert_eq!(all(&ctx.child()), order);
+
+    // A child's list has no entry for them.
+    let child = ctx.child();
+    assert!(child.handlers().is_empty());
+    child.add_handler(Named("child"));
+    child.insert_handler(0, Named("child first"));
+    assert_eq!(all(&child)[..3], ["child first", "child", "first"]);
+}
+
+#[test]
+fn the_registered_handlers_stay_in_the_list() {
+    let ctx = Setup::new().handler::<Registered>().build();
+    let all = |ctx: &Context| -> Vec<&'static str> {
+        block_on(ctx.request_all(&Foo::default())).unwrap()
+    };
+    ctx.insert_handler(0, Named("first"));
+    ctx.handlers().reset([HandlerInstance::new(Named("reset"))]);
+    assert_eq!(all(&ctx), ["registered", "reset"]);
+    // `reset` can place them.
+    let mut handlers = ctx.handlers().handlers();
+    handlers.reverse();
+    ctx.handlers().reset(handlers.clone());
+    assert_eq!(all(&ctx), ["reset", "registered"]);
+    // They answer nothing from another list.
+    let child = ctx.child();
+    child.handlers().reset(handlers);
+    assert_eq!(all(&child), ["reset", "reset", "registered"]);
+    ctx.handlers().clear();
+    assert_eq!(ctx.handlers().len(), 1);
+    assert_eq!(all(&ctx), ["registered"]);
 }

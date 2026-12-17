@@ -104,13 +104,22 @@ pub(crate) struct FrameOwner {
 }
 
 /// Where [`Composer::handle_context`] offers a callback, in order.
-enum Place {
+enum Place<'a> {
     /// The batchers that are also handlers.
-    Batch,
-    /// The contexts on the axis: their stored values and added handlers.
-    Contexts,
+    Batch(Vec<HandlerInstance>),
+    /// The values stored in a context.
+    Stored(&'a Scope),
+    /// Handlers added to a context.
+    Added(&'a Scope, Vec<HandlerInstance>),
     /// The registered handlers.
     Registry,
+}
+
+impl Place<'_> {
+    /// Whether an answer from here may have to be awaited.
+    fn waits(&self) -> bool {
+        !matches!(self, Place::Stored(_))
+    }
 }
 
 struct Frame {
@@ -317,108 +326,103 @@ impl Composer {
             Some(batch) if !provides => batch.handlers(),
             _ => Vec::new(),
         };
-        let places = [
-            (!batch.is_empty()).then_some(Place::Batch),
-            Some(Place::Contexts),
-            Some(Place::Registry),
-        ];
-        let mut places = places.into_iter().flatten();
-        let batch = batch.as_slice();
-        // Stored values don't wait. Without added handlers, only the registry might.
-        let forks = greedy
-            && (!batch.is_empty()
-                || axis != TraversingAxis::SelfOrAncestor
-                || self.scope.has_handlers());
+        let scopes = match self.axis_scopes(axis) {
+            Ok(scopes) => scopes,
+            Err(e) => return result.or(HandleResult::NOT_HANDLED.with_error(e)),
+        };
+        if batch.is_empty() && scopes.is_none() && !self.scope.lineage().any(|s| s.has_own(stored))
+        {
+            return result.or(self.handler.dyn_handle(cb, greedy, self).await);
+        }
+        let places = self.places(batch, scopes.as_deref(), stored);
+        let forks = greedy && places.iter().filter(|place| place.waits()).count() > 1;
+        let mut places = places.into_iter();
         result.or(offer_each!(
             cb,
             greedy: greedy,
             forks: forks,
             next: |_| places.next(),
             offer: |place, cb| match place {
-                Place::Batch => self.dispatch_instances(batch, cb, greedy).await,
-                Place::Contexts => self.handle_contexts(cb, greedy, axis, stored).await,
+                Place::Batch(batch) => self.dispatch_instances(&batch, cb, greedy).await,
+                Place::Stored(scope) => {
+                    let own = scope.provide_own(cb, greedy, &self.upcasts);
+                    self.checked(own, cb, scope)
+                }
+                Place::Added(scope, added) => {
+                    let own = self.dispatch_instances(&added, cb, greedy).await;
+                    self.checked(own, cb, scope)
+                }
                 Place::Registry => self.handler.dyn_handle(cb, greedy, self).await,
             },
         ))
     }
 
-    /// Values stored in (if `stored`) and handlers added to the contexts on `axis` (Go's
-    /// `Context.HandleAxis`). The default, self or ancestors, offers every stored value
-    /// before any added handler.
-    async fn handle_contexts(
-        &self,
-        cb: &mut Callback<'_>,
-        greedy: bool,
-        axis: TraversingAxis,
+    /// Where to offer a callback, in order: `batch`, then the contexts, each with its stored
+    /// values (if `stored`) before its added handlers.
+    ///
+    /// By default (`scopes` is `None`) the contexts are this one and its ancestors, nearest
+    /// first. The registered handlers are the first of the root's own, except for handlers
+    /// inserted before them (Go's `context.New`). With the `scopes` of another axis, the
+    /// registered handlers come once, after all of them.
+    fn places<'a>(
+        &'a self,
+        batch: Vec<HandlerInstance>,
+        scopes: Option<&'a [Arc<Scope>]>,
         stored: bool,
-    ) -> HandleResult {
-        let provides = cb.policy().is::<Provides>();
-        let scopes = match self.axis_scopes(axis) {
-            Ok(scopes) => scopes,
-            Err(e) => return HandleResult::NOT_HANDLED.with_error(e),
-        };
-        // Under a `rooted` holder, where a value comes from matters: only the root's
-        // own values may go into it.
-        let rooted_holder =
-            provides && matches!(self.captive_holder(), Some((_, Lifestyle::Rooted)));
-        let result = match scopes {
-            None if rooted_holder => self.handle_ancestors_checked(cb, greedy, stored).await,
-            None => self.handle_ancestors(cb, greedy, stored).await,
-            Some(scopes) => {
-                let forks = greedy && scopes.len() > 1;
-                let mut scopes = scopes.iter();
-                offer_each!(
-                    cb,
-                    greedy: greedy,
-                    forks: forks,
-                    next: |_| scopes.next(),
-                    offer: |scope, cb| {
-                        let own = self.handle_scope(scope, cb, greedy, stored).await;
-                        self.checked(own, rooted_holder, cb, scope)
-                    },
-                )
+    ) -> Vec<Place<'a>> {
+        let mut places = Vec::new();
+        let added = |places: &mut Vec<Place<'a>>, scope, handlers: Vec<HandlerInstance>| {
+            if !handlers.is_empty() {
+                places.push(Place::Added(scope, handlers));
             }
         };
-        if !rooted_holder {
-            if let Some(captive) = result
-                .is_handled()
-                .then(|| self.captive(cb, provides))
-                .flatten()
-            {
-                return captive;
-            }
+        if !batch.is_empty() {
+            places.push(Place::Batch(batch));
         }
-        result
+        if let Some(scopes) = scopes {
+            for scope in scopes {
+                if stored {
+                    places.push(Place::Stored(scope));
+                }
+                let (before, after) = scope.added().around_registry();
+                added(&mut places, scope, before);
+                added(&mut places, scope, after);
+            }
+            places.push(Place::Registry);
+            return places;
+        }
+        for scope in self.scope.lineage() {
+            let (before, after) = scope.added().around_registry();
+            if scope.is_root() {
+                added(&mut places, scope, before);
+                places.push(Place::Registry);
+                if stored {
+                    places.push(Place::Stored(scope));
+                }
+            } else {
+                if stored {
+                    places.push(Place::Stored(scope));
+                }
+                added(&mut places, scope, before);
+            }
+            added(&mut places, scope, after);
+        }
+        places
     }
 
-    /// `result`, or, under a `rooted` holder, `Error::Captive` if `scope` answered and
-    /// isn't the root.
-    fn checked(
-        &self,
-        result: HandleResult,
-        rooted_holder: bool,
-        cb: &Callback<'_>,
-        scope: &Scope,
-    ) -> HandleResult {
-        if rooted_holder && result.is_handled() {
+    /// `result`, what `scope` answered, or `Error::Captive` if it provided a value that can't
+    /// go into the `single` or `rooted` instance being resolved. Nothing else is tried then.
+    fn checked(&self, result: HandleResult, cb: &Callback<'_>, scope: &Scope) -> HandleResult {
+        if result.is_handled() && cb.policy().is::<Provides>() {
             if let Some(captive) = self.captive_in(cb, Some(scope)) {
-                return captive;
+                return captive.or(HandleResult::NOT_HANDLED_AND_STOP);
             }
         }
         result
-    }
-
-    /// `Error::Captive` for a provided value that came from a context.
-    fn captive(&self, cb: &Callback<'_>, provides: bool) -> Option<HandleResult> {
-        if provides {
-            self.captive_stored(cb)
-        } else {
-            None
-        }
     }
 
     /// The scopes on `axis`, in order; `None` for the default axis (self or
-    /// ancestors), which keeps its own order.
+    /// ancestors), on which the registered handlers have a place of their own.
     fn axis_scopes(&self, axis: TraversingAxis) -> Result<Option<Vec<Arc<Scope>>>, Error> {
         if axis == TraversingAxis::SelfOrAncestor {
             return Ok(None);
@@ -429,94 +433,6 @@ impl Composer {
             ControlFlow::Continue(())
         })?;
         Ok(Some(scopes))
-    }
-
-    /// Values stored in this context and its ancestors, then the handlers added to
-    /// them, nearest first.
-    async fn handle_ancestors(
-        &self,
-        cb: &mut Callback<'_>,
-        greedy: bool,
-        stored: bool,
-    ) -> HandleResult {
-        let mut result = HandleResult::NOT_HANDLED;
-        if stored {
-            result = self.scope.provide_stored(cb, greedy, &self.upcasts);
-            if result.is_handled() && !greedy {
-                return result;
-            }
-        }
-        // Handlers added to this context or an ancestor (Go's `context.AddHandlers`).
-        let added = self.scope.handlers();
-        if !added.is_empty() {
-            result = result.or(self.dispatch_instances(&added, cb, greedy).await);
-        }
-        result
-    }
-
-    /// Like [`handle_ancestors`](Self::handle_ancestors) under a `rooted` holder: a
-    /// value from any context but the root is captive.
-    async fn handle_ancestors_checked(
-        &self,
-        cb: &mut Callback<'_>,
-        greedy: bool,
-        stored: bool,
-    ) -> HandleResult {
-        let chain = self.scope.chain();
-        let mut result = HandleResult::NOT_HANDLED;
-        if stored {
-            for scope in &chain {
-                if result.is_handled() && !greedy {
-                    return result;
-                }
-                let own = scope.provide_own(cb, greedy, &self.upcasts);
-                if own.is_handled() {
-                    if let Some(captive) = self.captive_in(cb, Some(scope)) {
-                        return captive;
-                    }
-                }
-                result = result.or(own);
-            }
-            if result.is_handled() && !greedy {
-                return result;
-            }
-        }
-        let mut added = chain
-            .iter()
-            .map(|scope| (scope, scope.own_handlers()))
-            .filter(|(_, added)| !added.is_empty());
-        result.or(offer_each!(
-            cb,
-            greedy: greedy,
-            forks: greedy,
-            next: |_| added.next(),
-            offer: |(scope, added), cb| {
-                let own = self.dispatch_instances(&added, cb, greedy).await;
-                self.checked(own, true, cb, scope)
-            },
-        ))
-    }
-
-    /// Values stored in `scope` alone, then the handlers added to it.
-    async fn handle_scope(
-        &self,
-        scope: &Scope,
-        cb: &mut Callback<'_>,
-        greedy: bool,
-        stored: bool,
-    ) -> HandleResult {
-        let mut result = HandleResult::NOT_HANDLED;
-        if stored {
-            result = scope.provide_own(cb, greedy, &self.upcasts);
-            if result.is_handled() && !greedy {
-                return result;
-            }
-        }
-        let added = scope.own_handlers();
-        if !added.is_empty() {
-            result = result.or(self.dispatch_instances(&added, cb, greedy).await);
-        }
-        result
     }
 
     /// Offers `cb` to handler instances in order, like the registry does.

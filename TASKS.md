@@ -196,7 +196,7 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] M11 | Translated validation messages | — |
 | [x] M12 | Reconcile the feature map again | M1 to M11 |
 | [x] M13 | The most specific binding answers first | — |
-| [ ] M14 | Instances before types, and the root's own order | M13 |
+| [x] M14 | Instances before types, and the root's own order | M13 |
 | [ ] M15 | Json from Go: `null`, nil payloads and html escaping | — |
 | [ ] M16 | Typed elements of a `[]any` message | — |
 | [ ] M17 | Call a function with resolved arguments | — |

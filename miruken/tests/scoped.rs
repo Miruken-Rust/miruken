@@ -787,6 +787,37 @@ fn rooted_takes_values_stored_in_the_root_only() {
     })
 }
 
+/// A `single` that needs a value stored in the root can't have it, unless something
+/// registered provides it: that comes first.
+#[test]
+fn singles_take_registered_providers_before_values_of_the_root() {
+    block_on(async {
+        let root = Setup::new().handler::<TenantCaptive>().build();
+        root.store(Tenant("stored"));
+        let err = root.require::<TenantCaptive>().await.map(|_| ());
+        assert!(matches!(err, Err(Error::Captive { stored: true, .. })));
+
+        let setup = || {
+            Setup::new()
+                .handler::<TenantCaptive>()
+                .instance(TenantProvider("registered"))
+        };
+        let root = setup().build();
+        root.store(Tenant("stored"));
+        root.add_handler(TenantProvider("added"));
+        assert!(root.require::<TenantCaptive>().await.is_ok());
+
+        // The nearest value is the captive one, and the only one reported.
+        let root = setup().build();
+        root.store(Tenant("root"));
+        let child = root.child();
+        child.store(Tenant("child"));
+        child.add_handler(TenantProvider("child"));
+        let err = child.require::<TenantCaptive>().await.map(|_| ());
+        assert!(matches!(err, Err(Error::Captive { stored: true, .. })));
+    })
+}
+
 #[test]
 fn rooted_takes_values_from_handlers_added_to_the_root_only() {
     block_on(async {

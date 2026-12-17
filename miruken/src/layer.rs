@@ -39,7 +39,12 @@ enum HandlerKind {
         type_name: &'static str,
         handler: Arc<dyn DynHandler>,
     },
+    /// Where the registered handlers come among those of a root context.
+    Registry,
 }
+
+/// The type of [`HandlerKind::Registry`].
+struct Registered;
 
 /// A handler instance for a [`HandlerList`] or
 /// [`Composer::with_handlers`]: a `#[handler]` value with its bindings, or a
@@ -70,6 +75,18 @@ impl HandlerInstance {
         })
     }
 
+    /// The place of the handlers registered with the [`Setup`](crate::Setup) in the
+    /// [list](crate::Context::handlers) of a root context. Anywhere else it answers nothing.
+    fn registry() -> Self {
+        HandlerInstance(HandlerKind::Registry)
+    }
+
+    /// Whether this stands for the handlers registered with the [`Setup`](crate::Setup),
+    /// in the [list](crate::Context::handlers) of a root context.
+    pub fn is_registry(&self) -> bool {
+        matches!(self.0, HandlerKind::Registry)
+    }
+
     pub(crate) fn from_parts(descriptor: Arc<HandlerDescriptor>, instance: Instance) -> Self {
         HandlerInstance(HandlerKind::Described {
             descriptor,
@@ -83,6 +100,7 @@ impl HandlerInstance {
             // Not `descriptor.type_id()`: that is `Any::type_id` of the `Arc`.
             HandlerKind::Described { descriptor, .. } => HandlerDescriptor::type_id(descriptor),
             HandlerKind::Raw { type_id, .. } => *type_id,
+            HandlerKind::Registry => TypeId::of::<Registered>(),
         }
     }
 
@@ -91,6 +109,7 @@ impl HandlerInstance {
         match &self.0 {
             HandlerKind::Described { descriptor, .. } => descriptor.type_name(),
             HandlerKind::Raw { type_name, .. } => type_name,
+            HandlerKind::Registry => type_name::<Registered>(),
         }
     }
 
@@ -105,7 +124,7 @@ impl HandlerInstance {
             HandlerKind::Described { instance, .. } => instance
                 .get::<T>()
                 .is_some_and(|held| Arc::ptr_eq(&held, handler)),
-            HandlerKind::Raw { .. } => false,
+            HandlerKind::Raw { .. } | HandlerKind::Registry => false,
         }
     }
 
@@ -128,6 +147,8 @@ impl HandlerInstance {
                 r.await
             }
             HandlerKind::Raw { handler, .. } => handler.dyn_handle(cb, greedy, composer).await,
+            // `Composer::handle_context` offers it the callback itself.
+            HandlerKind::Registry => HandleResult::NOT_HANDLED,
         }
     }
 }
@@ -181,6 +202,28 @@ impl HandlerList {
         Self::default()
     }
 
+    /// The list of a root context: the registered handlers are its first entry, as in Go.
+    pub(crate) fn of_root() -> Self {
+        let list = Self::new();
+        list.append(HandlerInstance::registry());
+        list
+    }
+
+    /// The handlers before the registered ones, and those after them. Without the
+    /// registered ones, all come before.
+    pub(crate) fn around_registry(&self) -> (Vec<HandlerInstance>, Vec<HandlerInstance>) {
+        let items = lock(&self.items);
+        match items.iter().position(HandlerInstance::is_registry) {
+            Some(at) => (items[..at].to_vec(), items[at + 1..].to_vec()),
+            None => (items.clone(), Vec::new()),
+        }
+    }
+
+    /// Whether the list holds anything but the registered handlers.
+    pub(crate) fn has_added(&self) -> bool {
+        lock(&self.items).iter().any(|h| !h.is_registry())
+    }
+
     /// Adds `handler` at the end (Go's `AppendHandlers`).
     pub fn append(&self, handler: impl Into<HandlerInstance>) -> &Self {
         lock(&self.items).push(handler.into());
@@ -220,15 +263,27 @@ impl HandlerList {
         !removed.is_empty()
     }
 
-    /// Replaces the handlers with `handlers` (Go's `ResetHandlers`).
+    /// Replaces the handlers with `handlers` (Go's `ResetHandlers`). In the list of a root
+    /// context the [registered handlers](HandlerInstance::is_registry) stay, unlike in Go:
+    /// first, unless `handlers` places them.
     pub fn reset(&self, handlers: impl IntoIterator<Item = HandlerInstance>) -> &Self {
-        let handlers: Vec<HandlerInstance> = handlers.into_iter().collect();
-        let old = std::mem::replace(&mut *lock(&self.items), handlers);
+        let mut handlers: Vec<HandlerInstance> = handlers.into_iter().collect();
+        let old = {
+            let mut items = lock(&self.items);
+            if items.iter().any(HandlerInstance::is_registry)
+                && !handlers.iter().any(HandlerInstance::is_registry)
+            {
+                handlers.insert(0, HandlerInstance::registry());
+            }
+            std::mem::replace(&mut *items, handlers)
+        };
+        // Dropped outside the lock: a handler's Drop may use the list.
         drop(old);
         self
     }
 
-    /// Removes every handler.
+    /// Removes every handler, except the registered ones of a root context (see
+    /// [`reset`](Self::reset)).
     pub fn clear(&self) -> &Self {
         self.reset([])
     }

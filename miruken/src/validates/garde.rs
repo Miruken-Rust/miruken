@@ -131,14 +131,15 @@ where
     }
 }
 
-/// Registers the adapter for `T`.
+/// Registers the adapter for `T`. It runs after the `#[validates]` methods, whatever the
+/// order they were registered in (Go's takes `any`).
 impl<T> Feature for GardeAdapter<T>
 where
     T: Validate + Any + Send + Sync,
     T::Context: Default,
 {
     fn install(self, setup: Setup) -> Setup {
-        setup.raw(self)
+        setup.catch_all(self)
     }
 }
 

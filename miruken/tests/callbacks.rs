@@ -330,8 +330,8 @@ impl Instanced {
     }
 }
 
-/// Layers, then contexts (nearest first), then registered handlers: raw, inferred and
-/// instances. Each kind answers in its place.
+/// Layers, then contexts (nearest first), then at the root the registered handlers
+/// (instances and raw handlers before types) and those added to it.
 #[test]
 fn greedy_results_keep_the_dispatch_order() {
     block_on(async {
@@ -348,7 +348,7 @@ fn greedy_results_keep_the_dispatch_order() {
         let composer = child.with_handler(Instanced(1));
 
         let all: Vec<i32> = composer.request_all(&Collect).await.unwrap();
-        assert_eq!(all, [1, 2, 3, 10, 20, 21, 30, 40]);
+        assert_eq!(all, [1, 2, 10, 30, 40, 20, 21, 3]);
         // The last one didn't find the results of those before it.
         assert_eq!(*seen.lock().unwrap(), [0, 0]);
     })

@@ -157,10 +157,11 @@ impl<T: Validate + Any + Send + Sync> Handler for ValidatorAdapter<T> {
     }
 }
 
-/// Registers the adapter for `T`.
+/// Registers the adapter for `T`. It runs after the `#[validates]` methods, whatever the
+/// order they were registered in (Go's takes `any`).
 impl<T: Validate + Any + Send + Sync> Feature for ValidatorAdapter<T> {
     fn install(self, setup: Setup) -> Setup {
-        setup.raw(self)
+        setup.catch_all(self)
     }
 }
 

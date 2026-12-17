@@ -371,7 +371,7 @@ impl Scope {
         Arc::new(Scope {
             parent: None,
             values: Mutex::new(Vec::new()),
-            handlers: HandlerList::new(),
+            handlers: HandlerList::of_root(),
             cache: Mutex::new(HashMap::new()),
             children: Mutex::new(Vec::new()),
             state: AtomicU8::new(ContextState::ACTIVE),
@@ -426,12 +426,8 @@ impl Scope {
     }
 
     /// This scope and its ancestors, nearest first.
-    pub(crate) fn chain(self: &Arc<Self>) -> Vec<Arc<Scope>> {
-        let mut chain = vec![self.clone()];
-        while let Some(parent) = chain.last().and_then(|s| s.parent.clone()) {
-            chain.push(parent);
-        }
-        chain
+    pub(crate) fn lineage(&self) -> impl Iterator<Item = &Scope> {
+        std::iter::successors(Some(self), |scope| scope.parent.as_deref())
     }
 
     /// Whether the scope is active (neither ending nor ended).
@@ -495,58 +491,19 @@ impl Scope {
         None
     }
 
-    /// Handlers added to this scope and its ancestors, nearest scope first (in the
-    /// order they were added within a scope).
-    pub(crate) fn handlers(&self) -> Vec<HandlerInstance> {
-        let mut all = Vec::new();
-        let mut scope = Some(self);
-        while let Some(s) = scope {
-            all.extend(s.handlers.handlers());
-            scope = s.parent.as_deref();
-        }
-        all
+    /// The handlers added to this scope.
+    pub(crate) fn added(&self) -> &HandlerList {
+        &self.handlers
     }
 
-    /// Whether a handler was added to this scope or an ancestor.
-    pub(crate) fn has_handlers(&self) -> bool {
-        let mut scope = Some(self);
-        while let Some(s) = scope {
-            if !s.handlers.is_empty() {
-                return true;
-            }
-            scope = s.parent.as_deref();
-        }
-        false
+    /// Whether handlers were added to this scope or, if `stored`, it holds values.
+    pub(crate) fn has_own(&self, stored: bool) -> bool {
+        (stored && !lock(&self.values).is_empty()) || self.handlers.has_added()
     }
 
-    /// Handlers added to this scope alone, in the order they were added.
-    pub(crate) fn own_handlers(&self) -> Vec<HandlerInstance> {
-        self.handlers.handlers()
-    }
-
-    /// Offers values stored in this scope and its ancestors (nearest first): those
-    /// stored under the callback's key, and those whose type declares an
-    /// [`Upcast`](crate::Upcast) to it (Go's implied resolution), upcast.
-    pub(crate) fn provide_stored(
-        &self,
-        cb: &mut Callback<'_>,
-        greedy: bool,
-        upcasts: &Upcasts,
-    ) -> HandleResult {
-        let mut result = HandleResult::NOT_HANDLED;
-        let mut scope = Some(self);
-        while let Some(s) = scope {
-            if result.is_handled() && !greedy {
-                break;
-            }
-            result = result.or(s.provide_own(cb, greedy, upcasts));
-            scope = s.parent.as_deref();
-        }
-        result
-    }
-
-    /// Like [`provide_stored`](Self::provide_stored) for the values stored in this
-    /// scope alone.
+    /// Offers the values stored in this scope: those stored under the callback's key, and
+    /// those whose type declares an [`Upcast`](crate::Upcast) to it (Go's implied
+    /// resolution), upcast.
     pub(crate) fn provide_own(
         &self,
         cb: &mut Callback<'_>,
@@ -769,6 +726,11 @@ impl Context {
 
     /// Makes `value` resolvable (as `T`) from this context and its descendants
     /// (Go's `context.Store`).
+    ///
+    /// On a child it comes before what the parent and the [`Setup`](crate::Setup) provide.
+    /// On a root context the registered providers come first, as in Go. To replace one
+    /// there, use [`Setup::with`](crate::Setup::with),
+    /// [`insert_handler(0, ..)`](Context::insert_handler) or a [`child`](Context::child).
     pub fn store<T: Send + Sync + 'static>(&self, value: T) {
         self.store_shared(Arc::new(value));
     }
@@ -781,8 +743,12 @@ impl Context {
 
     /// Adds a handler instance to this context (Go's `context.AddHandlers`). Its
     /// `#[handles]`, `#[provides]` and other bindings answer callbacks sent through
-    /// this context and its descendants, never its parent or siblings, ahead of the
-    /// registered handlers. It is released when the context ends.
+    /// this context and its descendants, never its parent or siblings. It is released when
+    /// the context ends.
+    ///
+    /// The handlers of the nearest context come first. The registered handlers are the
+    /// first of the root's, so they come after those added to a child and before those
+    /// added to the root; [`insert_handler`](Context::insert_handler) at `0` goes before them.
     ///
     /// A `single` that resolves a value from it fails with [`Error::Captive`], as for
     /// stored values.
@@ -798,8 +764,34 @@ impl Context {
             .append(HandlerInstance::shared(handler));
     }
 
-    /// Adds a handler at `index` among this context's added handlers, `0` being
-    /// the first tried (Go's `InsertHandlers`); an index past the end appends.
+    /// Adds a handler at `index` in this context's [`handlers`](Context::handlers), `0`
+    /// being the first tried (Go's `InsertHandlers`); an index past the end appends.
+    ///
+    /// The registered handlers are the first of a root context's list. There, `0` puts the
+    /// handler before them, which overrides them, and `1` right after them.
+    ///
+    /// ```
+    /// use miruken::{block_on, handles, Setup};
+    ///
+    /// struct Ping;
+    ///
+    /// #[handles]
+    /// fn registered(_: &Ping) -> &'static str {
+    ///     "registered"
+    /// }
+    ///
+    /// #[handles]
+    /// fn other(_: &Ping) -> &'static str {
+    ///     "other"
+    /// }
+    ///
+    /// let ctx = Setup::new().handler::<registered>().build();
+    /// ctx.add_handler(other {});
+    /// assert_eq!(block_on(ctx.request::<&str>(&Ping))?, "registered");
+    /// ctx.insert_handler(0, other {});
+    /// assert_eq!(block_on(ctx.request::<&str>(&Ping))?, "other");
+    /// # Ok::<(), miruken::Error>(())
+    /// ```
     pub fn insert_handler(&self, index: usize, handler: impl Into<HandlerInstance>) {
         self.composer.scope().handlers.insert(index, handler);
     }
@@ -812,7 +804,9 @@ impl Context {
 
     /// The handlers added to this context (not its ancestors), as a shared
     /// [`HandlerList`]: changing it changes the context (Go's `Context` embedding
-    /// `MutableHandlers`).
+    /// `MutableHandlers`). The list of a root context also has an entry for the registered
+    /// handlers ([`HandlerInstance::is_registry`]), the first unless others are inserted
+    /// before it. It can't be removed.
     pub fn handlers(&self) -> HandlerList {
         self.composer.scope().handlers.clone()
     }

@@ -67,7 +67,8 @@ fn provides_many_from_list() {
         assert_eq!(ctx.require::<Foo>().await.unwrap().count(), 1);
         let all = ctx.resolve_all::<Foo>().await.unwrap();
         let counts: Vec<_> = all.iter().map(|f| f.count()).collect();
-        assert_eq!(counts, [1, 2, 1]);
+        // The instance comes before the type: its `Foo`, provided twice, then the list's.
+        assert_eq!(counts, [2, 1, 2]);
     })
 }
 

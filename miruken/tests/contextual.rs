@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use common::Counted;
 use miruken::{
     block_on, handler, Context, Contextual, ContextualBase, ContextualObserver, Disposable, Error,
-    Implements, Setup,
+    HandlerInstance, Implements, Setup,
 };
 
 trait Counter: Send + Sync {
@@ -237,7 +237,9 @@ fn removes_contextual_from_context() {
     service.set_context(None);
     let services = block_on(root.resolve_all::<ScopedService>()).unwrap();
     assert!(services.is_empty());
-    assert!(root.handlers().is_empty());
+    // Only the registered handlers are left.
+    let handlers = root.handlers().handlers();
+    assert!(handlers.iter().all(HandlerInstance::is_registry));
 }
 
 #[test]

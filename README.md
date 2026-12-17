@@ -54,7 +54,7 @@ assert_eq!(reply, "Hello World");
 | Constraints: `Named`, `Metadata`, `Qualifier<Q>`, custom `Constraint`s on bindings and calls; contextual providers (`for_type`, `for_graph`); constraints on authorization | Done |
 | Variance (Go's assignability), declared once: `&dyn Trait` handlers receive declared messages, providers and stored or layered values answer for declared traits | Done |
 | Async (runtime-agnostic, `async fn` everywhere) | Done |
-| Lifestyles: transient, `single`, `scoped`, `rooted` and custom ones (`LifestyleProvider`); captive checks for `single` and `rooted` holders, `Lazy` included; child contexts, handlers added to a context; deterministic disposal (`Disposable`) and contextual objects (`Contextual`) | Done, except Go's order on the root context (M14) |
+| Lifestyles: transient, `single`, `scoped`, `rooted` and custom ones (`LifestyleProvider`); captive checks for `single` and `rooted` holders, `Lazy` included; child contexts, handlers added to a context; deterministic disposal (`Disposable`) and contextual objects (`Contextual`) | Done |
 | Graph traversal (Go's `Traversing`): 13 axes, pre-, post-, level- and reverse-level-order walks with early stop and cycle detection; contexts are traversing; dispatch along an axis (`ctx.axis(..)`, `handle_axis`) | Done |
 | Per-call builders (Go's `BuildUp`): `with`, `with_handler(s)`, mutable handler lists, call semantics (`broadcast`, `best_effort`, `notify`), requests without an answer (`request_optional`), options (`#[derive(Options)]`, `with_options`, `FromOptions`), per-call filters and interceptors | Done |
 | Open providers (`#[provides(any)]`) | Done |
@@ -349,7 +349,8 @@ that are handlers.
 **Which binding comes first.** As in Go, the binding closest to the callback's key is offered it first:
 the exact type, then a [declared](#variance-declared-assignability) trait, then `any` (`&dyn Any`,
 `#[provides(any)]`, a `maps` pair with an `Any` part, after one with an `Any` part fewer). Registration order
-decides only between equals. So a catch-all registered early, by a feature say, doesn't hide a specific
+decides only between equals. This orders the registered *types*; instances and raw handlers given to `Setup` come
+before all of them, in registration order (Go's `Handlers(..)` and `Specs(..)`). So a catch-all registered early, by a feature say, doesn't hide a specific
 handler of a call that isn't greedy, and a greedy call reaches them from the most specific to the least:
 
 ```rust
@@ -649,11 +650,24 @@ request.end();                                     // or drop it: releases scope
   `#[handler(rooted)]`, `#[provides(rooted)]` or `#[constructor(rooted)]`, or `Binding::rooted()` by hand.
 - **Handlers added to a context** (Go's `context.AddHandlers`): `ctx.add_handler(h)` or
   `ctx.add_shared_handler(arc)` adds a `#[handler]` instance whose bindings answer callbacks sent through
-  that context and its descendants, never its parent or siblings. They are tried after stashed and stored
-  values and before the registered handlers, nearest context first, with the global filters applied. They
+  that context and its descendants, never its parent or siblings, with the global filters applied. They
   are released when the context ends. `ctx.insert_handler(0, h)` puts one first, `ctx.remove_handler::<T>()`
   removes those of type `T` (child contexts stop seeing them too), and `ctx.handlers()` is the context's
   own `HandlerList`, shared, so changes through it apply to the context.
+- **Which context comes first.** A callback goes to the nearest context first: its stored values, then its
+  added handlers, then its parent's, and so on. What was registered with `Setup` belongs to the root, and comes
+  before the values stored in the root and the handlers added to it (as in Go):
+
+  | Sent through | Order |
+  |---|---|
+  | a child | the child's values and handlers, the registered handlers, the root's values and handlers |
+  | the root | the registered handlers, the root's values and handlers |
+
+  So a value stored in a child replaces a registered provider, and one stored in the root doesn't. To override what
+  is registered, use a child, `Setup::with(v)`, a per-call layer (`ctx.with(v)`, `with_handler(h)`), or
+  `root.insert_handler(0, h)`. The root's `handlers()` has an entry for the registered handlers
+  (`HandlerInstance::is_registry`), which indexes count: `0` is before them and `1` right after. `reset` and `clear`
+  keep it.
 - **Captive dependencies are rejected.** A `single` that depends on a scoped or rooted instance, a stored
   value or a value from a handler added to a context, even indirectly through a transient, fails with
   `Error::Captive` naming both types. A `rooted` instance outlives every child, so it may not depend on a
@@ -808,7 +822,7 @@ ctx.with(TenantId(7))                                // a value for this call (G
 - **Handler lists.** A `HandlerList` (Go's `MutableHandlers`) is shared and mutable: `append`,
   `insert(index, h)`, `remove::<T>()`, `reset([..])`, `clear()`. `ctx.with_handler_list(list)` uses one as
   a layer, and changes show on the next call. A context's own added handlers are one too
-  (`ctx.handlers()`).
+  (`ctx.handlers()`); the root's has an entry for the registered ones (see Lifestyles and contexts).
 - **Semantics** (Go's `CallWith`). `broadcast()` makes every call greedy, `best_effort()` makes a call
   nothing handles succeed (other failures are kept; a `request` with no answer still fails with
   `Error::NoResponse`, since there is no value to return: see the next point), and `notify()` is both, which is what `publish`
@@ -1092,7 +1106,7 @@ Setup::new()
     .build();
 ```
 
-- `validate_me::<T>()` runs alongside `T`'s `#[validates]` methods. It has no group, so a validation that
+- `validate_me::<T>()` runs alongside `T`'s `#[validates]` methods, after them. It has no group, so a validation that
   asks for groups skips it. For rules that belong to a group, call `validate` from a `#[validates(group = "..")]`
   method, and check `it.in_group("..")`.
 - To cover every self-validating type with one validator, as Go's `OpenValidator` does, declare
@@ -1582,7 +1596,7 @@ client.publish(&routed).await?;                            // POST http://quotes
   and malformed json, and 422 for validation; anything no mapper answers is 500 (handler panics too).
   Return `None` for errors a mapper doesn't know so the next one is asked. Mappers of `&Error` are asked in
   registration order, and the application's handlers come before a feature's: to override a built-in code,
-  register a mapper on the `Setup` (or add it to the context). A mapper of `&dyn Any` is asked after the
+  register a mapper on the `Setup` (or `insert_handler(0, ..)` it in the context). A mapper of `&dyn Any` is asked after the
   `&Error` ones, the built-in one included.
 - **Client.** `HttpRouter` handles `Routed` messages whose scheme is `http` or `https`. A sent message is
   posted to `<route>/process`, a published one to `<route>/publish`; `HttpOptions` changes the paths and the
@@ -1889,7 +1903,8 @@ ctx.shutdown().await?;
 | `logs.Feature(logr.Logger)`: a `logr.Logger` provided per handler, named after its type, with `verbosity` | `logs::Feature` installs a filter that opens a `tracing` span per handled callback; `logs::Logger` is a dependency whose events have the handler's type name as target; `Verbosity` maps to `INFO`/`DEBUG`/`TRACE`, per binding with `#[meta(logs::Verbosity(n))]`. Failures are logged whatever the verbosity; no `WithName`/`WithValues` (use spans) | `tracing` has a global subscriber, so there is no root logger to pass; spans are its contextual loggers |
 | The most specific binding answers first: exact type, interface, `any` | the same, but two traits are equals, even when one extends the other; Go puts the sub-interface first | declared upcasts aren't transitive, so the port doesn't know one trait extends another |
 | A handler type answers for an interface through its constructor, after a provider of the interface itself | an `implements(dyn T)` binding is keyed `dyn T`, so it is an equal of a provider of `dyn T`: registration order decides | the binding exists so the type can answer for the trait |
-| Instances (`Handlers(..)`) come before types (`Specs(..)`), and on a root context what `setup` registered comes before stored values and added handlers | the types come together where the first matching one was registered, and instances keep their place around them; a context's values and handlers come before everything registered (task M14 ports Go's) | not on purpose |
+| Instances (`Handlers(..)`) come before types (`Specs(..)`), and on a root context what `setup` registered comes before stored values and added handlers | the same, but each context offers its stored values before its added handlers, where Go keeps both in one list, in the order they were added; a handler inserted at 0 comes after the values of a child | values are kept apart, by key |
+| `ResetHandlers` on a root context also drops what `setup` registered | `ctx.handlers().reset([..])` and `clear()` keep the registered handlers | clearing what was added shouldn't disable the application |
 | A handler that returns a nil answer has handled the request | `None` means not handled, so the next handler is tried | an `Option` says which is meant; return a type of your own for "no answer" |
 | Dependencies and effects that fail without waiting return at once, and leave those already started running | those already started finish first, then the first failure in order is returned | nothing is left running, or cancelled halfway |
 | `next.Abort()` ends in a `RejectedError` | `next.abort()` means not handled | |
@@ -1968,7 +1983,7 @@ ctx.shutdown().await?;
 | File | Covers |
 |---|---|
 | `tests/results.rs` (27) | port of Go's result test (every `Or`/`And` table, combined errors), the `then`/`otherwise` blocks; stopping dispatch: `HANDLED_AND_STOP` ends a greedy call, `NOT_HANDLED_AND_STOP` vetoes, through instances, filters, context handlers and batcher handlers; Go's "NotHandled With Error" and `SingletonErrorHandler` Error/Panic |
-| `tests/builders.rs` (36) | per-call layers: `with` (overrides a stored value without leaking, before providers, trait objects), `with_handler`/`with_handlers` (before registered handlers, most recent first, greedy, raw handlers), nested calls see the layers, captive values from layers and layer handlers, `Setup::with`, ended contexts; semantics (Go's `CallSemantics` Broadcast and BestEffort, not reaching nested calls, best-effort requests and failures, `request_optional` (an answer, none, failures, a wrong type, a handler whose own request goes unanswered or unhandled), `notify`, merging, `publish`); per-call filters (once per binding, Go's `Skip Pipeline` Implicit/Explicit/Override, skipping per-call filters); interceptors (Go's `Intercept` Default and Reentrant, short-circuit, one added by a handler); `HandlerList` (append, insert, remove, reset, clear) and context handler insert/remove seen by children |
+| `tests/builders.rs` (38) | per-call layers: `with` (overrides a stored value without leaking, before providers, trait objects), `with_handler`/`with_handlers` (before registered handlers, most recent first, greedy, raw handlers), nested calls see the layers, captive values from layers and layer handlers, `Setup::with`, ended contexts; semantics (Go's `CallSemantics` Broadcast and BestEffort, not reaching nested calls, best-effort requests and failures, `request_optional` (an answer, none, failures, a wrong type, a handler whose own request goes unanswered or unhandled), `notify`, merging, `publish`); per-call filters (once per binding, Go's `Skip Pipeline` Implicit/Explicit/Override, skipping per-call filters); interceptors (Go's `Intercept` Default and Reentrant, short-circuit, one added by a handler); `HandlerList` (append, insert, remove, reset, clear) and context handler insert/remove seen by children; inserting around the registered handlers (M14), which `reset` and `clear` keep |
 | `tests/options.rs` (13) | port of Go's options test (Inline, Creates, MergesInline, MergesCreate, Combines, AppendsSlice, NoMatch, FromOptions); per-call `FromOptions`, optional `FromOptions`, per-call before root options, `nested`/`skip` fields, tuple structs |
 | `tests/handles.rs` (22) | commands, requests, `HandleResult`/`Option`/`Result`, greedy, `&dyn Any`, DI (required/optional/many/strict/keyed), custom resolver with metadata, composer injection, raw handlers; the rest of Go's handles test: several methods with a failing one, everything by type or from the callback, dependencies from the call (slice, optional, strict and optional strict), any response type, instance and inferred answers, an optional request without a handler (Go's Execute/BestEffort), functions, async handlers and dependencies |
 | `tests/constraints.rs` (17) | port of Go's constraint test (No Constraints Resolve/ResolveAll/Context, Named Resolve/ResolveAll/Inject, Metadata Resolve/ResolveAll/Inject, Qualifier); metadata must match every pair, qualifiers by type, constraints not reaching nested calls, stored and `with` values ignoring constrained calls, layered constraints combining; custom, required and implied constraints on commands; callback and binding constraint accessors |
@@ -1980,9 +1995,9 @@ ctx.shutdown().await?;
 | `tests/metadata.rs` (5) | binding metadata: `#[meta]` on a method and on the handler (every binding, constructor included), the method's first, a filter and a handler method reading it |
 | `tests/filters.rs` (19) | port of Go's filter test: order, a handler that filters itself, abort (falling through to the next binding), `skip_filters` + `required`, `order = N`, unresolvable filters, handler and global filters, merged `FilterOptions`, compound filters; `pipe_with` (later filters, dependencies and effects see the composer, earlier ones don't), `fail`, the stages of the built-in filters; `FilterSet`: add, remove and clear between and during calls, `required` and `skip_filters`, not for `Provides`, duplicates, a `single` handler with a tuple field; a `single` handler behind a filter |
 | `tests/async.rs` (7) | async methods everywhere, `Send` futures, async filters, `Lazy`, `single` across 8 threads, cancelled construction |
-| `tests/scoped.rs` (21) | per-context instances, stored values, per-request data, captive dependencies, `end()`/drop, `Context` injection, the `rooted` lifestyle (by hand and with the macro, release with the root, captive), handlers added to a context (visibility, providers, nearest first, captive, release); captives of a `rooted` holder (scoped directly and through a transient, from a child and the root; stored values, context handlers and per-call values, the root's allowed; along an axis; rooted and single dependencies allowed) and of `Lazy` (held by a `single` or `rooted`, scoped and stored, a transient's unaffected) |
+| `tests/scoped.rs` (22) | per-context instances, stored values, per-request data, captive dependencies, `end()`/drop, `Context` injection, the `rooted` lifestyle (by hand and with the macro, release with the root, captive), handlers added to a context (visibility, providers, nearest first, captive, release); captives of a `rooted` holder (scoped directly and through a transient, from a child and the root; stored values, context handlers and per-call values, the root's allowed; along an axis; rooted and single dependencies allowed) and of `Lazy` (held by a `single` or `rooted`, scoped and stored, a transient's unaffected); a `single` taking a registered provider before the root's value |
 | `tests/lifestyle.rs` (10) | custom lifestyles: per thread on a handler, a constructor and a free function, across threads and child contexts; per key on a method and an open provider, seeing the binding and key; not creating (unhandled), a failed creation not reused, not captive, `Lifestyle::Custom` on the binding; `Error::ScopeInactive` for scoped and rooted instances (cached too) from ending contexts, other callbacks still handled, an ended context's `ContextEnded` |
-| `tests/context.rs` (30) | port of Go's context test (InitiallyActive, GetSelf through injection, RootNoParent, GetRootContext, GetParentContext, NoChildrenByDefault, ChildrenAvailable, Handlers, End, EndChild, EndWhenDisposed, Unwind, UnwindRoot, Store, Observe: StateEnding, StateEnded, ChildContextEnding, ChildContextEnded); dropped and ended children leave the list, the first end reason is kept, custom reasons, a child of an ended context, release after the children end, an unwound context stays usable; observer event order across three levels, unsubscribing by drop, observing an ending or ended context, ending from an observer, observers released (breaking a cycle) and callbacks handled while ending |
+| `tests/context.rs` (35) | port of Go's context test (InitiallyActive, GetSelf through injection, RootNoParent, GetRootContext, GetParentContext, NoChildrenByDefault, ChildrenAvailable, Handlers, End, EndChild, EndWhenDisposed, Unwind, UnwindRoot, Store, Observe: StateEnding, StateEnded, ChildContextEnding, ChildContextEnded); dropped and ended children leave the list, the first end reason is kept, custom reasons, a child of an ended context, release after the children end, an unwound context stays usable; observer event order across three levels, unsubscribing by drop, observing an ending or ended context, ending from an observer, observers released (breaking a cycle) and callbacks handled while ending; dispatch order (M14): instances before types, registered handlers first of the root's, after a child's, stored values on the root and a child, another axis |
 | `tests/contextual.rs` (22) | port of Go's `TestContextual` (ContextInitiallyEmpty, SetContext, AddsContextualToContext, RemovesContextualFromContext; Observes: SetContext, ClearContext, ReplaceContext; Resolve: ContextAssigned, SameContextualWithoutQualifier, ChildContextAssigned, DisposedWhenContextEnds, UnmanagedWhenContextNil, RootContextAssigned, FailIfContextChangedNonNil; Infer: Handles Invariant/Contravariant, Build Invariant/Covariant, RejectScopedDependencyInSingleton); an unsubscribed observer, `dyn Contextual` resolution, `end_context` |
 | `tests/dispose.rs` (11) | disposal in reverse creation order, once; a child's instances on its end, descendants first on the parent's; rooted with the root; transients not disposed; disposal on drop; `dyn Disposable` resolution; a scoped instance holding its context freed after `end`; `dispose()` and `Context` as `Disposable` |
 | `tests/axis.rs` (24) | port of Go's context `Traverse` cases (AncestorsByDefault, Self, Root, Children, Siblings, ChildrenOrSelf, SiblingsOrSelf, Ancestors, AncestorsOrSelf, Descendants, DescendantsReverse, DescendantsOrSelf, DescendantsOrSelfReverse, DescendantsOrSELF, AncestorsSIBLINGSorSelf, ANCESTORSSiblingsOrSelf); handlers added to the contexts on each of the 13 axes in order, a non-greedy call stopping at the first, nothing on the axis, the registry consulted once, greedy resolution across contexts, `handle_axis`, the latest axis winning, nested calls back on the default axis |
@@ -1995,7 +2010,7 @@ ctx.shutdown().await?;
 | `tests/effects.rs` (44) | ports of Go's cascade test (reservations, also through `send` and `post`) and effect test (single, multiple, errors); effects that don't wait run in order and a failure stops the next, started effects finish after a failure, a failed message stops its cascade; groups (concurrent, first failure after all finish), `ensure` mixing types; `Detached` (runs after the call, what it sees of it, `on_error`, services, no spawner); `Async` (finishes before the call, on another thread, fails it, a panic, dropped by its spawner, no spawner, stays in the batch, awaiting its own batch, dependency cycles); publish (with no handler, a failing one, next to commands, through another composer), custom effects, skipping, failures, provider cascades, `Cascade::with_handler`, `Cascade::with_constraint` (commands, greedy, events, no match, several, with `with_handler`, not in nested calls), a publish going on after an unhandled cascade |
 | `tests/batch.rs` (17) | port of Go's batch test, completion results (order, tags, none when the batch fails), deferred results, failures, no batch after completion, await-inside guard, `no_batch`, batch tags, batchers that are also handlers |
 | `tests/validates.rs` (23) | port of Go's validates test: `Outcome` paths and formatting, groups (validators in one, another, several, `*` and none; a custom policy, also with `named`), the filter, output validation, the outcome set on the source, self-validating types (`validate_me`, skipped when groups are requested, an open validator on `&dyn ValidateMe`) |
-| `tests/validates_validator.rs` (14) | `validator` adapter (feature): field, nested and list paths, message/code, alongside `#[validates]`, a failure stops later validators, skipped when groups are requested, other types ignored, the filter; Go's `play` users, with attributes and with a hand-written `Validate`; translated messages: field, nested, list and struct-level paths, rules left untranslated, one for the application and one for a call (the filter included), a type's own first, a failing provider |
+| `tests/validates_validator.rs` (14) | `validator` adapter (feature): field, nested and list paths, message/code, alongside `#[validates]` and after it, a failure stops later validators, skipped when groups are requested, other types ignored, the filter; Go's `play` users, with attributes and with a hand-written `Validate`; translated messages: field, nested, list and struct-level paths, rules left untranslated, one for the application and one for a call (the filter included), a type's own first, a failing provider |
 | `tests/validates_garde.rs` (12) | `garde` adapter (feature): the same cases as `validates_validator.rs`, without Go's users and struct-level errors; a `custom` rule isn't translated |
 | `tests/api.rs` (33) | port of Go's api tests: post/send/publish (panics, publish to all), `send_optional` (an answer, none, a panic, a wrong type), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access; not created implicitly; the same by key, injected with `#[key]`), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes and their `RouteReply`s) |
 | `tests/json.rs` (36) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding, untyped arrays into `Vec<Instance>`), the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes), nested `json::Any`/`Poly<T>` fields (exact round trips, `$type`/`$values`, unknown ids, unregistered types, wrong ids, inside a message payload, outside the codec) and `Poly<dyn Trait>` fields (round trip with trait calls, a type without the cast, an unregistered concrete type); type ids from `#[creates]` `JsonType`s (several keys, `*id`, `[]id`, `$type`, nested, in messages, ids nothing creates); Go's primitive ids round-tripping; `Vec<json::Any>` as `[]interface {}` |
@@ -2014,7 +2029,7 @@ ctx.shutdown().await?;
 | `tests/schema.rs` (2) | `openapi` feature: the `MessageSchema` metadata of `#[handles]` bindings (responses inside `Result`, `Option` and `Effects`, lists, commands, types without a schema), on methods and free functions |
 | `tests/discover.rs` (1) | link-time discovery |
 | `tests/setup.rs` (29) | port of Go's setup test (Specs, ExcludeSpecs, Installs once, Installs and Overrides Dependencies, Errors, Startup and Shutdown Timeout); breadth-first order, duplicates, closures, sets, direct registrations before features; after-install hooks; observed bindings; bootstraps: concurrent startup, reverse shutdown, partial failures, dependencies, ending the root with and without a spawner |
-| `tests/inference.rs` (13) | the binding index (types sorted by specificity where the first was registered, a type's methods together, exact, `any` and raw handlers mixed, greedy and not; groups, `named`, `maps` pairs with an `Any` part); inference (a transient built once for two matching methods, every instance of a type with two providers or an instance plus the type, a scoped handler, an unconstructible handler, free functions, `implements` with `resolve_all`); ports of Go's inference tests (`Command` Single/All, `Infer` Invariant/Open/Disable, `ResolveAll` Invariant/Covariant) and `without_inference` |
+| `tests/inference.rs` (13) | the binding index (instances and raw handlers first, then types sorted by specificity, a type's methods together, exact, `any` and raw handlers mixed, greedy and not; groups, `named`, `maps` pairs with an `Any` part); inference (a transient built once for two matching methods, every instance of a type with two providers or an instance plus the type, a scoped handler, an unconstructible handler, free functions, `implements` with `resolve_all`); ports of Go's inference tests (`Command` Single/All, `Infer` Invariant/Open/Disable, `ResolveAll` Invariant/Covariant) and `without_inference` |
 | `miruken-http/tests/feature.rs` (3) | the feature installs json (its own, a given `json::Feature`, or one the application installs), the status mapper and the router |
 | `miruken-http/tests/server.rs` (18) | `/process` (response, `{}` for commands, `charset`, sub-paths, one handler), `/publish` (every handler, none), missing (400) and other (415) content types, 405; errors: unhandled (404), unknown type id (400), validation (422 with the outcome surrogate), malformed json, missing payload and a wrongly typed field (400), handler failure and panic (500), an application's own status mapper |
 | `miruken-http/tests/client.rs` (11) | against local axum servers: requests, commands, publish to `/publish`, custom paths, validation errors, remote errors, 415 as not handled, non-json failures as `HttpError`, timeouts, unreachable servers, other schemes, a batch sent as one `ConcurrentBatch` |
@@ -2118,17 +2133,17 @@ detail in the source before relying on it for something subtle.
 
 | To… | Look in |
 |---|---|
-| change how a callback reaches handlers | `composer.rs` (`Composer::handle`), `setup.rs` (`Registry::handle`, `candidates`, `next_step`, `type_step`, `infer`), `binding.rs` (`HandlerDescriptor::dispatch_bindings`, `provides_guard`, `invoke`) |
+| change how a callback reaches handlers | `composer.rs` (`Composer::handle`, `handle_context`, `places`), `setup.rs` (`Registry::handle`, `candidates`, `next_step`, `type_step`, `infer`), `binding.rs` (`HandlerDescriptor::dispatch_bindings`, `provides_guard`, `invoke`) |
 | add a dependency (parameter) type | `dependency.rs` (`Dependency`, `DepSpec`, `Lazy` as a model) |
 | add a lifestyle or change caching | `lifestyle.rs` (`LifestyleProvider`, `Create`) for a custom one; `binding.rs` (`Lifestyle`, invoke), `context.rs` (`Scope::cell`), `rt.rs` (`InstanceCell`), `waits.rs` (`WaitGraph`) |
-| change captive checks | `Composer::captive_holder`, `captive_in`, `handle_ancestors_checked` (`composer.rs`), `invoke` (`binding.rs`), `layer::walk` |
+| change captive checks | `Composer::captive_holder`, `captive_in`, `checked` (`composer.rs`), `invoke` (`binding.rs`), `layer::walk` |
 | add a policy or `Composer` call shape | `policy.rs` (`Policy`, `Variance`, `PolicyRef`), `composer.rs` (`PolicyCall`) |
 | add a filter | `filter.rs` (`Filter`, `DynFilter`, `FilterSpec`); `validates.rs` (`Required`) and `api/route.rs` (`Routes`) as models |
 | add an error | `error.rs` (`Error` + `Display` + `source`) |
 | add a feature module | `feature.rs` (`Feature`), `api/json.rs` (`Feature` + `JsonTypes`) as a model, `Cargo.toml` `[features]` |
 | change attributes or generated code | `miruken-macros/src/lib.rs` |
 | change how a role attribute works on a free function | `free_function` and `role_attribute!` in `miruken-macros/src/lib.rs` |
-| change variance (assignability) | `upcast.rs` (`Upcast`, `Upcasts`), `Binding::is_variant` and `dispatch_bindings` (`binding.rs`), `Registry::candidates` (`setup.rs`), `Scope::provide_stored` (`context.rs`), `layer::walk` |
+| change variance (assignability) | `upcast.rs` (`Upcast`, `Upcasts`), `Binding::is_variant` and `dispatch_bindings` (`binding.rs`), `Registry::candidates` (`setup.rs`), `Scope::provide_own` (`context.rs`), `layer::walk` |
 | add a per-call builder | `layer.rs` (`Layer`, `walk`), `composer.rs` (`handle`, the builder methods); `options.rs` for an options type |
 | change map formats or `map_into` | `maps.rs` (`Format`, its `Constraint` impl), `callback.rs` (`TargetSlot`, `Target`), `Invocation::target` (`binding.rs`), `composer.rs` (`map_to`, `map_from`, `map_into`) |
 | add messaging / transport pieces | `api.rs` (`Message`, `post`/`send`/`publish`, `Feature`), `api/route.rs`, `api/schedule.rs` |
@@ -2147,20 +2162,22 @@ detail in the source before relying on it for something subtle.
      non-reentrant interceptors don't apply again. Best effort is applied to the final result;
    - for callbacks other than `Provides`, inside a batch, first offers the callback to **batchers that are
      handlers** (`Composer::batch_handler`), returning a handled result unless `greedy`;
-   - for `Provides` callbacks only, tries the **stash** chain (`api/stash.rs`) and then the
-     context's **stored values** (`Context::store`), rejecting them with `Error::Captive` if a `single` is
-     being built, or a `rooted` one and the value isn't the root's (`captive_in`; under a rooted holder
-     `handle_ancestors_checked` checks each context's values and handlers as they answer);
-   - then the **handlers added to the context** and its ancestors (`Context::add_handler`), nearest first
-     (values they provide are captive for a `single` too). With an **axis** layer (`Composer::axis`, read
-     like semantics: only above the boundary) other than the default `SelfOrAncestor`, the stored values
-     and added handlers come instead from the contexts on that axis, one context at a time
-     (`Scope::provide_own`, `Scope::own_handlers`), in the axis's order;
-   - then calls the registry.
+   - for `Provides` callbacks only, tries the **stash** chain (`api/stash.rs`);
+   - then goes through the contexts, from this one to the root (`Composer::places` lists the steps). Each offers its
+     **stored values** (`Context::store`, for `Provides` only: `Scope::provide_own`), then its **added handlers**
+     (`Context::add_handler`). At the root the **registry** comes before both, except for handlers inserted ahead of
+     it: the root's `HandlerList` holds an entry that marks its place (`HandlerKind::Registry`,
+     `HandlerList::around_registry`). When no context has anything of its own, the registry is called directly;
+   - a value a context provides is rejected with `Error::Captive` if a `single` is being built, or a `rooted` one and
+     the context isn't the root (`Composer::checked`, `captive_in`). Nothing else is tried then. The registry's own
+     answers are checked in `Binding::invoke`;
+   - with an **axis** layer (`Composer::axis`, read like semantics: only above the boundary) other than the default
+     `SelfOrAncestor`, the contexts are those on that axis, in its order, and the registry comes once, after them.
 2. **`Registry::handle`** (`setup.rs`) visits the registered entries: instances (`Setup::instance`/`shared`)
-   and raw `Handler`s (`Setup::raw`) in registration order, and the bindings of the types (`Setup::handler`)
-   together, most specific first, where the first matching type was registered (Go's inference handler,
-   `policy.go`'s `Less`). It stops at the
+   and raw `Handler`s (`Setup::raw`) in registration order, then the bindings of the types (`Setup::handler`)
+   together, most specific first (Go's inference handler, `policy.go`'s `Less`). `Setup::catch_all` registers a raw
+   handler that comes among the types' `any` bindings: the validation adapters, which Go registers as specs taking
+   `any`. It stops at the
    first handled result unless `greedy`, and always stops at a stopping result (Go's `result.stop ||
    (result.handled && !greedy)`, stop checked first): a failure, or a handler returning
    `HANDLED_AND_STOP`/`NOT_HANDLED_AND_STOP`. `layer::walk`, `Composer::handle_context`, `infer`,
@@ -2179,8 +2196,8 @@ detail in the source before relying on it for something subtle.
      callback key's exact positions (`Rank::Exact`), those of the keys related to it by a declared upcast
      (`Upcasts::related`, `Rank::Upcast`), the policy's wild ones (`Rank::Wild(n)`, `n` the `Any` parts) and
      every raw handler into `Slot`s. They sort by `(place, rank, entry, binding)`: `place` is the entry's own
-     position, except that every type slot takes that of the first matching type. So instances and raw handlers
-     keep registration order, and the types come together, most specific first. A single candidate isn't
+     position, except that every type slot comes after all entries. So instances and raw handlers
+     come first, in registration order, then the types, most specific first. A single candidate isn't
      sorted. Consecutive slots of an instance go to `dispatch_bindings` together.
    - **Inference** (Go's `infer.go`, `Registry::type_step`). Each slot of a type is a step of its own. A
      matching `Constructor` binding runs directly (`Source::Construct`). The first other matching binding
@@ -4532,7 +4549,34 @@ reader).
 - **Verification.** The M13 rows of the "Found by M12" table, each in both registration orders, in `variance.rs`,
   `provides.rs`, `maps.rs` and `inference.rs`; the five CI commands pass.
 
+### 89. M14: instances before types, and the root's own order
+
+- **Request.** TASKS.md M14: instances given to `Setup` come before its types, and a root context offers a callback to what
+  `Setup` registered before the values stored in it and the handlers added to it.
+- **Breaking.** A value stored in the root, or a handler added to it, no longer replaces a registered one. Use
+  `Setup::with`, `insert_handler(0, ..)`, a per-call layer or a child context. A handler *instance* registered by a
+  feature now comes before an application's handler *type* for the same key.
+- **The registry.** A type's slots take a `place` after every entry, so instances and raw handlers sort first.
+- **The contexts.** `Composer::places` lists what to offer a callback to, one context at a time. It replaces
+  `handle_contexts`, `handle_ancestors` and `handle_ancestors_checked`: the default order used to be every stored value
+  of the chain, then every added handler. A child's handler now comes before its parent's stored value, as in Go. Other
+  axes use the same list, with the registry once at the end, as before.
+- **Indexes.** The root's `HandlerList` really holds an entry for the registered handlers, so `insert_handler`,
+  `handlers()` and `len()` agree, as in Go. `HandlerInstance::is_registry` tells it apart. `reset` and `clear` keep it,
+  unlike Go's.
+- **Captives.** Checked for each context as it answers, for a `single` as for a `rooted` holder. A captive value ends the
+  dispatch, so one error is reported, not one for each context that has the value.
+- **Problem: the validation adapters.** `garde`, `validator` and `validate_me` were raw handlers, so they would have moved
+  ahead of the application's `#[validates]` methods, and a failure in them stops the validators after it. Go's are specs
+  that take `any`, the last to run. `Setup::catch_all` gives them that place, whatever the registration order.
+- **Not ported.** Go keeps a context's stored values and added handlers in one list, in the order they were added; here
+  its values come first. It is in Differences.
+- **Tests changed.** Those that asserted the old order, in `builders.rs`, `callbacks.rs`, `contextual.rs`, `inference.rs`,
+  `provides.rs`, `results.rs`, `tokio.rs` and `variance.rs`. The last stored a value in the root over a discovered
+  provider, and now uses a child.
+- **Verification.** The M14 rows of the "Found by M12" table, and `InsertHandlers` at 0 and 1, were run against miruken-go
+  at `6e291ae`, with the same order. 8 new tests and a doctest; the five CI commands pass.
+
 ### Possible next steps
 
-Tasks M14 to M18 in [TASKS.md](TASKS.md) close what M12 found. Do M14 before optimizing: it changes the order in which
-dispatch tries handlers and contexts. The rest needs a decision from the project owner first (its "Decisions needed" section).
+Tasks M15 to M18 in [TASKS.md](TASKS.md) close what M12 found. The rest needs a decision from the project owner first (its "Decisions needed" section).

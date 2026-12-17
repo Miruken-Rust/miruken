@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use miruken::{
-    block_on, handler, handles, Context, ContextObserver, ContextState, EndReason, Error, Setup,
+    block_on, handler, handles, provides, Context, ContextObserver, ContextState, EndReason, Error,
+    Setup, TraversingAxis,
 };
 
 fn new_context() -> Context {
@@ -453,4 +454,135 @@ fn an_ending_context_still_handles_callbacks() {
     .detach();
     ctx.end();
     assert_eq!(handled.load(Ordering::SeqCst), 1);
+}
+
+// --- dispatch order ---------------------------------------------------------------------
+
+struct Roll;
+
+/// Answers with its name, and provides a `Badge` with it.
+struct Named(&'static str);
+
+#[derive(Debug, PartialEq)]
+struct Badge(&'static str);
+
+#[handler(no_constructor)]
+impl Named {
+    #[handles]
+    fn roll(&self, _: &Roll) -> &'static str {
+        self.0
+    }
+
+    #[provides]
+    fn badge(&self) -> Badge {
+        Badge(self.0)
+    }
+}
+
+#[handles]
+fn registered(_: &Roll) -> &'static str {
+    "type"
+}
+
+#[provides]
+fn registered_badge() -> Badge {
+    Badge("type")
+}
+
+fn registered_types() -> Setup {
+    Setup::new()
+        .handler::<registered>()
+        .handler::<registered_badge>()
+}
+
+fn roll(ctx: &Context) -> Vec<&'static str> {
+    block_on(ctx.request_all(&Roll)).unwrap()
+}
+
+fn badge(ctx: &Context) -> &'static str {
+    block_on(ctx.require::<Badge>()).unwrap().0
+}
+
+fn badges(ctx: &Context) -> Vec<&'static str> {
+    let badges = block_on(ctx.resolve_all::<Badge>()).unwrap();
+    badges.iter().map(|b| b.0).collect()
+}
+
+/// Go's `Handlers(..)` come before its `Specs(..)`.
+#[test]
+fn instances_come_before_types() {
+    let types_first = registered_types().instance(Named("instance")).build();
+    let instance_first = Setup::new()
+        .instance(Named("instance"))
+        .handler::<registered>()
+        .handler::<registered_badge>()
+        .build();
+    for ctx in [types_first, instance_first] {
+        assert_eq!(roll(&ctx), ["instance", "type"]);
+        assert_eq!(block_on(ctx.request::<&str>(&Roll)).unwrap(), "instance");
+        assert_eq!(badges(&ctx), ["instance", "type"]);
+        assert_eq!(badge(&ctx), "instance");
+    }
+}
+
+#[test]
+fn registered_handlers_are_the_first_of_the_root() {
+    let root = registered_types().build();
+    root.add_handler(Named("root"));
+    assert_eq!(roll(&root), ["type", "root"]);
+    assert_eq!(block_on(root.request::<&str>(&Roll)).unwrap(), "type");
+
+    let child = root.child();
+    child.add_handler(Named("child"));
+    let grandchild = child.child();
+    grandchild.add_handler(Named("grandchild"));
+    assert_eq!(roll(&child), ["child", "type", "root"]);
+    assert_eq!(roll(&grandchild), ["grandchild", "child", "type", "root"]);
+    assert_eq!(block_on(child.request::<&str>(&Roll)).unwrap(), "child");
+}
+
+#[test]
+fn registered_providers_come_before_values_of_the_root() {
+    let root = registered_types().build();
+    root.store(Badge("stored"));
+    root.add_handler(Named("added"));
+    assert_eq!(badge(&root), "type");
+    assert_eq!(badges(&root), ["type", "stored", "added"]);
+    // Inserting at 0 is how to override them.
+    root.insert_handler(0, Named("inserted"));
+    assert_eq!(badge(&root), "inserted");
+    assert_eq!(badges(&root), ["inserted", "type", "stored", "added"]);
+
+    // Nothing registered provides it.
+    let root = new_context();
+    root.store(Badge("stored"));
+    assert_eq!(badge(&root), "stored");
+    assert_eq!(badge(&root.child()), "stored");
+}
+
+#[test]
+fn values_of_a_child_come_before_registered_providers() {
+    let root = registered_types().build();
+    root.store(Badge("root"));
+    let child = root.child();
+    assert_eq!(badge(&child), "type");
+    child.store(Badge("child"));
+    assert_eq!(badge(&child), "child");
+    // Each context's own, nearest first: a child's handler before its parent's value.
+    let grandchild = child.child();
+    grandchild.add_handler(Named("grandchild"));
+    assert_eq!(badge(&grandchild), "grandchild");
+    assert_eq!(badges(&grandchild), ["grandchild", "child", "type", "root"]);
+}
+
+#[test]
+fn along_another_axis_registered_handlers_come_last_once() {
+    let root = registered_types().build();
+    root.add_handler(Named("root"));
+    root.insert_handler(0, Named("first"));
+    let child = root.child();
+    child.add_handler(Named("child"));
+    let axis = root.axis(TraversingAxis::SelfOrChild);
+    let all: Vec<&str> = block_on(axis.request_all(&Roll)).unwrap();
+    assert_eq!(all, ["first", "root", "child", "type"]);
 }

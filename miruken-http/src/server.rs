@@ -64,10 +64,10 @@
 //! ```
 //!
 //! Mappers of `&Error` are asked in registration order, so to *change* a code the
-//! `StatusCodeMapper` already gives, register the application's mapper before installing
-//! the feature, or add it to the context with
-//! [`Context::add_handler`](miruken::Context::add_handler). A mapper of `&dyn Any` is
-//! asked after them.
+//! `StatusCodeMapper` already gives, register the application's mapper on the
+//! [`Setup`](miruken::Setup), or insert it first in the context with
+//! [`Context::insert_handler(0, ..)`](miruken::Context::insert_handler). A mapper of
+//! `&dyn Any` is asked after them.
 
 use std::convert::Infallible;
 use std::panic::AssertUnwindSafe;

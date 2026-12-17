@@ -439,7 +439,8 @@ fn stops_through_filters() {
 #[test]
 fn stops_through_context_handlers() {
     block_on(async {
-        let ctx = Setup::new().handler::<CountAll>().build();
+        let root = Setup::new().handler::<CountAll>().build();
+        let ctx = root.child();
         ctx.add_handler(StopFoo);
         ctx.add_handler(VetoBar);
         let (foo, bar) = (Foo::default(), Bar::default());
