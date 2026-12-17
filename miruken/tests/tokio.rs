@@ -209,6 +209,30 @@ mod cycles {
         assert_cycles(&[result.unwrap_err()]);
     }
 
+    struct NeedEither;
+
+    #[miruken::handles]
+    fn need_a(_cmd: &NeedEither, _a: Arc<SingleA>) {}
+
+    #[miruken::handles]
+    fn need_b(_cmd: &NeedEither, _b: Arc<SingleB>) {}
+
+    /// So can the handlers of a greedy call.
+    #[tokio::test]
+    async fn handlers_of_a_greedy_call_that_need_each_other_are_a_cycle() {
+        let ctx = Setup::new()
+            .handler::<Gate>()
+            .handler::<SingleA>()
+            .handler::<SingleB>()
+            .handler::<need_a>()
+            .handler::<need_b>()
+            .build();
+        let result = timeout(LIMIT, ctx.command_all(&NeedEither))
+            .await
+            .expect("the handlers should not wait for each other");
+        assert!(result.unwrap_err().to_string().contains("cycl"));
+    }
+
     // `Outer` builds `Inner` itself; only `Inner` waits for `Other`, which needs `Outer`.
     requires!(single: Inner -> Other, Other -> Outer);
 
@@ -730,6 +754,369 @@ mod dependencies {
         // It did so without waiting, so what follows it isn't resolved.
         let started = ctx.require::<Started>().await.unwrap();
         assert_eq!(started.0.load(Ordering::SeqCst), 0);
+    }
+}
+
+// --- overlapping handlers of a greedy call -------------------------------------------------
+
+mod greedy {
+    use super::*;
+    use miruken::{
+        maps, provides, Callback, Context, HandleResult, Handler, Instance, TraversingAxis,
+    };
+    use tokio::sync::Barrier;
+    use tokio::time::timeout;
+
+    const LIMIT: Duration = Duration::from_secs(10);
+
+    /// Each handler waits for another one: none finishes alone.
+    struct Meet(Barrier);
+
+    impl Meet {
+        fn new() -> Self {
+            Meet(Barrier::new(2))
+        }
+    }
+
+    struct Guest(i32);
+
+    #[handler(no_constructor)]
+    impl Guest {
+        #[handles]
+        async fn meet(&self, meet: &Meet) -> i32 {
+            meet.0.wait().await;
+            self.0
+        }
+    }
+
+    struct RawGuest(i32);
+
+    impl Handler for RawGuest {
+        async fn handle(
+            &self,
+            cb: &mut Callback<'_>,
+            _greedy: bool,
+            _composer: &Composer,
+        ) -> HandleResult {
+            let Some(meet) = cb.input::<Meet>() else {
+                return HandleResult::NOT_HANDLED;
+            };
+            meet.0.wait().await;
+            cb.respond(Instance::new(self.0));
+            HandleResult::HANDLED
+        }
+    }
+
+    async fn all_meet(composer: &Composer) -> Vec<i32> {
+        timeout(LIMIT, composer.request_all(&Meet::new()))
+            .await
+            .expect("the handlers should overlap")
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn commands_and_events_overlap() {
+        let ctx = Setup::new().instance(Guest(1)).raw(RawGuest(2)).build();
+        assert_eq!(all_meet(&ctx).await, [1, 2]);
+
+        let meet = Meet::new();
+        timeout(LIMIT, ctx.command_all(&meet))
+            .await
+            .expect("command_all should overlap")
+            .unwrap();
+        timeout(LIMIT, ctx.publish(&meet))
+            .await
+            .expect("publish should overlap")
+            .unwrap();
+        timeout(LIMIT, ctx.broadcast().command(&meet))
+            .await
+            .expect("broadcast should overlap")
+            .unwrap();
+    }
+
+    /// Two methods of one type.
+    #[derive(Default)]
+    struct TwoMethods;
+
+    #[handler]
+    impl TwoMethods {
+        #[handles]
+        async fn one(meet: &Meet) -> i32 {
+            meet.0.wait().await;
+            1
+        }
+
+        #[handles]
+        async fn two(meet: &Meet) -> i32 {
+            meet.0.wait().await;
+            2
+        }
+    }
+
+    #[tokio::test]
+    async fn methods_of_one_handler_overlap() {
+        let ctx = Setup::new().handler::<TwoMethods>().build();
+        assert_eq!(all_meet(&ctx).await, [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn handlers_in_two_contexts_overlap() {
+        let root = Setup::new().build();
+        root.add_handler(Guest(2));
+        let child = root.child();
+        child.add_handler(Guest(1));
+        assert_eq!(all_meet(&child).await, [1, 2]);
+
+        // The same along another axis.
+        let grandchild = child.child();
+        grandchild.add_handler(Guest(3));
+        let axis = child.axis(TraversingAxis::SelfOrChild);
+        assert_eq!(all_meet(&axis).await, [1, 3]);
+    }
+
+    #[tokio::test]
+    async fn a_context_handler_overlaps_a_registered_one() {
+        let ctx = Setup::new().instance(Guest(2)).build();
+        ctx.add_handler(Guest(1));
+        assert_eq!(all_meet(&ctx).await, [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn a_layer_overlaps_what_is_below_it() {
+        let ctx = Setup::new().instance(Guest(2)).build();
+        assert_eq!(all_meet(&ctx.with_handler(Guest(1))).await, [1, 2]);
+        let bare = Setup::new().build();
+        let layers = bare.with_handler(Guest(2)).with_handler(Guest(1));
+        assert_eq!(all_meet(&layers).await, [1, 2]);
+    }
+
+    /// Provided twice, so inference finds two instances of it.
+    struct Twin(i32);
+
+    #[handler(no_constructor)]
+    impl Twin {
+        #[handles]
+        async fn meet(&self, meet: &Meet) -> i32 {
+            meet.0.wait().await;
+            self.0
+        }
+    }
+
+    #[provides]
+    fn second_twin() -> Twin {
+        Twin(2)
+    }
+
+    #[provides]
+    fn first_twin() -> Twin {
+        Twin(1)
+    }
+
+    #[tokio::test]
+    async fn instances_of_an_inferred_type_overlap() {
+        let ctx = Setup::new()
+            .handler::<Twin>()
+            .handler::<first_twin>()
+            .handler::<second_twin>()
+            .build();
+        assert_eq!(all_meet(&ctx).await, [1, 2]);
+    }
+
+    struct Table(Barrier);
+
+    #[handler(single)]
+    impl Table {
+        #[constructor]
+        fn new() -> Self {
+            Table(Barrier::new(2))
+        }
+    }
+
+    #[provides]
+    async fn one(table: Arc<Table>) -> i32 {
+        table.0.wait().await;
+        1
+    }
+
+    #[provides]
+    async fn two(table: Arc<Table>) -> i32 {
+        table.0.wait().await;
+        2
+    }
+
+    #[tokio::test]
+    async fn providers_overlap() {
+        let ctx = Setup::new()
+            .handler::<Table>()
+            .handler::<one>()
+            .handler::<two>()
+            .build();
+        let all = timeout(LIMIT, ctx.resolve_all::<i32>())
+            .await
+            .expect("the providers should overlap")
+            .unwrap();
+        assert_eq!(all.iter().map(|i| **i).collect::<Vec<_>>(), [1, 2]);
+    }
+
+    #[maps]
+    async fn to_text(number: &i32, table: Arc<Table>) -> String {
+        table.0.wait().await;
+        number.to_string()
+    }
+
+    #[tokio::test]
+    async fn elements_of_map_all_overlap() {
+        let ctx = Setup::new().handler::<Table>().handler::<to_text>().build();
+        let texts: Vec<String> = timeout(LIMIT, ctx.map_all(&[1, 2]))
+            .await
+            .expect("the elements should overlap")
+            .unwrap();
+        assert_eq!(texts, ["1", "2"]);
+    }
+
+    /// What ran, in order.
+    #[derive(Default)]
+    struct Steps(Mutex<Vec<String>>);
+
+    impl Steps {
+        fn push(&self, step: impl Into<String>) {
+            self.0.lock().unwrap().push(step.into());
+        }
+
+        fn take(&self) -> Vec<String> {
+            std::mem::take(&mut self.0.lock().unwrap())
+        }
+    }
+
+    /// Logs its start and end, waits for the milliseconds given, if any, then returns the
+    /// result.
+    struct Step(&'static str, u64, fn() -> HandleResult);
+
+    impl Handler for Step {
+        async fn handle(
+            &self,
+            cb: &mut Callback<'_>,
+            _greedy: bool,
+            _composer: &Composer,
+        ) -> HandleResult {
+            let Some(steps) = cb.input::<Steps>() else {
+                return HandleResult::NOT_HANDLED;
+            };
+            steps.push(format!("{} start", self.0));
+            if self.1 > 0 {
+                sleep(Duration::from_millis(self.1)).await;
+            }
+            steps.push(format!("{} end", self.0));
+            (self.2)()
+        }
+    }
+
+    fn handled() -> HandleResult {
+        HandleResult::HANDLED
+    }
+
+    fn stopped() -> HandleResult {
+        HandleResult::HANDLED_AND_STOP
+    }
+
+    fn failed(message: &'static str) -> HandleResult {
+        HandleResult::NOT_HANDLED.with_error(Error::failed(std::io::Error::other(message)))
+    }
+
+    fn steps(first: Step, second: Step) -> Context {
+        Setup::new().raw(first).raw(second).build()
+    }
+
+    #[tokio::test]
+    async fn a_stop_without_waiting_keeps_later_handlers_from_starting() {
+        let ctx = steps(Step("a", 0, stopped), Step("b", 0, handled));
+        let seen = Steps::default();
+        ctx.command_all(&seen).await.unwrap();
+        assert_eq!(seen.take(), ["a start", "a end"]);
+    }
+
+    #[tokio::test]
+    async fn a_stop_after_waiting_does_not() {
+        let ctx = steps(Step("a", 20, stopped), Step("b", 0, handled));
+        let seen = Steps::default();
+        ctx.command_all(&seen).await.unwrap();
+        assert_eq!(seen.take(), ["a start", "b start", "b end", "a end"]);
+    }
+
+    #[tokio::test]
+    async fn a_failure_after_waiting_lets_the_others_finish() {
+        let ctx = steps(Step("a", 5, || failed("a")), Step("b", 40, handled));
+        let seen = Steps::default();
+        let error = ctx.command_all(&seen).await.unwrap_err();
+        assert!(error.to_string().contains('a'), "{error}");
+        assert_eq!(seen.take(), ["a start", "b start", "a end", "b end"]);
+    }
+
+    #[tokio::test]
+    async fn a_ready_failure_lets_the_started_ones_finish() {
+        let ctx = Setup::new()
+            .raw(Step("a", 20, handled))
+            .raw(Step("b", 0, || failed("b")))
+            .raw(Step("c", 0, handled))
+            .build();
+        let seen = Steps::default();
+        ctx.command_all(&seen).await.unwrap_err();
+        assert_eq!(seen.take(), ["a start", "b start", "b end", "a end"]);
+    }
+
+    #[tokio::test]
+    async fn failures_combine_in_dispatch_order() {
+        // The second fails first in time.
+        let ctx = steps(
+            Step("a", 30, || failed("first")),
+            Step("b", 5, || failed("second")),
+        );
+        let error = ctx.command_all(&Steps::default()).await.unwrap_err();
+        let Error::Multiple(errors) = &error else {
+            panic!("expected both failures: {error}");
+        };
+        let errors: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        assert!(errors[0].contains("first"), "{errors:?}");
+        assert!(errors[1].contains("second"), "{errors:?}");
+    }
+
+    /// A call that isn't greedy knows the answer of one handler before it tries the next.
+    #[tokio::test]
+    async fn other_calls_stay_one_at_a_time() {
+        let ctx = steps(
+            Step("a", 20, || HandleResult::NOT_HANDLED),
+            Step("b", 0, handled),
+        );
+        let seen = Steps::default();
+        ctx.command(&seen).await.unwrap();
+        assert_eq!(seen.take(), ["a start", "a end", "b start", "b end"]);
+
+        let ctx = steps(Step("a", 20, handled), Step("b", 0, handled));
+        ctx.command(&seen).await.unwrap();
+        assert_eq!(seen.take(), ["a start", "a end"]);
+    }
+
+    #[maps]
+    async fn checked(number: &i64, steps: Arc<Steps>) -> Result<String, std::io::Error> {
+        steps.push(format!("{number} start"));
+        match number {
+            n if *n < 0 => Err(std::io::Error::other(format!("negative {n}"))),
+            n => {
+                sleep(Duration::from_millis(20)).await;
+                steps.push(format!("{n} end"));
+                Ok(n.to_string())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_element_that_fails_at_once_ends_map_all() {
+        let ctx = Setup::new().handler::<checked>().build();
+        ctx.store(Steps::default());
+        let error = ctx.map_all::<String, _>(&[1_i64, -2, 3]).await.unwrap_err();
+        assert!(error.to_string().contains("negative -2"), "{error}");
+        let seen = ctx.require::<Steps>().await.unwrap();
+        assert_eq!(seen.take(), ["1 start", "-2 start", "1 end"]);
     }
 }
 

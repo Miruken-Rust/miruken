@@ -4,7 +4,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::constraint::{Constraint, Named};
-use crate::{Error, Handles, Instance, Key, PolicyRef, Provides, Variance};
+use crate::{Error, HandleResult, Handles, Instance, Key, PolicyRef, Provides, Variance};
 
 /// What a binding produced.
 #[derive(Clone, Debug)]
@@ -204,6 +204,33 @@ impl<'a> Callback<'a> {
         }
     }
 
+    /// The same callback without its results, for one handler of a greedy call. Forks
+    /// share the [target](Callback::has_target), so it is still handed out once.
+    pub(crate) fn fork(&self) -> Callback<'a> {
+        Callback {
+            input: self.input,
+            attachment: self.attachment,
+            target: self.target,
+            ..self.detached()
+        }
+    }
+
+    /// Adds the results of a [`fork`](Self::fork) after those already here.
+    pub(crate) fn merge(&mut self, fork: Callback<'_>) {
+        self.results.extend(fork.results);
+    }
+
+    /// [Merges](Self::merge) the forks, which are in dispatch order, and combines what
+    /// their handlers returned.
+    pub(crate) fn merge_all(&mut self, offered: Vec<(Callback<'_>, HandleResult)>) -> HandleResult {
+        let mut result = HandleResult::NOT_HANDLED;
+        for (fork, returned) in offered {
+            self.merge(fork);
+            result = result.or(returned);
+        }
+        result
+    }
+
     /// Collect every result instead of stopping at the first.
     pub fn many(mut self) -> Self {
         self.many = true;
@@ -327,7 +354,11 @@ impl<'a> Callback<'a> {
         self.input
     }
 
-    /// Every result received, in the order handlers answered.
+    /// Every result received, in the order handlers were offered the callback.
+    ///
+    /// The handlers of a greedy call (`command_all`, `publish`, ..) each answer their own
+    /// copy of the callback, so a handler can't rely on finding the results of those before
+    /// it here. The sender sees them all.
     pub fn results(&self) -> &[Instance] {
         &self.results
     }
@@ -336,7 +367,8 @@ impl<'a> Callback<'a> {
         self.results
     }
 
-    /// How many results were received (Go's `ResultCount`).
+    /// How many results were received (Go's `ResultCount`). In a handler of a greedy call
+    /// it doesn't count those of other handlers: see [`results`](Callback::results).
     pub fn result_count(&self) -> usize {
         self.results.len()
     }
@@ -394,6 +426,66 @@ impl<'a> Callback<'a> {
         }
     }
 }
+
+/// Offers a callback to one thing after another, by the rule of every dispatch loop: until
+/// a result stops, or is handled and the call isn't `greedy`. Evaluates to the combined
+/// [`HandleResult`].
+///
+/// - `next` returns the next thing to offer the callback to, or `None`. It sees the callback.
+/// - `offer` offers it, awaiting what it needs to, and gives a [`HandleResult`].
+/// - With `forks`, each gets a [fork](Callback::fork) of the callback, and those that wait
+///   overlap (see [`overlap`](crate::rt::overlap)): only a result that is ready at once
+///   keeps later ones from starting. The forks are merged in order. It may only be set for
+///   a greedy call. A caller that has a single thing to offer the callback to leaves it
+///   unset, which costs nothing.
+///
+/// `offer` is put in an `async move` block, so it should capture only what is `Copy`.
+///
+/// A macro, because `offer` borrows the callback it is given as well as its surroundings,
+/// and a closure returning such a future can't be written as a bound that is also `Send`.
+macro_rules! offer_each {
+    (
+        $cb:expr,
+        greedy: $greedy:expr,
+        forks: $forks:expr,
+        next: |$seen:pat_param| $next:expr,
+        offer: |$item:pat_param, $to:ident| $offer:expr $(,)?
+    ) => {{
+        let cb: &mut $crate::Callback<'_> = $cb;
+        let mut next = |$seen: &$crate::Callback<'_>| $next;
+        if $forks {
+            let offered = {
+                let shared: &$crate::Callback<'_> = cb;
+                let start = || {
+                    let $item = next(shared)?;
+                    let mut fork = shared.fork();
+                    let offer: $crate::BoxFuture<'_, _> = Box::pin(async move {
+                        let result: $crate::HandleResult = {
+                            let $to = &mut fork;
+                            $offer
+                        };
+                        (fork, result)
+                    });
+                    Some(offer)
+                };
+                $crate::rt::overlap(start, |(_, result)| result.is_stop()).await
+            };
+            cb.merge_all(offered)
+        } else {
+            let mut result = $crate::HandleResult::NOT_HANDLED;
+            while !(result.is_stop() || (result.is_handled() && !$greedy)) {
+                let Some($item) = next(cb) else { break };
+                let offered: $crate::HandleResult = {
+                    let $to = &mut *cb;
+                    $offer
+                };
+                result = result.or(offered);
+            }
+            result
+        }
+    }};
+}
+pub(crate) use offer_each;
 
 /// Builds a [`Callback`]: [`Callback::builder`].
 #[must_use]
@@ -468,5 +560,83 @@ impl fmt::Debug for Callback<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::constraint::Constraint;
+
+    fn values(cb: &Callback<'_>) -> Vec<i32> {
+        cb.results_of::<i32>().iter().map(|i| **i).collect()
+    }
+
+    #[test]
+    fn a_fork_has_everything_but_the_results() {
+        let (input, attachment) = (1_i32, String::from("attached"));
+        let mut cb = Callback::handles(&input)
+            .many()
+            .explicit()
+            .named("name")
+            .group("group")
+            .attach(&attachment);
+        cb.set_best_effort();
+        cb.respond(Instance::new(2_i32));
+
+        let fork = cb.fork();
+        assert_eq!((fork.policy(), fork.key()), (cb.policy(), cb.key()));
+        assert_eq!(fork.input::<i32>(), Some(&1));
+        assert_eq!(fork.attachment::<String>(), Some(&attachment));
+        assert_eq!(fork.name_constraint(), Some("name"));
+        assert_eq!(fork.groups(), ["group"]);
+        assert!(fork.is_many() && fork.is_explicit() && fork.best_effort);
+        assert!(!fork.has_target());
+        assert_eq!(fork.result_count(), 0);
+        assert_eq!(values(&cb), [2]);
+    }
+
+    #[test]
+    fn a_constraint_added_to_a_fork_stays_there() {
+        let cb = Callback::handles(&1_i32);
+        let mut fork = cb.fork();
+        let constraint: Arc<dyn Constraint> = Arc::new(Named::new("fork"));
+        fork.push_constraint(constraint);
+        assert!(cb.constraints().is_empty());
+    }
+
+    #[test]
+    fn forks_share_the_target() {
+        let mut value = 1_i32;
+        let slot = Target::new(&mut value);
+        let cb = Callback::handles(&()).into_target(&slot);
+        let (first, second) = (cb.fork(), cb.fork());
+        assert!(first.has_target() && second.has_target());
+        assert!(first.take_target::<i32>().is_some());
+        assert!(second.take_target::<i32>().is_none());
+        assert!(cb.take_target::<i32>().is_none());
+    }
+
+    #[test]
+    fn merging_keeps_the_order_of_the_forks() {
+        let mut cb = Callback::handles(&()).many();
+        cb.respond(Instance::new(1_i32));
+        let (mut first, mut second) = (cb.fork(), cb.fork());
+        // Answered out of order.
+        second.respond(Instance::new(4_i32));
+        first.respond(Instance::new(2_i32));
+        first.respond(Instance::new(3_i32));
+        let result = cb.merge_all(vec![
+            (first, HandleResult::HANDLED),
+            (second, HandleResult::NOT_HANDLED_AND_STOP),
+        ]);
+        assert_eq!(values(&cb), [1, 2, 3, 4]);
+        assert_eq!(result, HandleResult::HANDLED_AND_STOP);
+    }
+
+    #[test]
+    fn merging_nothing_is_not_handled() {
+        let mut cb = Callback::handles(&());
+        assert_eq!(cb.merge_all(Vec::new()), HandleResult::NOT_HANDLED);
     }
 }

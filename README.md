@@ -304,10 +304,16 @@ ctx.command_all(&cmd).await?;          // every handler (greedy)
 let r: R = ctx.request(&req).await?;   // first response
 let foo = ctx.resolve::<Foo>().await?; // Option<Arc<Foo>>
 let foo = ctx.require::<Foo>().await?; // Arc<Foo> or NotHandled
-let all = ctx.resolve_all::<Foo>().await?;
+let all = ctx.resolve_all::<Foo>().await?; // every provider (greedy)
 ctx.resolve_key::<Foo>("Foo").await?;  // #[provides(key = "Foo")]
 ctx.resolve_named::<String>("primary").await?; // #[provides(named = "primary")]
 ```
+
+**Greedy calls overlap.** The handlers of one `command_all`, `request_all`, `resolve_all`, `broadcast()`,
+`notify()` or `publish` start in order, as in Go. One that finishes without waiting does so before the next starts.
+One that waits (on I/O, say) lets the next start, so handlers of one call **may interleave at their `.await`s**: don't
+rely on the one before having finished. The call waits for all of them, and results keep the order of the handlers.
+Calls that aren't greedy try one handler at a time.
 
 **Stopping dispatch.** A `#[handles]` method returning `HandleResult` controls dispatch the way Go's does.
 Every dispatch loop stops when the result says stop, or when it is handled and the call isn't greedy:
@@ -319,6 +325,9 @@ Every dispatch loop stops when the result says stop, or when it is handled and t
 | `HandleResult::NOT_HANDLED` | not handled; the next handler is tried |
 | `HandleResult::NOT_HANDLED_AND_STOP` | a **veto**: not handled, and no later handler is tried (`command` fails with `NotHandled`) |
 | `r.with_error(e)` | fails the call with `e`; an error always stops |
+
+In a greedy call, a handler that stops or fails *without waiting* keeps later ones from starting. After an `.await` it
+can't: they have already started, and finish. Their failures are combined in the order of the handlers.
 
 ```rust
 #[handles]
@@ -576,13 +585,16 @@ The core is async and doesn't depend on any particular runtime. Any handler, pro
   core on tokio's multi-threaded runtime, including tasks that move between worker threads.
 - **Dependencies:** those of one method, constructor or `#[init]` overlap (see
   [Dependency injection](#dependency-injection)). They share the caller's task; nothing is spawned.
+- **Greedy calls:** the handlers of one call overlap in the same way, whether they are in layers, contexts or
+  registered (see [Handlers and policies](#handlers-and-policies)), and so do the elements of `map_all`. A
+  handler that blocks its thread instead of awaiting holds up the others.
 - **Extension points:** `Filter`, `Dependency`, `Resolver`, `Effect`, `Batcher` and raw `Handler` are
   implemented with plain `async fn`s. The library boxes them internally, through private object-safe
   twins, where it needs trait objects.
 - **Messages:** they must be `Send + Sync`, because handlers can hold them across `.await`.
 - **Singles under concurrency:** a `single` is built once even when requested concurrently. Other callers
   wait asynchronously. If construction is cancelled or fails, the next caller retries. If two tasks (or two
-  overlapping effects or dependencies) each build a cached instance (`single`, `scoped` or `rooted`) that needs the other's, they
+  overlapping effects, dependencies or handlers of a greedy call) each build a cached instance (`single`, `scoped` or `rooted`) that needs the other's, they
   fail with `Error::Cycle` instead of waiting for each other forever.
 
 ### Lifestyles and contexts
@@ -856,7 +868,8 @@ ctx.policy::<Validates>().command_all(&order).await?;
 - Built-in policies:
   - `Maps` (Go's `maps`):
     - `ctx.map::<Dto>(&entity)` (Go's `maps.Out`) reaches `#[maps]` methods without a format;
-    - `ctx.map_all::<Dto, _>(&entities)` maps each element in order (Go's `maps.All`);
+    - `ctx.map_all::<Dto, _>(&entities)` maps each element (Go's `maps.All`). Mappings that wait overlap;
+      results keep the order of the elements;
     - `ctx.map_into(&entity, &mut dto)` fills an existing value (Go's `maps.Into`): a `#[maps]` method
       with a `&mut Dto` parameter fills it in place, otherwise a method returning a `Dto` replaces it.
       The target goes to the first binding that takes it, so only one binding fills it;
@@ -1635,6 +1648,8 @@ ctx.shutdown().await?;
   Go's `Result(true)`), `results()` and `result_count()`. A hand-written handler adds results with
   `respond(instance)` (Go's `AddResult`) or `receive(outcome)` (Go's `ReceiveResult`: a `Many` outcome keeps
   only its first value unless the callback is `many`; `Unit` counts as handled only for commands).
+  In a greedy call handlers answer their own copies of the callback, so one can't rely on finding the results of
+  those before it.
 
   ```rust
   let mut cb = Callback::builder(PolicyRef::of::<Handles>(), Key::of::<Add>()).input(&add).build();
@@ -1673,6 +1688,8 @@ ctx.shutdown().await?;
 | Assignability decides variance (`AssignableTo` in `MatchesKey`): interface handlers, interface requests, implied resolution | the same three, through declared `Upcast`s: `&dyn Trait` handlers, providers of declared types answering `dyn Trait`, stored/layered values answering their traits | declarations are per `Setup` and not transitive; `maps` pairs match exactly; constructors answer for traits through `implements` |
 | A cascaded command that nothing handles makes its handler look unmatched | It is a hard error (`Error::Failed`), except in best-effort calls such as `publish`, which skip the handler as Go does | the error names the cascaded command instead of the original one |
 | Multiple return values `(T, *cascade.Messages)` | `Effects<T>` wrapper | tuples are already ordinary results |
+| A handler returning a promise counts as handled at once, so a call that isn't greedy never tries the next handler, even if the promise is rejected as not handled | Handlers are tried one at a time: the next one is tried when the first turns out, after waiting, not to handle the callback | the port knows the answer before it goes on; only greedy calls overlap |
+| `maps.All` with a mapper returning a promise overlaps the elements, then panics (`index out of range`) | `map_all` overlaps them and returns the results in order | looks like a Go bug |
 | `promise.Promise[T]` | `async fn` / `Future`; `Deferred<T>` for batching | native async |
 | `effect.Async(ctx, e)` returns a promise the callback still waits for | `effect::Async` on an `rt::Spawn` service; the call doesn't wait, failures go to `on_error` | awaited effects are already async; the core has no runtime to spawn on |
 | `effect.Ensure(any)` fails at runtime | `effect::ensure(e)` for an `impl Effect`; anything else is a compile error | |
@@ -1857,7 +1874,7 @@ ctx.shutdown().await?;
 | `tests/variance.rs` (22) | declared assignability: a `&dyn Trait` handler receiving two declared message types, undeclared types and setups not matching, several traits per type, `command_all` across concrete and trait handlers in registration order, a custom contravariant policy, layers and context handlers; covariant providers (`resolve`, `resolve_all`, a `single` shared with the exact key, `#[creates]`); `implements` on handlers; implied resolution of stored, layered and root values, injection, captive checks, registered instances, inference still explicit; discovery of derived upcasts; ports of Go's Contravariant, Contravariant Explicit, Covariant, ResolveAll Covariant and Build Covariant cases |
 | `tests/provides.rs` (19) | providers, constructors, `#[init]`, lifestyles, fallible constructors, `implements(dyn Trait)`, named, cycle detection (also between the dependencies of one method); the rest of Go's provides test: implied and layered values, keys in constructors and methods, a provider that skips and fails, constructor values from the call, strict lists, no constructor, functions, open singles and scoped by type and name, async constructors, inits and arguments |
 | `tests/handle_context.rs` (7) | `&HandleContext` parameters: `greedy()` under `command`, `command_all` and `broadcast`; callback, key and policy; a provider reading the requested key (typed and string keys); an open provider reading its binding; a constructor; a free function |
-| `tests/callbacks.rs` (17) | port of Go's callback test (`#Result` single and multiple, async results, `#ReceiveResult`): typed results, `receive` with `many`, `Unit` and `Stop`; `Callback::builder` (input, erased input, named, many, groups, attachment); not handled without an error; a hand-written handler responding |
+| `tests/callbacks.rs` (18) | port of Go's callback test (`#Result` single and multiple, async results, `#ReceiveResult`): typed results, `receive` with `many`, `Unit` and `Stop`; `Callback::builder` (input, erased input, named, many, groups, attachment); not handled without an error; a hand-written handler responding; a greedy call through layers, contexts, raw, inferred and instance handlers keeping the order of results |
 | `tests/metadata.rs` (5) | binding metadata: `#[meta]` on a method and on the handler (every binding, constructor included), the method's first, a filter and a handler method reading it |
 | `tests/filters.rs` (19) | port of Go's filter test: order, a handler that filters itself, abort (falling through to the next binding), `skip_filters` + `required`, `order = N`, unresolvable filters, handler and global filters, merged `FilterOptions`, compound filters; `pipe_with` (later filters, dependencies and effects see the composer, earlier ones don't), `fail`, the stages of the built-in filters; `FilterSet`: add, remove and clear between and during calls, `required` and `skip_filters`, not for `Provides`, duplicates, a `single` handler with a tuple field; a `single` handler behind a filter |
 | `tests/async.rs` (7) | async methods everywhere, `Send` futures, async filters, `Lazy`, `single` across 8 threads, cancelled construction |
@@ -1881,7 +1898,7 @@ ctx.shutdown().await?;
 | `tests/api.rs` (31) | port of Go's api tests: post/send/publish (panics, publish to all), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access; not created implicitly; the same by key, injected with `#[key]`), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes and their `RouteReply`s) |
 | `tests/json.rs` (36) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding, untyped arrays into `Vec<Instance>`), the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes), nested `json::Any`/`Poly<T>` fields (exact round trips, `$type`/`$values`, unknown ids, unregistered types, wrong ids, inside a message payload, outside the codec) and `Poly<dyn Trait>` fields (round trip with trait calls, a type without the cast, an unregistered concrete type); type ids from `#[creates]` `JsonType`s (several keys, `*id`, `[]id`, `$type`, nested, in messages, ids nothing creates); Go's primitive ids round-tripping; `Vec<json::Any>` as `[]interface {}` |
 | `tests/timespan.rs` (6) | Go's log format both ways, days, precision, shorter forms, rejected text, json |
-| `tests/tokio.rs` (21) | tokio multi-threaded runtime: an `Async` effect on `TokioSpawn` (`tokio` feature); handlers awaiting tokio timers, a `single` built once across 32 spawned tasks, batch `Deferred`s awaited after the batch, the await-inside-batch guard after the task may have moved threads, overlapping `concurrent` requests, effects and cascaded commands; `single`, `scoped` and `rooted` instances built by two tasks that need each other are a cycle (nested constructions and sibling contexts too), a diamond isn't, a cancelled wait can be retried; overlapping dependencies of a method, a constructor and an `#[init]`, next to a `#[resolver]`, the first failure in parameter order, two that need each other |
+| `tests/tokio.rs` (37) | tokio multi-threaded runtime: an `Async` effect on `TokioSpawn` (`tokio` feature); handlers awaiting tokio timers, a `single` built once across 32 spawned tasks, batch `Deferred`s awaited after the batch, the await-inside-batch guard after the task may have moved threads, overlapping `concurrent` requests, effects and cascaded commands; `single`, `scoped` and `rooted` instances built by two tasks that need each other are a cycle (nested constructions and sibling contexts too), a diamond isn't, a cancelled wait can be retried; overlapping dependencies of a method, a constructor and an `#[init]`, next to a `#[resolver]`, the first failure in parameter order, two that need each other; overlapping handlers of `command_all`, `publish` and `broadcast`, in one type, two contexts, layers and inferred instances, providers of `resolve_all` and elements of `map_all`; a stop or failure before and after waiting, failures combined in order, calls that aren't greedy staying one at a time |
 | `tests/functions.rs` (8) | role attributes on free functions: handles with injection, provides with `single`, async, `#[maps]`, `#[validates]`, `#[filter]` stacking, calling the function through its type, discovery |
 | `tests/stateless.rs` (6) | methods without `&self`: handles, provides, `#[maps]` and `#[creates]`, async, and the same construction and `single` lifestyle behaviour as with `&self` |
 | `tests/logs.rs` (19) | `logs` feature: "handling"/"completed" inside a `miruken.handle` span with the handler and callback fields, "failed" with the error, handler events nested in the span, no span for `provides`, configurable span level, nothing without the feature installed; port of the rest of Go's log test (`Logger` in constructors, methods, async methods and functions; Suppressed), nested handlers' own loggers, verbosity levels, errors, logger spans, `Verbosity` metadata over the handler's over the feature's, failures always logged |
@@ -2042,8 +2059,15 @@ detail in the source before relying on it for something subtle.
    (`Setup::instance`/`shared`), types (`Setup::handler`) and raw `Handler`s (`Setup::raw`). It stops at the
    first handled result unless `greedy`, and always stops at a stopping result (Go's `result.stop ||
    (result.handled && !greedy)`, stop checked first): a failure, or a handler returning
-   `HANDLED_AND_STOP`/`NOT_HANDLED_AND_STOP`. `Composer::handle`, `infer`, `dispatch_type`,
-   `dispatch_bindings` and the batcher and context-handler loops use the same rule.
+   `HANDLED_AND_STOP`/`NOT_HANDLED_AND_STOP`. `layer::walk`, `Composer::handle_context`, `infer`,
+   `dispatch_type`, `dispatch_bindings` and the batcher and context-handler loops use the same rule, through one
+   macro, `offer_each!` (`callback.rs`).
+   - **Greedy calls fork the callback.** `offer_each!` gives each place it offers a greedy callback to a
+     `Callback::fork`: the same callback without results, sharing the one-shot `map_into` target. The forks run through
+     `rt::overlap` and are merged in dispatch order, so results keep it however the handlers finish. Forks nest: a
+     context loop forks for each context, `dispatch_bindings` for each binding.
+   - A call that isn't greedy, or a loop with a single thing to offer the callback to, passes the caller's callback on
+     and allocates nothing for this.
    - **The index.** `Setup::build` indexes every binding by policy and key (`PolicyIndex`): `exact` maps a
      key to its `(entry, binding)` slots, and `wild` lists the bindings whose key holds `Key::Any` (`any`,
      open providers, `maps` pairs with an `Any` part). `Registry::candidates` merges the callback key's
@@ -2257,7 +2281,8 @@ The macro is in `miruken-macros/src/lib.rs`:
 - Run several futures that Go would start in a loop and await with `promise.All` through `rt::overlap`. It takes a
   closure returning the next future, not an iterator: a future holding a `Map` over borrowed items fails to
   compile as `Send` ("implementation of `FnOnce` is not general enough"). `rt::both` is the same rule for two futures
-  of different types. Pin its arguments (`pin!`): nested calls that hold futures by value would copy them at each level.
+  of different types. A new dispatch loop uses `offer_each!`, which applies the stop rule, the forks and the overlap.
+  Pin the arguments of `both` (`pin!`): nested calls that hold futures by value would copy them at each level.
 - **Never hold a `std::sync::Mutex` guard across `.await`.** Clone what you need out first. Poisoned
   locks are recovered with `PoisonError::into_inner`.
 - **Batches:** a `Deferred` awaited inside its own batch returns `Error::AwaitedInBatch` (a thread-local
@@ -4209,7 +4234,44 @@ reader).
   times) and 1 in `tests/provides.rs`. The four overlap tests finish only if the dependencies overlap. `tests/ui` is
   unchanged.
 
+### 81. M6: greedy dispatch: results apart from the callback
+
+- **Request.** TASKS.md M6: each handler of a greedy call gets its own place for results, so that M7 can run them
+  together. A refactor with no change in behaviour.
+- **Decisions.**
+  - `Callback::fork()` copies a callback without its results, and `merge` appends a fork's results. Both are
+    `pub(crate)`.
+  - The loops that repeated the stop rule now share one macro, `offer_each!`. It is a macro because the
+    offered future borrows both the callback and its surroundings, which a closure bound can't express with `Send`.
+  - Only a greedy loop with more than one thing to offer the callback to forks. Inference sends a greedy resolution for
+    every inferred call, so the common case of one provider has to stay cheap.
+  - A layer's handlers and everything below the layer are two forks, so M7 can overlap them too.
+- **Visible difference.** A raw handler, a filter or an interceptor in a greedy call no longer finds the results of the
+  handlers before it in `result_count()` and `results()`. Nothing in the library read them. It is documented on
+  `Handler` and `Callback::results`.
+- **Verification:** the existing tests passed unchanged before any were added. 5 new unit tests in `callback.rs`, and 1
+  in `tests/callbacks.rs` mixing layer, context, raw, inferred and instance handlers.
+
+### 82. M7: greedy calls and `map_all` overlap
+
+- **Request.** TASKS.md M7: the async handlers of `command_all`, `request_all`, `resolve_all`, `broadcast`, `notify` and
+  `publish` overlap, as Go's do, and so do the elements of `map_all`.
+- **Decisions.**
+  - The forks of `offer_each!` run through `rt::overlap` (M3), so one change covers every loop: layers, batchers,
+    contexts, registered entries, inferred instances and the methods of one handler.
+  - A handler that stops or fails without waiting keeps later ones from starting, as before. One that does after
+    waiting can't. Handlers that have started finish, and results and failures combine in dispatch order.
+  - Calls that aren't greedy stay one at a time. Go counts a pending handler as handled and never tries the next; the
+    port falls through once it knows the answer. Recorded in Differences.
+  - `map_all` maps its elements through `overlap` directly. Go panics there when a mapper returns a promise; the
+    port does what Go meant to. Recorded in Differences.
+- **This is a visible change:** handlers of one greedy call may now interleave at their `.await`s. Handlers that don't
+  wait still run one after the other.
+- **Verification:** the five CI commands pass, with 16 new tests in `tests/tokio.rs`. The overlap tests wait on a
+  `Barrier` of 2, so they finish only if the handlers overlap. One checks that two handlers of a call whose singles
+  need each other fail with `Error::Cycle` (M4) and don't hang.
+
 ### Possible next steps
 
-Tasks M6 to M12 in [TASKS.md](TASKS.md) close the remaining behaviour differences from miruken-go. Do them before
+Tasks M8 to M12 in [TASKS.md](TASKS.md) close the remaining behaviour differences from miruken-go. Do them before
 optimizing. The rest needs a decision from the project owner first (its "Decisions needed" section).

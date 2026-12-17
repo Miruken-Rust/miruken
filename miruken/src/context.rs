@@ -507,6 +507,18 @@ impl Scope {
         all
     }
 
+    /// Whether a handler was added to this scope or an ancestor.
+    pub(crate) fn has_handlers(&self) -> bool {
+        let mut scope = Some(self);
+        while let Some(s) = scope {
+            if !s.handlers.is_empty() {
+                return true;
+            }
+            scope = s.parent.as_deref();
+        }
+        false
+    }
+
     /// Handlers added to this scope alone, in the order they were added.
     pub(crate) fn own_handlers(&self) -> Vec<HandlerInstance> {
         self.handlers.handlers()

@@ -4,6 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::binding::{BindingKind, Source};
+use crate::callback::offer_each;
 use crate::composer::DynHandler;
 use crate::layer::Layer;
 use crate::upcast::Upcasts;
@@ -472,65 +473,69 @@ impl Registry {
         composer: &Composer,
     ) -> HandleResult {
         let provides = cb.policy().is::<Provides>();
-        let mut result = HandleResult::NOT_HANDLED;
         let mut inferred = false;
-        for &index in indices {
-            if result.is_stop() || (result.is_handled() && !greedy) {
-                break;
-            }
-            let Some(binding) = descriptor.bindings().get(index) else {
-                continue;
-            };
-            if !binding.matches(cb, composer, descriptor.type_name(), greedy) {
-                continue;
-            }
-            let r = if binding.binding_kind() == BindingKind::Constructor {
-                descriptor
-                    .dispatch_bindings(
-                        [index],
-                        &Source::Construct,
-                        cb,
-                        greedy,
-                        composer,
-                        &self.filters,
-                    )
-                    .await
-            } else {
+        let mut candidates = indices.iter();
+        offer_each!(
+            cb,
+            greedy: greedy,
+            forks: greedy && indices.len() > 1,
+            next: |cb| candidates.find_map(|&index| {
+                let binding = descriptor.bindings().get(index)?;
+                if !binding.matches(cb, composer, descriptor.type_name(), greedy) {
+                    return None;
+                }
+                if binding.binding_kind() == BindingKind::Constructor {
+                    return Some(TypeStep::Construct(index));
+                }
                 if inferred {
-                    continue;
+                    return None;
                 }
                 if provides {
                     // Only constructors answer for the handler's own type: inferring
                     // it would resolve the type to provide itself.
                     if cb.key() == &descriptor.own_key() {
-                        continue;
+                        return None;
                     }
                     match descriptor.provides_guard(binding, cb, composer) {
                         Ok(true) => {}
-                        Ok(false) => continue,
-                        Err(e) => {
-                            result = result.or(HandleResult::NOT_HANDLED.with_error(e));
-                            continue;
-                        }
+                        Ok(false) => return None,
+                        Err(e) => return Some(TypeStep::Fail(e)),
                     }
                 }
                 inferred = true;
-                let methods: Vec<usize> = indices
-                    .iter()
-                    .copied()
-                    .filter(|&i| {
-                        descriptor
-                            .bindings()
-                            .get(i)
-                            .is_some_and(|b| b.binding_kind() != BindingKind::Constructor)
-                    })
-                    .collect();
-                self.infer(descriptor, binding, &methods, cb, greedy, composer)
-                    .await
-            };
-            result = result.or(r);
-        }
-        result
+                Some(TypeStep::Infer(binding))
+            }),
+            offer: |step, cb| match step {
+                TypeStep::Construct(index) => {
+                    let source = Source::Construct;
+                    descriptor
+                        .dispatch_bindings(
+                            std::iter::once(index),
+                            &source,
+                            cb,
+                            greedy,
+                            composer,
+                            &self.filters,
+                        )
+                        .await
+                }
+                TypeStep::Infer(binding) => {
+                    let methods: Vec<usize> = indices
+                        .iter()
+                        .copied()
+                        .filter(|&i| {
+                            descriptor
+                                .bindings()
+                                .get(i)
+                                .is_some_and(|b| b.binding_kind() != BindingKind::Constructor)
+                        })
+                        .collect();
+                    self.infer(descriptor, binding, &methods, cb, greedy, composer)
+                        .await
+                }
+                TypeStep::Fail(e) => HandleResult::NOT_HANDLED.with_error(e),
+            },
+        )
     }
 
     /// Go's inference (`methodIntercept.Invoke` and `Resolves`): resolves every
@@ -568,25 +573,37 @@ impl Registry {
         if let Some(e) = resolved.into_error() {
             return HandleResult::NOT_HANDLED.with_error(e);
         }
-        let mut result = HandleResult::NOT_HANDLED;
-        for instance in resolves.into_results() {
-            if result.is_stop() || (result.is_handled() && !greedy) {
-                break;
-            }
-            let r = descriptor
-                .dispatch_bindings(
-                    methods.iter().copied(),
-                    &Source::Instance(instance),
-                    cb,
-                    greedy,
-                    composer,
-                    &self.filters,
-                )
-                .await;
-            result = result.or(r);
-        }
-        result
+        let instances = resolves.into_results();
+        let forks = greedy && instances.len() > 1;
+        let mut sources = instances.into_iter().map(Source::Instance);
+        offer_each!(
+            cb,
+            greedy: greedy,
+            forks: forks,
+            next: |_| sources.next(),
+            offer: |source, cb| {
+                descriptor
+                    .dispatch_bindings(
+                        methods.iter().copied(),
+                        &source,
+                        cb,
+                        greedy,
+                        composer,
+                        &self.filters,
+                    )
+                    .await
+            },
+        )
     }
+}
+
+/// What [`Registry::dispatch_type`] does for a matching binding.
+enum TypeStep<'a> {
+    /// Runs the constructor binding at this index.
+    Construct(usize),
+    /// Infers the handler; the binding is the first that needs it.
+    Infer(&'a Binding),
+    Fail(Error),
 }
 
 impl Handler for Registry {
@@ -597,25 +614,25 @@ impl Handler for Registry {
         composer: &Composer,
     ) -> HandleResult {
         let slots = self.candidates(cb, composer);
-        let mut result = HandleResult::NOT_HANDLED;
-        let mut rest = slots.as_slice();
-        while let Some(&(e, _)) = rest.first() {
-            if result.is_stop() || (result.is_handled() && !greedy) {
-                break;
-            }
-            let len = rest.iter().take_while(|(entry, _)| *entry == e).count();
-            let (group, tail) = rest.split_at(len);
-            rest = tail;
-            let indices: Vec<usize> = group.iter().map(|&(_, b)| b).collect();
-            let Some(entry) = self.entries.get(e) else {
-                continue;
-            };
-            let r = match entry {
+        // Consecutive slots of one entry go together.
+        let mut groups = slots.chunk_by(|(a, _), (b, _)| a == b);
+        let forks = greedy && slots.first().map(|s| s.0) != slots.last().map(|s| s.0);
+        offer_each!(
+            cb,
+            greedy: greedy,
+            forks: forks,
+            next: |_| groups.find_map(|group| {
+                let entry = self.entries.get(group.first()?.0)?;
+                let indices: Vec<usize> = group.iter().map(|&(_, b)| b).collect();
+                Some((entry, indices))
+            }),
+            offer: |(entry, indices), cb| match entry {
                 Entry::Instance {
                     descriptor,
                     instance,
                 } => {
                     let source = Source::Instance(instance.clone());
+                    let indices = indices.into_iter();
                     descriptor
                         .dispatch_bindings(indices, &source, cb, greedy, composer, &self.filters)
                         .await
@@ -625,10 +642,8 @@ impl Handler for Registry {
                         .await
                 }
                 Entry::Raw(handler) => handler.dyn_handle(cb, greedy, composer).await,
-            };
-            result = result.or(r);
-        }
-        result
+            },
+        )
     }
 }
 

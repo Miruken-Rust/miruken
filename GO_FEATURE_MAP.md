@@ -15,38 +15,38 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 
 | Go | Rust | Status | Notes | Source |
 |---|---|---|---|---|
-| `Handler` interface, `ToHandler` | `Handler` trait (raw), `#[handler]` types (`Describe`) | ✅ | | [`composer.rs`](miruken/src/composer.rs#L55)<br>[`binding.rs`](miruken/src/binding.rs#L889) |
-| `HandleContext` (a handler sees the callback, greedy, composer) | `&HandleContext<'_>` parameter (`callback()`, `key()`, `policy()`, `greedy()`, `binding()`, `handler()`, `composer()`), the same type filters get | ✅ | Accessor methods instead of public fields. The http router reads `greedy()` from it. | [`filter.rs`](miruken/src/filter.rs#L134)<br>[`binding.rs`](miruken/src/binding.rs#L376)<br>[`macros`](miruken-macros/src/lib.rs#L1102) |
+| `Handler` interface, `ToHandler` | `Handler` trait (raw), `#[handler]` types (`Describe`) | ✅ | | [`composer.rs`](miruken/src/composer.rs#L60)<br>[`binding.rs`](miruken/src/binding.rs#L904) |
+| `HandleContext` (a handler sees the callback, greedy, composer) | `&HandleContext<'_>` parameter (`callback()`, `key()`, `policy()`, `greedy()`, `binding()`, `handler()`, `composer()`), the same type filters get | ✅ | Accessor methods instead of public fields. The http router reads `greedy()` from it. | [`filter.rs`](miruken/src/filter.rs#L134)<br>[`binding.rs`](miruken/src/binding.rs#L377)<br>[`macros`](miruken-macros/src/lib.rs#L1102) |
 | `NotHandledError`, `RejectedError`, `CanceledError` | `Error::NotHandled`, `Error::Unresolved`, `Error::ContextEnded`, .. (one `Error` enum) | ✅ | errors are values of one enum, not separate types | [`error.rs`](miruken/src/error.rs#L8) |
-| `HandleResult` (`Handled`, `NotHandled`, `Stop`, `And`/`Or`/`Then`/`Otherwise` combinators) | `HandleResult` (`HANDLED`, `HANDLED_AND_STOP`, `NOT_HANDLED`, `NOT_HANDLED_AND_STOP`, `or`/`and`/`then`/`otherwise`..), `Outcome::Stop`, `Error::Multiple` | ✅ | Constants instead of package variables, closures for `HandleResultBlock`. Every dispatch loop stops on `is_stop() \|\| (is_handled() && !greedy)`. | [`error.rs`](miruken/src/error.rs#L299)<br>[`callback.rs`](miruken/src/callback.rs#L11) |
+| `HandleResult` (`Handled`, `NotHandled`, `Stop`, `And`/`Or`/`Then`/`Otherwise` combinators) | `HandleResult` (`HANDLED`, `HANDLED_AND_STOP`, `NOT_HANDLED`, `NOT_HANDLED_AND_STOP`, `or`/`and`/`then`/`otherwise`..), `Outcome::Stop`, `Error::Multiple` | ✅ | Constants instead of package variables, closures for `HandleResultBlock`. Every dispatch loop stops on `is_stop() \|\| (is_handled() && !greedy)`. | [`error.rs`](miruken/src/error.rs#L301)<br>[`callback.rs`](miruken/src/callback.rs#L11) |
 | `Policy`, `PolicyDispatch`, `DispatchPolicy` | `Policy` trait, `#[policy(..)]`, `PolicyRef` | ✅ | | [`policy.rs`](miruken/src/policy.rs#L53)<br>[`macros`](miruken-macros/src/lib.rs#L616) |
 | `CovariantPolicy`, `ContravariantPolicy`, `BivariantPolicy` (`MatchesKey` by assignability) | `Variance::{Covariant, Contravariant, Bivariant}`; assignability through declared `Upcast`s (`#[derive(Implements)]`, `Setup::implements`, `Setup::assignable(upcast!(..))`) | ✅ | Rust can't test assignability at runtime, so each concrete type → trait object is declared once per `Setup`. `&dyn Trait` handlers receive declared messages; providers of declared types answer the trait. Not transitive; bivariant `maps` pairs match exactly. | [`upcast.rs`](miruken/src/upcast.rs)<br>[`binding.rs`](miruken/src/binding.rs) |
-| `Callback`, `CallbackBase`, `CallbackBuilder`, results (`ReceiveResult`, `SetResult`, `AcceptResult`) | `Callback::builder(policy, key)` → `CallbackBuilder` (`input`, `many`, `named`, `group`, `attach`), `result::<T>()`, `results_of::<T>()`, `result_count()`, `respond`, `receive`; `Composer::handle(&mut cb, greedy)` | ✅ | One `Callback` type keyed by policy: custom policies stand in for custom callback types. Results are finished values, since async handlers are awaited during dispatch. | [`callback.rs`](miruken/src/callback.rs#L76)<br>[`callback.rs`](miruken/src/callback.rs#L400)<br>[`composer.rs`](miruken/src/composer.rs#L190) |
-| `CallbackGuard` (reentry) | the composer's frame stack (cycle detection, `Error::Cycle`) | ✅ | Cycles across tasks, between cached instances waiting for each other, are found too. | [`composer.rs`](miruken/src/composer.rs#L101) |
+| `Callback`, `CallbackBase`, `CallbackBuilder`, results (`ReceiveResult`, `SetResult`, `AcceptResult`) | `Callback::builder(policy, key)` → `CallbackBuilder` (`input`, `many`, `named`, `group`, `attach`), `result::<T>()`, `results_of::<T>()`, `result_count()`, `respond`, `receive`; `Composer::handle(&mut cb, greedy)` | ✅ | One `Callback` type keyed by policy: custom policies stand in for custom callback types. Results are finished values, since async handlers are awaited during dispatch. | [`callback.rs`](miruken/src/callback.rs#L76)<br>[`callback.rs`](miruken/src/callback.rs#L492)<br>[`composer.rs`](miruken/src/composer.rs#L205) |
+| `CallbackGuard` (reentry) | the composer's frame stack (cycle detection, `Error::Cycle`) | ✅ | Cycles across tasks, between cached instances waiting for each other, are found too. | [`composer.rs`](miruken/src/composer.rs#L116) |
 | `Trampoline` | none | ➖ | internal Go plumbing | — |
 | `Composition`, `CompositionScope` | none | ➖ | no composite handlers; the context chain replaces them | — |
-| `Resolves` callback | `Registry::infer` | ✅ | internal (see inference) | [`setup.rs`](miruken/src/setup.rs#L547) |
+| `Resolves` callback | `Registry::infer` | ✅ | internal (see inference) | [`setup.rs`](miruken/src/setup.rs#L552) |
 | `Key` / `DiKey` | `Key` (`of::<T>()`, `name`, `Pair`, `Any`) | ✅ | | [`key.rs`](miruken/src/key.rs#L13) |
 | `Timespan` (a duration formatted with a time layout) | `Timespan(Duration)`: `Display`, `FromStr`, serde as a string (`json` feature) | ✅ | Go's one use is the `logs` layout `15:04:05.000000`, the default here; `{:.N}` sets the fraction digits. Other layouts aren't supported. Days go in front (`1.02:00:00.000000`) where Go's clock wraps. | [`timespan.rs`](miruken/src/timespan.rs) |
-| `Predicate`, `CombinePredicates` | closures given to `Setup::exclude(..)`, which combine with "or" | ✅ | Only `ExcludeSpecs` uses them. | [`setup.rs`](miruken/src/setup.rs#L193) |
+| `Predicate`, `CombinePredicates` | closures given to `Setup::exclude(..)`, which combine with "or" | ✅ | Only `ExcludeSpecs` uses them. | [`setup.rs`](miruken/src/setup.rs#L194) |
 
 ## 2. Policies: `handles`, `provides`, `creates`, `maps`
 
 | Go | Rust | Status | Notes | Source |
 |---|---|---|---|---|
-| `handles.It`, `handles.Command/Request` | `#[handles]`, `composer.command(&c)`, `composer.request::<R>(&r)` | ✅ | | [`composer.rs`](miruken/src/composer.rs#L617)<br>[`macros`](miruken-macros/src/lib.rs#L726) |
-| `handles.CommandAll` | `composer.command_all(&c)` | ⚠️ | Async handlers run one after the other; Go overlaps them (TASKS M6, M7). | [`composer.rs`](miruken/src/composer.rs#L624) |
-| `handles.RequestAll[T]` / `ExecuteAll` | `composer.request_all::<R>(&r)`, `policy::<P>().request_all::<R>(&v)` | ⚠️ | Like Go, nothing handling it is `NotHandled`; handlers answering without a value add nothing. Async handlers run one after the other (TASKS M6, M7). | [`composer.rs`](miruken/src/composer.rs#L645)<br>[`composer.rs`](miruken/src/composer.rs#L1271) |
-| `provides.It`, `provides.Type/Key/All` | `#[provides]`, `resolve`, `require`, `resolve_key`, `resolve_all` | ⚠️ | `resolve_all` runs async providers one after the other (TASKS M6, M7). | [`composer.rs`](miruken/src/composer.rs#L476)<br>[`composer.rs`](miruken/src/composer.rs#L852) |
-| `provides.Single`, `context.Scoped`, `context.Rooted` | `#[handler(single \| scoped \| rooted)]`, `#[provides(single)]` | ✅ | | [`binding.rs`](miruken/src/binding.rs#L33) |
+| `handles.It`, `handles.Command/Request` | `#[handles]`, `composer.command(&c)`, `composer.request::<R>(&r)` | ✅ | | [`composer.rs`](miruken/src/composer.rs#L672)<br>[`macros`](miruken-macros/src/lib.rs#L726) |
+| `handles.CommandAll` | `composer.command_all(&c)` | ✅ | Async handlers overlap, as in Go. | [`composer.rs`](miruken/src/composer.rs#L683) |
+| `handles.RequestAll[T]` / `ExecuteAll` | `composer.request_all::<R>(&r)`, `policy::<P>().request_all::<R>(&v)` | ✅ | Like Go, nothing handling it is `NotHandled`; handlers answering without a value add nothing. Async handlers overlap. | [`composer.rs`](miruken/src/composer.rs#L704)<br>[`composer.rs`](miruken/src/composer.rs#L1333) |
+| `provides.It`, `provides.Type/Key/All` | `#[provides]`, `resolve`, `require`, `resolve_key`, `resolve_all` | ✅ | Async providers of `resolve_all` overlap. | [`composer.rs`](miruken/src/composer.rs#L862)<br>[`composer.rs`](miruken/src/composer.rs#L914) |
+| `provides.Single`, `context.Scoped`, `context.Rooted` | `#[handler(single \| scoped \| rooted)]`, `#[provides(single)]` | ✅ | | [`binding.rs`](miruken/src/binding.rs#L34) |
 | `provides.Explicit` | `Callback::explicit` (internal) | ✅ | Only inference uses it, as in Go; stored and layered values still answer for their declared traits. | [`callback.rs`](miruken/src/callback.rs#L87) |
 | Implied resolution (an instance answering for its own type and its interfaces) | registered instances through `implements`; stored (`Context::store`) and layered (`with`, `Setup::with`) values through declared upcasts | ✅ | Interfaces are declared (see variance). | [`context.rs`](miruken/src/context.rs)<br>[`layer.rs`](miruken/src/layer.rs) |
-| `creates.It`, `creates.New/Key/All`, several `creates.It` keys on one method | `#[creates]`, `#[creates(key = "a", key = "b")]` (one binding per key; the method reads the key from a `&HandleContext`), `composer.create::<T>()`, `composer.create_key::<T>("id")`, `policy::<Creates>().resolve_all` | ✅ | A method returning `Instance` answers with any type (Go's `any`). | [`policy.rs`](miruken/src/policy.rs#L91)<br>[`composer.rs`](miruken/src/composer.rs#L789) |
-| `maps.It`, `maps.Out[T]` | `#[maps]`, `composer.map::<R>(&v)` | ✅ | | [`policy.rs`](miruken/src/policy.rs#L82)<br>[`composer.rs`](miruken/src/composer.rs#L665) |
-| `maps.To(format, params)`, `maps.From(format)`, `maps.Format` (`Direction`, `FlipDirection`, rules Equals/StartsWith/EndsWith/Pattern/All) | `maps::Format` (a required `Constraint`), `#[maps(to = "..")]`/`#[maps(from = "..")]`, `composer.map_to::<R>(&v, "fmt")`/`map_from`, `Format::to("fmt").param(k, v)`, `Format::requested(ctx)` | ✅ | Pattern formats need the `regex` feature. Go records the binding's format on the callback (`Matched`) when a call uses a rule; the callback is read-only here. | [`maps.rs`](miruken/src/maps.rs#L98)<br>[`composer.rs`](miruken/src/composer.rs#L677) |
-| `maps.Into[T]` (map into an existing target) | `composer.map_into(&src, &mut target)`; a `#[maps]` method with a `&mut T` parameter fills it in place, otherwise a returned value replaces it | ✅ | The callback carries the target once: only the first binding that takes it can fill it. | [`composer.rs`](miruken/src/composer.rs#L742) |
-| `maps.All[T]` | `composer.map_all::<R, S>(&sources)` | ⚠️ | Maps each element, in order, as Go does. One element after the other (TASKS M7). | [`composer.rs`](miruken/src/composer.rs#L764) |
-| `maps.Key[T]` | `policy::<Maps>().request_to(&v, key)` | ✅ | | [`composer.rs`](miruken/src/composer.rs#L1290) |
+| `creates.It`, `creates.New/Key/All`, several `creates.It` keys on one method | `#[creates]`, `#[creates(key = "a", key = "b")]` (one binding per key; the method reads the key from a `&HandleContext`), `composer.create::<T>()`, `composer.create_key::<T>("id")`, `policy::<Creates>().resolve_all` | ✅ | A method returning `Instance` answers with any type (Go's `any`). | [`policy.rs`](miruken/src/policy.rs#L91)<br>[`composer.rs`](miruken/src/composer.rs#L850) |
+| `maps.It`, `maps.Out[T]` | `#[maps]`, `composer.map::<R>(&v)` | ✅ | | [`policy.rs`](miruken/src/policy.rs#L82)<br>[`composer.rs`](miruken/src/composer.rs#L724) |
+| `maps.To(format, params)`, `maps.From(format)`, `maps.Format` (`Direction`, `FlipDirection`, rules Equals/StartsWith/EndsWith/Pattern/All) | `maps::Format` (a required `Constraint`), `#[maps(to = "..")]`/`#[maps(from = "..")]`, `composer.map_to::<R>(&v, "fmt")`/`map_from`, `Format::to("fmt").param(k, v)`, `Format::requested(ctx)` | ✅ | Pattern formats need the `regex` feature. Go records the binding's format on the callback (`Matched`) when a call uses a rule; the callback is read-only here. | [`maps.rs`](miruken/src/maps.rs#L98)<br>[`composer.rs`](miruken/src/composer.rs#L736) |
+| `maps.Into[T]` (map into an existing target) | `composer.map_into(&src, &mut target)`; a `#[maps]` method with a `&mut T` parameter fills it in place, otherwise a returned value replaces it | ✅ | The callback carries the target once: only the first binding that takes it can fill it. | [`composer.rs`](miruken/src/composer.rs#L801) |
+| `maps.All[T]` | `composer.map_all::<R, S>(&sources)` | ✅ | Results keep the order of the elements. Async mappings overlap; Go overlaps them too, but then panics. | [`composer.rs`](miruken/src/composer.rs#L824) |
+| `maps.Key[T]` | `policy::<Maps>().request_to(&v, key)` | ✅ | | [`composer.rs`](miruken/src/composer.rs#L1352) |
 
 ## 3. Bindings, arguments, constructors
 
@@ -54,7 +54,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 |---|---|---|---|---|
 | Method bindings discovered by reflection | `#[handler]` + role attributes, checked at compile time | ✅ | | [`macros`](miruken-macros/src/lib.rs#L23)<br>[`binding.rs`](miruken/src/binding.rs) |
 | Function bindings (`FuncBinder`, `NewFuncBinding`) | role attributes on free functions (`#[handles] fn f(..)`) | ✅ | The function becomes a type, so it isn't callable directly; call it as `f::f(..)`. | [`macros`](miruken-macros/src/lib.rs#L447) |
-| `Constructor(...)`, `NoConstructor()`, `Init(...)` | `#[constructor]`, `#[handler(no_constructor)]`, `#[init]` | ✅ | | [`macros`](miruken-macros/src/lib.rs#L749)<br>[`binding.rs`](miruken/src/binding.rs#L21) |
+| `Constructor(...)`, `NoConstructor()`, `Init(...)` | `#[constructor]`, `#[handler(no_constructor)]`, `#[init]` | ✅ | | [`macros`](miruken-macros/src/lib.rs#L749)<br>[`binding.rs`](miruken/src/binding.rs#L22) |
 | Required dependency | `Arc<T>` | ✅ | Dependencies that wait overlap, as in Go. Those already started finish before a failure is returned. | [`dependency.rs`](miruken/src/dependency.rs#L14) |
 | `args.Optional` | `Option<Arc<T>>` | ✅ | | [`dependency.rs`](miruken/src/dependency.rs) |
 | Slice dependency | `Vec<Arc<T>>` | ✅ | Possibly empty. | [`dependency.rs`](miruken/src/dependency.rs) |
@@ -63,9 +63,9 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | Named constraint | `#[named("..")]`, `#[provides(named = "..")]`, `resolve_named` | ✅ | | [`constraint.rs`](miruken/src/constraint.rs#L152) |
 | Constraints on a dependency (`_ *struct{ Doctor }, doctor Person`) | `#[constraint(expr)]` on a parameter | ✅ | | [`dependency.rs`](miruken/src/dependency.rs#L54) |
 | `DependencyResolver` + struct-tag metadata | `#[resolver(R)]` + `#[meta(expr)]`, `DepSpec::metadata::<M>()` | ✅ | | [`dependency.rs`](miruken/src/dependency.rs#L256)<br>[`dependency.rs`](miruken/src/dependency.rs#L14) |
-| `Binding.Metadata()` (struct tags on a binding) | `#[meta(expr)]` on a method, `#[handler(meta(expr))]`; `Binding::metadata::<M>()`, `metadata_all::<M>()` | ✅ | Handler metadata follows each binding's own. | [`binding.rs`](miruken/src/binding.rs#L240)<br>[`binding.rs`](miruken/src/binding.rs#L496) |
+| `Binding.Metadata()` (struct tags on a binding) | `#[meta(expr)]` on a method, `#[handler(meta(expr))]`; `Binding::metadata::<M>()`, `metadata_all::<M>()` | ✅ | Handler metadata follows each binding's own. | [`binding.rs`](miruken/src/binding.rs#L241)<br>[`binding.rs`](miruken/src/binding.rs#L497) |
 | `*promise.Promise[T]` dependency | `Lazy<T>` | ✅ | resolved on demand, not a promise | [`dependency.rs`](miruken/src/dependency.rs#L191) |
-| `miruken.Handler` / `*context.Context` dependency | `Composer` / `Context` | ✅ | | [`composer.rs`](miruken/src/composer.rs#L120)<br>[`context.rs`](miruken/src/context.rs#L188) |
+| `miruken.Handler` / `*context.Context` dependency | `Composer` / `Context` | ✅ | | [`composer.rs`](miruken/src/composer.rs#L135)<br>[`context.rs`](miruken/src/context.rs#L188) |
 | `CallbackArg` (the callback as an argument) | `&HandleContext` (`callback()`), `&T` attachment, `key: &Key` | ✅ | | [`filter.rs`](miruken/src/filter.rs#L134) |
 | `args.FromOptions` | `FromOptions<T>` parameter, `Option<FromOptions<T>>` when optional | ✅ | Unresolved (the binding doesn't apply) when no layer has a `T`. | [`options.rs`](miruken/src/options.rs#L100) |
 | `UnresolvedArgError` | `Error::Unresolved { dependency, reason }` | ✅ | | [`error.rs`](miruken/src/error.rs#L13) |
@@ -82,8 +82,8 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | `Metadata` | `constraint::Metadata` (string keys and values); `meta(k = "v")` on bindings | ✅ | Go's keys and values are `any`; struct tags only ever give strings. | [`constraint.rs`](miruken/src/constraint.rs#L182) |
 | `Qualifier[T]` | `constraint::Qualifier<T>`; `qualifier = T` on bindings | ✅ | | [`constraint.rs`](miruken/src/constraint.rs#L233) |
 | Group constraint (validation groups) | `constraint::Group` (`group = ".."`) | ⚠️ | Implied: a callback's groups don't exclude bindings without groups, as before. Go skips bindings without groups when groups are requested (TASKS M9). | [`constraint.rs`](miruken/src/constraint.rs#L272) |
-| `ConstraintSource`, `CallbackBuilder.WithConstraints`, constraints passed to `Resolve`/`Command` | `Composer::with_constraint(c)` (a layer), `Callback::constrain`, `CallbackBuilder::constraint` | ✅ | A layer's constraints apply to the calls made through the composer, not to the nested calls of their handlers. | [`composer.rs`](miruken/src/composer.rs#L560) |
-| `ConstraintProvider`, binding constraints from struct tags, `Merge` | `Binding::constraint`, `named`/`meta`/`qualifier`/`for_type`/`for_graph`/`constraint = expr` on binding attributes | ✅ | `#[constructor(..)]` constraints also go on the `implements` bindings. | [`binding.rs`](miruken/src/binding.rs#L212)<br>[`macros`](miruken-macros/src/lib.rs#L307) |
+| `ConstraintSource`, `CallbackBuilder.WithConstraints`, constraints passed to `Resolve`/`Command` | `Composer::with_constraint(c)` (a layer), `Callback::constrain`, `CallbackBuilder::constraint` | ✅ | A layer's constraints apply to the calls made through the composer, not to the nested calls of their handlers. | [`composer.rs`](miruken/src/composer.rs#L615) |
+| `ConstraintProvider`, binding constraints from struct tags, `Merge` | `Binding::constraint`, `named`/`meta`/`qualifier`/`for_type`/`for_graph`/`constraint = expr` on binding attributes | ✅ | `#[constructor(..)]` constraints also go on the `implements` bindings. | [`binding.rs`](miruken/src/binding.rs#L213)<br>[`macros`](miruken-macros/src/lib.rs#L307) |
 | `constraint.First` | `constraint::first::<C>(..)`, `Binding::find_constraint::<C>()` | ✅ | | [`constraint.rs`](miruken/src/constraint.rs#L108) |
 | `provides.For[T]`, `provides.ForGraph[T]` | `constraint::For<T>`, `ForGraph<T>`; `#[provides(for_type = T)]`, `#[provides(for_graph = T)]` | ✅ | `T` matches a frame's requested key, the type a provider method returns, the handler a constructor builds, or a trait it declares with `implements`. | [`constraint.rs`](miruken/src/constraint.rs#L317)<br>[`constraint.rs`](miruken/src/constraint.rs#L355) |
 | `authorizes.Access(h, action, "fast")` (constraints on authorization) | `ctx.with_constraint(Named::new("fast")).authorize(&action)`, `#[policy(Authorizes, named = "fast")]` | ✅ | | [`security/authorizes.rs`](miruken/src/security/authorizes.rs#L52) |
@@ -93,25 +93,25 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | Go | Rust | Status | Notes | Source |
 |---|---|---|---|---|
 | `Filter`, `FilterProvider`, `Next` | `Filter`, `FilterSpec`, `Next::pipe` | ✅ | | [`filter.rs`](miruken/src/filter.rs#L64)<br>[`filter.rs`](miruken/src/filter.rs#L314)<br>[`filter.rs`](miruken/src/filter.rs#L200) |
-| Handler, method and global filters; `Order`; `Required` | `#[handler(filters(..))]`, method `filters(..)`, `Setup::filter`, ordering, `required` | ✅ | | [`filter.rs`](miruken/src/filter.rs)<br>[`setup.rs`](miruken/src/setup.rs#L128) |
+| Handler, method and global filters; `Order`; `Required` | `#[handler(filters(..))]`, method `filters(..)`, `Setup::filter`, ordering, `required` | ✅ | | [`filter.rs`](miruken/src/filter.rs)<br>[`setup.rs`](miruken/src/setup.rs#L129) |
 | `SkipFilters` | `skip_filters` | ✅ | | [`filter.rs`](miruken/src/filter.rs) |
 | `ProvideFilters` / `UseFilters` applied per call through `BuildUp` | `ctx.use_filters([spec, ..])` | ✅ | Added to every binding a call reaches, except `Provides`, which never runs filters. | [`filter.rs`](miruken/src/filter.rs#L535) |
 | `FilterStage`, `FilterStageLogging`, `FilterStageAuthorization`, `FilterStageValidation` | `filter::stage::{FILTER, LOGGING, AUTHORIZATION, VALIDATION}` | ✅ | Same values, used by the built-in filters. | [`filter.rs`](miruken/src/filter.rs#L17) |
 | `FilteredScope`: `AddFilters` / `RemoveFilters` / `RemoveAllFilters` | `FilterSet` (`add`, `remove`, `clear`) in a handler field, `#[handler(filters_from = field)]` | ✅ | Per handler instance rather than per binding: bindings are immutable. | [`filter.rs`](miruken/src/filter.rs#L435) |
 | `Next.Pipe(values..)`, `PipeAwait`, `PipeComposer` | `next.pipe()`, `next.pipe_with(composer)` | ✅ | Values are passed with `ctx.composer().with(v)`; `Next.Handle` is a call on the composer. | [`filter.rs`](miruken/src/filter.rs#L260) |
 | `Abort`, `Fail` helpers | `next.abort()`, `next.fail(error)` | ✅ | `abort` means not handled rather than a `RejectedError`. | [`filter.rs`](miruken/src/filter.rs#L281) |
-| `FilterOptions`, `DisableFilters`, `EnableFilters` | `FilterOptions` (an `Options` type), `ctx.skip_filters()`, `ctx.enable_filters()` | ✅ | An explicit setting overrides the binding's `skip_filters`, as in Go's `orderFilters`. | [`filter.rs`](miruken/src/filter.rs#L503)<br>[`binding.rs`](miruken/src/binding.rs#L181) |
+| `FilterOptions`, `DisableFilters`, `EnableFilters` | `FilterOptions` (an `Options` type), `ctx.skip_filters()`, `ctx.enable_filters()` | ✅ | An explicit setting overrides the binding's `skip_filters`, as in Go's `orderFilters`. | [`filter.rs`](miruken/src/filter.rs#L503)<br>[`binding.rs`](miruken/src/binding.rs#L182) |
 
 ## 6. Builders, options, semantics (`build.go`, `options.go`, `semantics.go`, `provider.go`)
 
 | Go | Rust | Status | Notes | Source |
 |---|---|---|---|---|
-| `Builder`, `BuilderFunc`, `BuildUp(h, builders...)`, `ComposeBuilders`, `PipeBuilders` | builder methods on `Composer` that each return a composer with one more layer: `ctx.with(v).best_effort().with_options(o)` | ✅ | Chaining is composing; a layer lives as long as its composer and the composers handed to handlers from it. | [`layer.rs`](miruken/src/layer.rs#L429)<br>[`composer.rs`](miruken/src/composer.rs#L150) |
-| `With(values...)` / `NewProvider` | `ctx.with(v)`, `with_shared(arc)` | ✅ | Matched by type (a trait object through `with_shared`), captive for a `single` like a stored value. | [`composer.rs`](miruken/src/composer.rs#L500) |
+| `Builder`, `BuilderFunc`, `BuildUp(h, builders...)`, `ComposeBuilders`, `PipeBuilders` | builder methods on `Composer` that each return a composer with one more layer: `ctx.with(v).best_effort().with_options(o)` | ✅ | Chaining is composing; a layer lives as long as its composer and the composers handed to handlers from it. | [`layer.rs`](miruken/src/layer.rs#L430)<br>[`composer.rs`](miruken/src/composer.rs#L165) |
+| `With(values...)` / `NewProvider` | `ctx.with(v)`, `with_shared(arc)` | ✅ | Matched by type (a trait object through `with_shared`), captive for a `single` like a stored value. | [`composer.rs`](miruken/src/composer.rs#L555) |
 | `Options`, `Option[T]`, `GetOptions`, `GetOptionsInto`, `MergeOptions` | `Options` trait with `#[derive(Options)]` (`Option<T>` fills, `Vec` appends, zero values fill), `ctx.with_options(o)`, `options::<T>()`, `options_into(&mut t)` | ✅ | Go's reflection errors (nil or non-struct options) are compile errors. `HttpOptions` and `AuthorizeOptions` are options; login module options are a `with` value, as in Go. | [`options.rs`](miruken/src/options.rs#L46)<br>[`macros`](miruken-macros/src/lib.rs#L1661) |
-| `CallbackSemantics`: `BestEffort`, `Broadcast`, `Notify`, `CallWith`, `GetSemantics` | `ctx.best_effort()`, `broadcast()`, `notify()`, `call_with(Semantics)`, `semantics()` | ⚠️ | They apply to the whole call wherever the layer is, and not to nested calls. A best-effort request with no answer fails with `NoResponse` (Go returns a zero value). `publish` uses `notify`. An `Option` form is planned (TASKS M10). | [`layer.rs`](miruken/src/layer.rs#L267)<br>[`composer.rs`](miruken/src/composer.rs#L568) |
-| `AddHandlers` / `AppendHandlers` / `InsertHandlers` / `RemoveHandlers` / `ResetHandlers` / `MutableHandlers` | `ctx.with_handler(h)`, `with_handlers([..])`, `HandlerList` (`append`, `insert`, `remove::<T>`, `reset`, `clear`) as a layer (`with_handler_list`) or a context's own (`ctx.handlers()`, `insert_handler`, `remove_handler::<T>`) | ✅ | Removal matches the handler's type, not an instance. `HandlerInstance::raw` takes a hand-written `Handler`. | [`layer.rs`](miruken/src/layer.rs#L174)<br>[`context.rs`](miruken/src/context.rs#L791) |
-| `FilterFunc`, `ProceedFunc`, `Reentrant` | `Interceptor` trait, `Proceed`, `ctx.intercept(i)` / `ctx.reentrant(i)` | ✅ | A trait rather than a closure (a closure can't return a future borrowing its arguments). Nested calls skip a non-reentrant interceptor, as Go's `Composition` does. | [`layer.rs`](miruken/src/layer.rs#L362) |
+| `CallbackSemantics`: `BestEffort`, `Broadcast`, `Notify`, `CallWith`, `GetSemantics` | `ctx.best_effort()`, `broadcast()`, `notify()`, `call_with(Semantics)`, `semantics()` | ⚠️ | They apply to the whole call wherever the layer is, and not to nested calls. A best-effort request with no answer fails with `NoResponse` (Go returns a zero value). `publish` uses `notify`. An `Option` form is planned (TASKS M10). | [`layer.rs`](miruken/src/layer.rs#L268)<br>[`composer.rs`](miruken/src/composer.rs#L623) |
+| `AddHandlers` / `AppendHandlers` / `InsertHandlers` / `RemoveHandlers` / `ResetHandlers` / `MutableHandlers` | `ctx.with_handler(h)`, `with_handlers([..])`, `HandlerList` (`append`, `insert`, `remove::<T>`, `reset`, `clear`) as a layer (`with_handler_list`) or a context's own (`ctx.handlers()`, `insert_handler`, `remove_handler::<T>`) | ✅ | Removal matches the handler's type, not an instance. `HandlerInstance::raw` takes a hand-written `Handler`. | [`layer.rs`](miruken/src/layer.rs#L175)<br>[`context.rs`](miruken/src/context.rs#L803) |
+| `FilterFunc`, `ProceedFunc`, `Reentrant` | `Interceptor` trait, `Proceed`, `ctx.intercept(i)` / `ctx.reentrant(i)` | ✅ | A trait rather than a closure (a closure can't return a future borrowing its arguments). Nested calls skip a non-reentrant interceptor, as Go's `Composition` does. | [`layer.rs`](miruken/src/layer.rs#L363) |
 | `SuppressDispatch` | none | ➖ | Layers never dispatch to themselves as plain instances, so there is nothing to suppress. | — |
 | `CanInfer`, `CanBatch`, `CanFilter`, `CanDispatch` callback opt-outs | none (internal checks) | ➖ | Semantics and options are composer state, not callbacks, so inference, batching and filters never see them. | — |
 
@@ -119,47 +119,47 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 
 | Go | Rust | Status | Notes | Source |
 |---|---|---|---|---|
-| `setup.New(..)`, `Builder` | `Setup::new()` | ✅ | | [`setup.rs`](miruken/src/setup.rs#L54) |
-| `Specs(..)` | `.handler::<T>()` | ✅ | | [`setup.rs`](miruken/src/setup.rs#L60) |
-| `go:generate miruken` (`cmd/miruken`) | `.discover()` (`discover` feature, link-time `inventory`) | ✅ | | [`setup.rs`](miruken/src/setup.rs#L239) |
-| `Handlers(..)` | `.instance(h)`, `.shared(arc)`, `.raw(h)` | ✅ | | [`setup.rs`](miruken/src/setup.rs#L98) |
-| `Filters(..)` | `.filter::<F>()`, `.filter_spec(..)` | ✅ | | [`setup.rs`](miruken/src/setup.rs#L128) |
-| `WithoutInference()` | `.without_inference()` | ✅ | | [`setup.rs`](miruken/src/setup.rs#L260) |
-| `Context()` | `.try_build()`, `.build()` (panics on errors), `.start()` (runs bootstraps) | ✅ | | [`setup.rs`](miruken/src/setup.rs#L315)<br>[`bootstrap.rs`](miruken/src/bootstrap.rs#L274) |
-| `Feature`, `Install(*Builder) error` | `Feature` trait: `install(self, Setup) -> Setup`; `Setup::fail(error)` | ✅ | Errors are joined in `Error::Multiple`. | [`feature.rs`](miruken/src/feature.rs#L56)<br>[`setup.rs`](miruken/src/setup.rs#L154) |
+| `setup.New(..)`, `Builder` | `Setup::new()` | ✅ | | [`setup.rs`](miruken/src/setup.rs#L55) |
+| `Specs(..)` | `.handler::<T>()` | ✅ | | [`setup.rs`](miruken/src/setup.rs#L61) |
+| `go:generate miruken` (`cmd/miruken`) | `.discover()` (`discover` feature, link-time `inventory`) | ✅ | | [`setup.rs`](miruken/src/setup.rs#L240) |
+| `Handlers(..)` | `.instance(h)`, `.shared(arc)`, `.raw(h)` | ✅ | | [`setup.rs`](miruken/src/setup.rs#L99) |
+| `Filters(..)` | `.filter::<F>()`, `.filter_spec(..)` | ✅ | | [`setup.rs`](miruken/src/setup.rs#L129) |
+| `WithoutInference()` | `.without_inference()` | ✅ | | [`setup.rs`](miruken/src/setup.rs#L261) |
+| `Context()` | `.try_build()`, `.build()` (panics on errors), `.start()` (runs bootstraps) | ✅ | | [`setup.rs`](miruken/src/setup.rs#L316)<br>[`bootstrap.rs`](miruken/src/bootstrap.rs#L274) |
+| `Feature`, `Install(*Builder) error` | `Feature` trait: `install(self, Setup) -> Setup`; `Setup::fail(error)` | ✅ | Errors are joined in `Error::Multiple`. | [`feature.rs`](miruken/src/feature.rs#L56)<br>[`setup.rs`](miruken/src/setup.rs#L155) |
 | `FeatureFunc` | any `FnOnce(Setup) -> Setup` | ✅ | | [`feature.rs`](miruken/src/feature.rs#L119) |
-| `DependsOn()` + level-order `installGraph` | `Feature::depends_on()`; features install at build, breadth first | ✅ | | [`feature.rs`](miruken/src/feature.rs#L44)<br>[`setup.rs`](miruken/src/setup.rs#L343) |
+| `DependsOn()` + level-order `installGraph` | `Feature::depends_on()`; features install at build, breadth first | ✅ | | [`feature.rs`](miruken/src/feature.rs#L44)<br>[`setup.rs`](miruken/src/setup.rs#L344) |
 | `FeatureSet(..)` | tuples, `Vec<F>`, `Vec<Box<dyn DynFeature>>` | ✅ | | [`feature.rs`](miruken/src/feature.rs#L141) |
 | `Tag(tag)` (install once) | `Feature::tag()`, by default the type | ✅ | A duplicate is dropped with its dependencies. | [`feature.rs`](miruken/src/feature.rs#L71) |
-| `AfterInstall(*Builder, Handler)` | `Setup::after_install(\|ctx\| ..)`, called in `install` | ✅ | A dependency's hook runs too. | [`setup.rs`](miruken/src/setup.rs#L163) |
+| `AfterInstall(*Builder, Handler)` | `Setup::after_install(\|ctx\| ..)`, called in `install` | ✅ | A dependency's hook runs too. | [`setup.rs`](miruken/src/setup.rs#L164) |
 | `Bootstrap` (`Startup`/`Shutdown`, `Options{StartupTimeout, ShutdownTimeout}`), `ContextAsync()` | `Bootstrap`, `BootstrapOptions`, `Setup::bootstrap`, `Setup::start().await`, `Context::shutdown().await` | ✅ | `end()` on the root also shuts down, without returning failures. After a failed startup, the started ones are shut down. | [`bootstrap.rs`](miruken/src/bootstrap.rs#L59)<br>[`bootstrap.rs`](miruken/src/bootstrap.rs#L307) |
-| `ExcludeSpecs(..)`, `CombinePredicates` | `Setup::exclude(..)`; several combine with "or" | ✅ | | [`setup.rs`](miruken/src/setup.rs#L193) |
-| `Observers` (`HandlerInfoObserver`, `BindingCreated`) | `Setup::observe(..)` | ✅ | Called once per handler, with its bindings. | [`setup.rs`](miruken/src/setup.rs#L231) |
+| `ExcludeSpecs(..)`, `CombinePredicates` | `Setup::exclude(..)`; several combine with "or" | ✅ | | [`setup.rs`](miruken/src/setup.rs#L194) |
+| `Observers` (`HandlerInfoObserver`, `BindingCreated`) | `Setup::observe(..)` | ✅ | Called once per handler, with its bindings. | [`setup.rs`](miruken/src/setup.rs#L232) |
 | `Parsers`, `Factory` | none | ➖ | The macro builds descriptors. | [`macros`](miruken-macros/src/lib.rs#L23) |
-| `With(..)`, `Options(..)`, `Builders(..)` on the builder | `Setup::with(v)`, `with_shared(arc)`, `with_options(o)` | ✅ | Root layers of the built context, seen by its children. `Builders(..)` has no separate form: chain the composer's builder methods. | [`setup.rs`](miruken/src/setup.rs#L267) |
+| `With(..)`, `Options(..)`, `Builders(..)` on the builder | `Setup::with(v)`, `with_shared(arc)`, `with_options(o)` | ✅ | Root layers of the built context, seen by its children. `Builders(..)` has no separate form: chain the composer's builder methods. | [`setup.rs`](miruken/src/setup.rs#L268) |
 
 ## 8. Inference (`infer.go`)
 
 | Go | Rust | Status | Notes | Source |
 |---|---|---|---|---|
-| `inferenceHandler`: resolve the handler type (greedy, explicit) and dispatch to each instance | `Registry::infer`, bindings indexed by policy and key | ✅ | | [`setup.rs`](miruken/src/setup.rs#L466)<br>[`setup.rs`](miruken/src/setup.rs#L547) |
+| `inferenceHandler`: resolve the handler type (greedy, explicit) and dispatch to each instance | `Registry::infer`, bindings indexed by policy and key | ✅ | | [`setup.rs`](miruken/src/setup.rs#L467)<br>[`setup.rs`](miruken/src/setup.rs#L552) |
 | Once per handler type per dispatch (`inferenceGuard`) | first matching binding infers; the rest are skipped | ✅ | | [`setup.rs`](miruken/src/setup.rs#L476) |
-| Constructors linked directly | `Source::Construct` | ✅ | | [`binding.rs`](miruken/src/binding.rs#L335) |
+| Constructors linked directly | `Source::Construct` | ✅ | | [`binding.rs`](miruken/src/binding.rs#L336) |
 
 ## 9. Context (`context` package, `graph.go`, `axis.go`)
 
 | Go | Rust | Status | Notes | Source |
 |---|---|---|---|---|
 | `context.New`, `NewChild`, `Parent` | `Setup::build()`, `ctx.child()`, `ctx.parent()` | ✅ | | [`context.rs`](miruken/src/context.rs#L188)<br>[`context.rs`](miruken/src/context.rs#L198) |
-| `Store` | `ctx.store(v)`, `store_shared(arc)` | ✅ | | [`context.rs`](miruken/src/context.rs#L760) |
-| `AddHandlers` on a context | `add_handler`, `add_shared_handler`, `insert_handler`, `remove_handler::<T>`, `handlers()` | ✅ | Visible to the context and its descendants. | [`context.rs`](miruken/src/context.rs#L777) |
-| `End(reason)`, `Dispose`, `State` | `ctx.end()`, `end_with(EndReason)`, `dispose()`, `state()` (`ContextState`), `is_ended()` | ✅ | A reason is an enum with a `Custom` case. Ending cascades to children. | [`context.rs`](miruken/src/context.rs#L832)<br>[`context.rs`](miruken/src/context.rs#L983)<br>[`context.rs`](miruken/src/context.rs#L54) |
-| `Children`, `HasChildren`, `Root` | `ctx.children()`, `has_children()`, `root()` | ✅ | Children are held weakly: a dropped child leaves the list. | [`context.rs`](miruken/src/context.rs#L725)<br>[`context.rs`](miruken/src/context.rs#L719) |
-| `Unwind`, `UnwindToRoot` | `ctx.unwind()`, `unwind_to_root()` | ✅ | The reason is always `EndReason::Unwound`. | [`context.rs`](miruken/src/context.rs#L971)<br>[`context.rs`](miruken/src/context.rs#L978) |
-| `Observe` + `Ending`/`Ended`/`ChildEnding`/`ChildEnded`/`Changing`/`Changed` observers | `ctx.observe(impl ContextObserver)` → `Subscription`, `on_ending(..)` and the like for closures; `ContextualObserver` for `Changing`/`Changed` | ✅ | One trait with default methods. An observer of an ended context is told `AlreadyEnded` at once. | [`context.rs`](miruken/src/context.rs#L121)<br>[`context.rs`](miruken/src/context.rs#L903)<br>[`contextual.rs`](miruken/src/contextual.rs#L22) |
+| `Store` | `ctx.store(v)`, `store_shared(arc)` | ✅ | | [`context.rs`](miruken/src/context.rs#L772) |
+| `AddHandlers` on a context | `add_handler`, `add_shared_handler`, `insert_handler`, `remove_handler::<T>`, `handlers()` | ✅ | Visible to the context and its descendants. | [`context.rs`](miruken/src/context.rs#L789) |
+| `End(reason)`, `Dispose`, `State` | `ctx.end()`, `end_with(EndReason)`, `dispose()`, `state()` (`ContextState`), `is_ended()` | ✅ | A reason is an enum with a `Custom` case. Ending cascades to children. | [`context.rs`](miruken/src/context.rs#L844)<br>[`context.rs`](miruken/src/context.rs#L995)<br>[`context.rs`](miruken/src/context.rs#L54) |
+| `Children`, `HasChildren`, `Root` | `ctx.children()`, `has_children()`, `root()` | ✅ | Children are held weakly: a dropped child leaves the list. | [`context.rs`](miruken/src/context.rs#L737)<br>[`context.rs`](miruken/src/context.rs#L731) |
+| `Unwind`, `UnwindToRoot` | `ctx.unwind()`, `unwind_to_root()` | ✅ | The reason is always `EndReason::Unwound`. | [`context.rs`](miruken/src/context.rs#L983)<br>[`context.rs`](miruken/src/context.rs#L990) |
+| `Observe` + `Ending`/`Ended`/`ChildEnding`/`ChildEnded`/`Changing`/`Changed` observers | `ctx.observe(impl ContextObserver)` → `Subscription`, `on_ending(..)` and the like for closures; `ContextualObserver` for `Changing`/`Changed` | ✅ | One trait with default methods. An observer of an ended context is told `AlreadyEnded` at once. | [`context.rs`](miruken/src/context.rs#L121)<br>[`context.rs`](miruken/src/context.rs#L915)<br>[`contextual.rs`](miruken/src/contextual.rs#L22) |
 | `Contextual`, `ContextualBase`, `ChangeContext` | trait `Contextual`, `ContextualBase` (`change_context`, `observe`, `end_context`), `ContextualObserver`, `#[handler(scoped, contextual)]` | ✅ | Scoped instances get their context on creation and lose it on end. | [`contextual.rs`](miruken/src/contextual.rs) |
 | `TraversingAxis` (Self, Root, Child, Sibling, Ancestor, Descendant, DescendantReverse, SelfOrChild, SelfOrSibling, SelfOrAncestor, SelfOrDescendant, SelfOrDescendantReverse, SelfSiblingOrAncestor) | `TraversingAxis` (`Itself`, `Root`, .. `SelfSiblingOrAncestor`) | ✅ | All 13 axes. | [`graph.rs`](miruken/src/graph.rs#L16) |
-| `HandleAxis`, `Axis(..)` builder, `HandlerAxis` | `ctx.handle_axis(axis, cb, greedy)`, `ctx.axis(axis)` | ✅ | One builder takes the axis. The registered handlers are consulted once, after the contexts on the axis. | [`context.rs`](miruken/src/context.rs#L749)<br>[`composer.rs`](miruken/src/composer.rs#L551) |
+| `HandleAxis`, `Axis(..)` builder, `HandlerAxis` | `ctx.handle_axis(axis, cb, greedy)`, `ctx.axis(axis)` | ✅ | One builder takes the axis. The registered handlers are consulted once, after the contexts on the axis. | [`context.rs`](miruken/src/context.rs#L761)<br>[`composer.rs`](miruken/src/composer.rs#L606) |
 | `Traversing`, `Traverse`, `TraversePreOrder` / `PostOrder` / `LevelOrder` / `ReverseLevelOrder`, `TraversalVisitor`, `TraversalCircularityError` | `Traversing` trait: `traverse(axis, ..)`, `traverse_pre_order` / `post_order` / `level_order` / `reverse_level_order`; visitors return `ControlFlow`; `Error::TraversalCycle` | ✅ | `Break` ends the whole walk. | [`graph.rs`](miruken/src/graph.rs#L55)<br>[`graph.rs`](miruken/src/graph.rs#L63)<br>[`error.rs`](miruken/src/error.rs#L29) |
 | `Disposable` (disposed when the context ends) | `Disposable` with `#[handler(scoped, disposable)]`; `ctx.dispose()` | ✅ | Disposed in reverse creation order when the context ends (or is dropped), then the cache is cleared. | [`context.rs`](miruken/src/context.rs) |
 
@@ -167,8 +167,8 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 
 | Go | Rust | Status | Notes | Source |
 |---|---|---|---|---|
-| Transient, `Single`, `Scoped`, `Rooted` | `Lifestyle::{Transient, Single, Scoped, Rooted}` | ✅ | | [`binding.rs`](miruken/src/binding.rs#L33) |
-| Captive checks | `Error::Captive` for a `single` or `rooted` holder of a `scoped` instance, `Lazy<T>` included | ✅ | An error naming both types, where Go finds nothing. Also for stored and per-call values. | [`composer.rs`](miruken/src/composer.rs#L250)<br>[`binding.rs`](miruken/src/binding.rs#L662) |
+| Transient, `Single`, `Scoped`, `Rooted` | `Lifestyle::{Transient, Single, Scoped, Rooted}` | ✅ | | [`binding.rs`](miruken/src/binding.rs#L34) |
+| Captive checks | `Error::Captive` for a `single` or `rooted` holder of a `scoped` instance, `Lazy<T>` included | ✅ | An error naming both types, where Go finds nothing. Also for stored and per-call values. | [`composer.rs`](miruken/src/composer.rs#L265)<br>[`binding.rs`](miruken/src/binding.rs#L677) |
 | Custom lifestyles (`LifestyleProvider`, `LifestyleInit`) | `LifestyleProvider` trait, `lifestyle = L` on a handler, constructor or provider | ✅ | Inactive contexts are `Error::ScopeInactive`. | [`lifestyle.rs`](miruken/src/lifestyle.rs#L64) |
 
 ## 11. Effects and cascades (`effect.go`, `effect`, `cascade`)
@@ -200,7 +200,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 |---|---|---|---|---|
 | `validates.It`, `Outcome`, groups, `Required` filter, output validation | `#[validates]`, `Validation`, `Outcome`, `group = ".."`, `filter()`, `filter_output()` | ⚠️ | Requested groups don't exclude validators without one (TASKS M9). | [`validates.rs`](miruken/src/validates.rs#L65)<br>[`validates.rs`](miruken/src/validates.rs#L132)<br>[`validates.rs`](miruken/src/validates.rs#L471) |
 | `SetValidationOutcome` on the source | `ValidationAware::set_validation_outcome`, for types declaring `#[implements(dyn ValidationAware)]` | ✅ | Takes `&self`, since sources are shared references: store the outcome behind a `Mutex`. | [`validates.rs`](miruken/src/validates.rs#L349) |
-| `OpenValidator` finding `ValidateMe` by reflection | the `ValidateMe` trait with `Setup::validate_me::<T>()`, or a `#[validates]` method on `&dyn ValidateMe` for every type declaring it | ✅ | Registered or declared per type, since traits can't be detected at runtime. | [`validates.rs`](miruken/src/validates.rs#L377)<br>[`setup.rs`](miruken/src/setup.rs#L119) |
+| `OpenValidator` finding `ValidateMe` by reflection | the `ValidateMe` trait with `Setup::validate_me::<T>()`, or a `#[validates]` method on `&dyn ValidateMe` for every type declaring it | ✅ | Registered or declared per type, since traits can't be detected at runtime. | [`validates.rs`](miruken/src/validates.rs#L377)<br>[`setup.rs`](miruken/src/setup.rs#L120) |
 | `validates/go` (govalidator) | `validates::validator` (the `validator` crate) | ✅ | registered per type | [`validates/validator.rs`](miruken/src/validates/validator.rs#L45) |
 | `validates/play` (play-validator, `WithRules`, `Validate1..9`) | `validates::garde` (the `garde` crate) | ⚠️ | `UseTranslator` is missing (TASKS M11). | [`validates/garde.rs`](miruken/src/validates/garde.rs#L41) |
 
@@ -284,7 +284,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 
 ## Summary
 
-The ⚠️ rows above are the known gaps. Tasks M6 to M12 in `TASKS.md` close them. Every case of miruken-go's tests has a Rust test, or a
+The ⚠️ rows above are the known gaps. Tasks M8 to M12 in `TASKS.md` close them. Every case of miruken-go's tests has a Rust test, or a
 comment in the nearest Rust test file saying why it can't apply; the README's Tests section lists those.
 
 Not ported, because Rust can't express it or makes it moot (➖):

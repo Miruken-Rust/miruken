@@ -14,6 +14,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::binding::Source;
+use crate::callback::offer_each;
 use crate::composer::DynHandler;
 use crate::constraint::Constraint;
 use crate::{
@@ -589,24 +590,30 @@ pub(crate) fn walk<'a>(
                 }
                 HandleResult::from(cb.receive(Outcome::Value(value)))
             }
-            Layer::Handlers(handlers) => {
-                let result = composer
-                    .dispatch_instances(handlers.iter(), cb, greedy)
-                    .await;
-                match captive(composer, cb, &result) {
-                    Some(captive) => return captive,
-                    None => result,
-                }
-            }
-            Layer::List(list) => {
-                let handlers = list.handlers();
-                let result = composer
-                    .dispatch_instances(handlers.iter(), cb, greedy)
-                    .await;
-                match captive(composer, cb, &result) {
-                    Some(captive) => return captive,
-                    None => result,
-                }
+            Layer::Handlers(_) | Layer::List(_) => {
+                let listed;
+                let handlers: &[HandlerInstance] = match &node.layer {
+                    Layer::Handlers(handlers) => handlers,
+                    Layer::List(list) => {
+                        listed = list.handlers();
+                        &listed
+                    }
+                    _ => &[],
+                };
+                // The layer's handlers, then what is below it.
+                let mut own = [true, false].into_iter();
+                return offer_each!(
+                    cb,
+                    greedy: greedy,
+                    forks: greedy && !handlers.is_empty(),
+                    next: |_| own.next(),
+                    offer: |own, cb| if own {
+                        let result = composer.dispatch_instances(handlers, cb, greedy).await;
+                        captive(composer, cb, &result).unwrap_or(result)
+                    } else {
+                        walk(composer, next, boundary, fresh, axis, cb, greedy).await
+                    },
+                );
             }
             Layer::Semantics(_) | Layer::Options(_) | Layer::Constraint(_) | Layer::Axis(_) => {
                 return walk(composer, next, boundary, fresh, axis, cb, greedy).await;

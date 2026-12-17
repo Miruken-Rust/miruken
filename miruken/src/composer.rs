@@ -4,14 +4,16 @@ use std::fmt;
 use std::future::Future;
 use std::sync::{Arc, OnceLock};
 
+use futures::FutureExt;
+
 use crate::api::stash::{Lookup, StashFrame};
 use crate::batch::BatchState;
-use crate::callback::Target;
+use crate::callback::{offer_each, Target};
 use crate::constraint::Constraint;
 use crate::context::Scope;
 use crate::layer::{self, Layer, LayerNode};
 use crate::maps::{Direction, Format, IntoFormat};
-use crate::rt::InstanceCell;
+use crate::rt::{overlap, InstanceCell};
 use crate::upcast::Upcasts;
 use crate::waits::{BuildGuard, Building};
 use std::marker::PhantomData;
@@ -25,6 +27,9 @@ use crate::{
 
 /// Anything that can accept callbacks. Implement it directly for a hand-written
 /// handler (Go's `Handle(callback, greedy, composer)` method).
+///
+/// In a greedy call each handler gets its own copy of the callback: the results it finds
+/// there are its own, not those of the handlers before it.
 ///
 /// Register one with [`Setup::raw`](crate::Setup::raw).
 ///
@@ -96,6 +101,16 @@ pub(crate) struct FrameOwner {
     pub(crate) key: Key,
     /// The traits the handler declares with `implements`.
     pub(crate) implements: Arc<[Key]>,
+}
+
+/// Where [`Composer::handle_context`] offers a callback, in order.
+enum Place {
+    /// The batchers that are also handlers.
+    Batch,
+    /// The contexts on the axis: their stored values and added handlers.
+    Contexts,
+    /// The registered handlers.
+    Registry,
 }
 
 struct Frame {
@@ -275,17 +290,6 @@ impl Composer {
     ) -> HandleResult {
         let mut result = HandleResult::NOT_HANDLED;
         let provides = cb.policy().is::<Provides>();
-        // Batchers that are also handlers see callbacks first (Go's `batchHandler.Handle`).
-        if !provides {
-            if let Some(handlers) = self.batch.as_ref().map(|b| b.handlers()) {
-                if !handlers.is_empty() {
-                    result = self.dispatch_instances(handlers.iter(), cb, greedy).await;
-                    if result.is_stop() || (result.is_handled() && !greedy) {
-                        return result;
-                    }
-                }
-            }
-        }
         // Whether to offer the values stored in contexts.
         let mut stored = provides;
         if provides {
@@ -308,47 +312,100 @@ impl Composer {
                 _ => {}
             }
         }
-        // Values stored in and handlers added to the contexts on the axis (Go's
-        // `Context.HandleAxis`). The default, self or ancestors, offers every stored
-        // value before any added handler.
+        // Batchers that are also handlers see callbacks first (Go's `batchHandler.Handle`).
+        let batch = match &self.batch {
+            Some(batch) if !provides => batch.handlers(),
+            _ => Vec::new(),
+        };
+        let places = [
+            (!batch.is_empty()).then_some(Place::Batch),
+            Some(Place::Contexts),
+            Some(Place::Registry),
+        ];
+        let mut places = places.into_iter().flatten();
+        let batch = batch.as_slice();
+        // Stored values don't wait. Without added handlers, only the registry might.
+        let forks = greedy
+            && (!batch.is_empty()
+                || axis != TraversingAxis::SelfOrAncestor
+                || self.scope.has_handlers());
+        result.or(offer_each!(
+            cb,
+            greedy: greedy,
+            forks: forks,
+            next: |_| places.next(),
+            offer: |place, cb| match place {
+                Place::Batch => self.dispatch_instances(batch, cb, greedy).await,
+                Place::Contexts => self.handle_contexts(cb, greedy, axis, stored).await,
+                Place::Registry => self.handler.dyn_handle(cb, greedy, self).await,
+            },
+        ))
+    }
+
+    /// Values stored in (if `stored`) and handlers added to the contexts on `axis` (Go's
+    /// `Context.HandleAxis`). The default, self or ancestors, offers every stored value
+    /// before any added handler.
+    async fn handle_contexts(
+        &self,
+        cb: &mut Callback<'_>,
+        greedy: bool,
+        axis: TraversingAxis,
+        stored: bool,
+    ) -> HandleResult {
+        let provides = cb.policy().is::<Provides>();
         let scopes = match self.axis_scopes(axis) {
             Ok(scopes) => scopes,
-            Err(e) => return result.with_error(e),
+            Err(e) => return HandleResult::NOT_HANDLED.with_error(e),
         };
         // Under a `rooted` holder, where a value comes from matters: only the root's
         // own values may go into it.
         let rooted_holder =
             provides && matches!(self.captive_holder(), Some((_, Lifestyle::Rooted)));
-        let r = match scopes {
+        let result = match scopes {
             None if rooted_holder => self.handle_ancestors_checked(cb, greedy, stored).await,
             None => self.handle_ancestors(cb, greedy, stored).await,
             Some(scopes) => {
-                let mut r = HandleResult::NOT_HANDLED;
-                for scope in scopes {
-                    if r.is_stop() || (r.is_handled() && !greedy) {
-                        break;
-                    }
-                    let own = self.handle_scope(&scope, cb, greedy, stored).await;
-                    if rooted_holder && own.is_handled() {
-                        if let Some(captive) = self.captive_in(cb, Some(&scope)) {
-                            return captive;
-                        }
-                    }
-                    r = r.or(own);
-                }
-                r
+                let forks = greedy && scopes.len() > 1;
+                let mut scopes = scopes.iter();
+                offer_each!(
+                    cb,
+                    greedy: greedy,
+                    forks: forks,
+                    next: |_| scopes.next(),
+                    offer: |scope, cb| {
+                        let own = self.handle_scope(scope, cb, greedy, stored).await;
+                        self.checked(own, rooted_holder, cb, scope)
+                    },
+                )
             }
         };
         if !rooted_holder {
-            if let Some(captive) = r.is_handled().then(|| self.captive(cb, provides)).flatten() {
+            if let Some(captive) = result
+                .is_handled()
+                .then(|| self.captive(cb, provides))
+                .flatten()
+            {
                 return captive;
             }
         }
-        result = result.or(r);
-        if result.is_stop() || (result.is_handled() && !greedy) {
-            return result;
+        result
+    }
+
+    /// `result`, or, under a `rooted` holder, `Error::Captive` if `scope` answered and
+    /// isn't the root.
+    fn checked(
+        &self,
+        result: HandleResult,
+        rooted_holder: bool,
+        cb: &Callback<'_>,
+        scope: &Scope,
+    ) -> HandleResult {
+        if rooted_holder && result.is_handled() {
+            if let Some(captive) = self.captive_in(cb, Some(scope)) {
+                return captive;
+            }
         }
-        result.or(self.handler.dyn_handle(cb, greedy, self).await)
+        result
     }
 
     /// `Error::Captive` for a provided value that came from a context.
@@ -392,7 +449,7 @@ impl Composer {
         // Handlers added to this context or an ancestor (Go's `context.AddHandlers`).
         let added = self.scope.handlers();
         if !added.is_empty() {
-            result = result.or(self.dispatch_instances(added.iter(), cb, greedy).await);
+            result = result.or(self.dispatch_instances(&added, cb, greedy).await);
         }
         result
     }
@@ -424,23 +481,20 @@ impl Composer {
                 return result;
             }
         }
-        for scope in &chain {
-            if result.is_stop() || (result.is_handled() && !greedy) {
-                break;
-            }
-            let added = scope.own_handlers();
-            if added.is_empty() {
-                continue;
-            }
-            let own = self.dispatch_instances(added.iter(), cb, greedy).await;
-            if own.is_handled() {
-                if let Some(captive) = self.captive_in(cb, Some(scope)) {
-                    return captive;
-                }
-            }
-            result = result.or(own);
-        }
-        result
+        let mut added = chain
+            .iter()
+            .map(|scope| (scope, scope.own_handlers()))
+            .filter(|(_, added)| !added.is_empty());
+        result.or(offer_each!(
+            cb,
+            greedy: greedy,
+            forks: greedy,
+            next: |_| added.next(),
+            offer: |(scope, added), cb| {
+                let own = self.dispatch_instances(&added, cb, greedy).await;
+                self.checked(own, true, cb, scope)
+            },
+        ))
     }
 
     /// Values stored in `scope` alone, then the handlers added to it.
@@ -460,7 +514,7 @@ impl Composer {
         }
         let added = scope.own_handlers();
         if !added.is_empty() {
-            result = result.or(self.dispatch_instances(added.iter(), cb, greedy).await);
+            result = result.or(self.dispatch_instances(&added, cb, greedy).await);
         }
         result
     }
@@ -468,18 +522,19 @@ impl Composer {
     /// Offers `cb` to handler instances in order, like the registry does.
     pub(crate) async fn dispatch_instances(
         &self,
-        handlers: impl Iterator<Item = &HandlerInstance>,
+        handlers: &[HandlerInstance],
         cb: &mut Callback<'_>,
         greedy: bool,
     ) -> HandleResult {
-        let mut result = HandleResult::NOT_HANDLED;
-        for handler in handlers {
-            if result.is_stop() || (result.is_handled() && !greedy) {
-                break;
-            }
-            result = result.or(handler.handle(cb, greedy, self, &self.filters).await);
-        }
-        result
+        let forks = greedy && handlers.len() > 1;
+        let mut handlers = handlers.iter();
+        offer_each!(
+            cb,
+            greedy: greedy,
+            forks: forks,
+            next: |_| handlers.next(),
+            offer: |handler, cb| handler.handle(cb, greedy, self, &self.filters).await,
+        )
     }
 
     pub(crate) fn with_layer(&self, layer: Layer) -> Composer {
@@ -621,6 +676,10 @@ impl Composer {
     }
 
     /// Sends a command to every handler that accepts it.
+    ///
+    /// Handlers start in order. One that waits lets the next start, so those that wait
+    /// overlap, on the current task. One that stops or fails without waiting keeps those
+    /// after it from starting; those already started finish.
     pub async fn command_all<C: Any + Send + Sync>(&self, cmd: &C) -> Result<(), Error> {
         self.dispatch_callback(Callback::handles(cmd), true)
             .await
@@ -758,18 +817,20 @@ impl Composer {
         Ok(())
     }
 
-    /// Maps every element of `sources` to an `R`, in order (Go's `maps.All[R]`). Fails
-    /// with the first element that fails or that nothing maps. For a format, add one
-    /// with [`with_constraint`](Self::with_constraint).
+    /// Maps every element of `sources` to an `R`, in their order (Go's `maps.All[R]`).
+    /// Mappings that wait overlap. Fails with the first element, in order, that fails or
+    /// that nothing maps; one that does so without waiting keeps those after it from being
+    /// mapped. For a format, add one with [`with_constraint`](Self::with_constraint).
     pub async fn map_all<R: Send + Sync + 'static, S: Any + Send + Sync>(
         &self,
         sources: &[S],
     ) -> Result<Vec<R>, Error> {
-        let mut out = Vec::with_capacity(sources.len());
-        for source in sources {
-            out.push(self.map_with::<R>(source, None).await?);
-        }
-        Ok(out)
+        let mut sources = sources.iter();
+        let next = || {
+            let source = sources.next()?;
+            Some(self.map_with::<R>(source, None).boxed())
+        };
+        overlap(next, Result::is_err).await.into_iter().collect()
     }
 
     /// Creates a new `T` via `#[creates]` methods (Go's `creates.New[T]`).
@@ -841,7 +902,8 @@ impl Composer {
             .ok_or_else(|| Error::not_handled(Callback::provides(Key::of::<T>())))
     }
 
-    /// Resolves every `T` from every provider (Go's `provides.All[T]`).
+    /// Resolves every `T` from every provider (Go's `provides.All[T]`), in the order of the
+    /// providers. Those that wait overlap, as in [`command_all`](Self::command_all).
     pub async fn resolve_all<T: ?Sized + Send + Sync + 'static>(
         &self,
     ) -> Result<Vec<Arc<T>>, Error> {

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
+use crate::callback::offer_each;
 use crate::composer::{FrameOwner, Reentry};
 use crate::constraint::{self, Constraint, Group, Named};
 use crate::context::ScopedHooks;
@@ -571,57 +572,71 @@ impl HandlerDescriptor {
     /// [`Outcome::Stop`]) or, unless greedy, the first handled result.
     pub(crate) async fn dispatch_bindings(
         &self,
-        indices: impl IntoIterator<Item = usize>,
+        indices: impl ExactSizeIterator<Item = usize>,
         source: &Source,
         cb: &mut Callback<'_>,
         greedy: bool,
         composer: &Composer,
         globals: &[FilterSpec],
     ) -> HandleResult {
-        let mut result = HandleResult::NOT_HANDLED;
-        for index in indices {
-            if result.is_stop() || (result.is_handled() && !greedy) {
-                break;
-            }
-            let Some(binding) = self.bindings.get(index) else {
-                continue;
+        let forks = greedy && indices.len() > 1;
+        let mut bindings = indices.filter_map(|index| self.bindings.get(index));
+        offer_each!(
+            cb,
+            greedy: greedy,
+            forks: forks,
+            next: |cb| bindings.find(|b| b.matches(cb, composer, self.type_name, greedy)),
+            offer: |binding, cb| {
+                self.offer(binding, source, cb, greedy, composer, globals)
+                    .await
+            },
+        )
+    }
+
+    /// Invokes `binding` and records what it produced in `cb`. A soft failure means that
+    /// the binding doesn't apply.
+    async fn offer(
+        &self,
+        binding: &Binding,
+        source: &Source,
+        cb: &mut Callback<'_>,
+        greedy: bool,
+        composer: &Composer,
+        globals: &[FilterSpec],
+    ) -> HandleResult {
+        let mut invoked = self
+            .invoke(binding, source, cb, greedy, composer, globals)
+            .await;
+        // A covariant match through an upcast: the values become the requested type.
+        if let Ok(outcome) = invoked {
+            invoked = if cb.policy().variance() == Variance::Covariant
+                && binding.is_variant(cb, composer)
+            {
+                composer
+                    .upcasts()
+                    .cast_outcome(outcome, cb.key())
+                    .map_err(|wrong| Error::TypeMismatch {
+                        context: format!("upcast of {}::{}", self.type_name, binding.name),
+                        expected: cb.key().to_string(),
+                        found: wrong.type_name().into(),
+                    })
+            } else {
+                Ok(outcome)
             };
-            if !binding.matches(cb, composer, self.type_name, greedy) {
-                continue;
-            }
-            let mut invoked = self
-                .invoke(binding, source, cb, greedy, composer, globals)
-                .await;
-            // A covariant match through an upcast: the values become the requested type.
-            if let Ok(outcome) = invoked {
-                invoked = if cb.policy().variance() == Variance::Covariant
-                    && binding.is_variant(cb, composer)
-                {
-                    composer
-                        .upcasts()
-                        .cast_outcome(outcome, cb.key())
-                        .map_err(|wrong| Error::TypeMismatch {
-                            context: format!("upcast of {}::{}", self.type_name, binding.name),
-                            expected: cb.key().to_string(),
-                            found: wrong.type_name().into(),
-                        })
-                } else {
-                    Ok(outcome)
-                };
-            }
-            match invoked {
-                Ok(outcome) => {
-                    let (outcome, stop) = outcome.into_parts();
-                    result = result.or(HandleResult::from(cb.receive(outcome)));
-                    if stop {
-                        result = result.or(HandleResult::NOT_HANDLED_AND_STOP);
-                    }
-                }
-                Err(e) if cb.skips(&e) => {}
-                Err(e) => result = result.or(HandleResult::NOT_HANDLED.with_error(e)),
-            }
         }
-        result
+        match invoked {
+            Ok(outcome) => {
+                let (outcome, stop) = outcome.into_parts();
+                let result = HandleResult::from(cb.receive(outcome));
+                if stop {
+                    result.or(HandleResult::NOT_HANDLED_AND_STOP)
+                } else {
+                    result
+                }
+            }
+            Err(e) if cb.skips(&e) => HandleResult::NOT_HANDLED,
+            Err(e) => HandleResult::NOT_HANDLED.with_error(e),
+        }
     }
 
     async fn invoke(

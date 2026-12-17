@@ -1,7 +1,7 @@
 //! Task D2: building and sending callbacks, and reading their results. Ports
 //! miruken-go `test/callback_test.go`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use miruken::{
     block_on, handler, Callback, Composer, HandleResult, Handler, Handles, Instance, Key, Outcome,
@@ -282,5 +282,74 @@ fn hand_written_handler_responds() {
         assert!(ctx.handle(&mut cb, false).await.is_handled());
         let all: Vec<Arc<i32>> = cb.results_of::<i32>();
         assert_eq!(all.iter().map(|i| **i).collect::<Vec<_>>(), [1, 2]);
+    })
+}
+
+// --- greedy calls ------------------------------------------------------------------
+
+struct Collect;
+
+/// Answers with its number, and notes how many results it found first.
+struct Numbered(i32, Arc<Mutex<Vec<usize>>>);
+
+impl Handler for Numbered {
+    async fn handle(&self, cb: &mut Callback<'_>, _greedy: bool, _c: &Composer) -> HandleResult {
+        if cb.input::<Collect>().is_none() {
+            return HandleResult::NOT_HANDLED;
+        }
+        self.1.lock().unwrap().push(cb.result_count());
+        cb.respond(Instance::new(self.0));
+        HandleResult::HANDLED
+    }
+}
+
+/// Two methods on an inferred type.
+#[derive(Default)]
+struct Inferred;
+
+#[handler]
+impl Inferred {
+    #[handles]
+    fn first(_: &Collect) -> i32 {
+        20
+    }
+
+    #[handles]
+    async fn second(_: &Collect) -> i32 {
+        21
+    }
+}
+
+struct Instanced(i32);
+
+#[handler(no_constructor)]
+impl Instanced {
+    #[handles]
+    fn collect(&self, _: &Collect) -> i32 {
+        self.0
+    }
+}
+
+/// Layers, then contexts (nearest first), then registered handlers: raw, inferred and
+/// instances. Each kind answers in its place.
+#[test]
+fn greedy_results_keep_the_dispatch_order() {
+    block_on(async {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let root = Setup::new()
+            .raw(Numbered(10, seen.clone()))
+            .handler::<Inferred>()
+            .instance(Instanced(30))
+            .raw(Numbered(40, seen.clone()))
+            .build();
+        root.add_handler(Instanced(3));
+        let child = root.child();
+        child.add_handler(Instanced(2));
+        let composer = child.with_handler(Instanced(1));
+
+        let all: Vec<i32> = composer.request_all(&Collect).await.unwrap();
+        assert_eq!(all, [1, 2, 3, 10, 20, 21, 30, 40]);
+        // The last one didn't find the results of those before it.
+        assert_eq!(*seen.lock().unwrap(), [0, 0]);
     })
 }

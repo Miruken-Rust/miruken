@@ -287,7 +287,9 @@ impl StdError for Error {
 ///
 /// Every dispatch loop stops when `is_stop() || (is_handled() && !greedy)`, so a
 /// handler can stop a greedy dispatch after itself ([`HANDLED_AND_STOP`]) or veto a
-/// call without handling it ([`NOT_HANDLED_AND_STOP`]). An error always stops.
+/// call without handling it ([`NOT_HANDLED_AND_STOP`]). An error always stops. The
+/// handlers of a greedy call overlap when they wait, so one that stops after waiting no
+/// longer keeps the next ones from starting.
 ///
 /// Results compare equal when they agree on handled and stop and both have no error,
 /// or both have errors that display the same.
