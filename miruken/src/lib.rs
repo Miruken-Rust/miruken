@@ -209,6 +209,7 @@ pub mod api;
 mod batch;
 mod binding;
 mod bootstrap;
+mod call;
 mod callback;
 mod composer;
 #[cfg(feature = "config")]
@@ -243,6 +244,7 @@ mod waits;
 pub use batch::{Batcher, Deferred, Fulfill, Settled};
 pub use binding::{Binding, BindingKind, Describe, HandlerDescriptor, Invocation, Lifestyle};
 pub use bootstrap::{Bootstrap, BootstrapOptions, DynBootstrap};
+pub use call::Callable;
 pub use callback::{Callback, CallbackBuilder, Outcome};
 pub use composer::{Composer, Handler, PolicyCall};
 pub use constraint::Constraint;

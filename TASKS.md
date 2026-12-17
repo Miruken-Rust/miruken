@@ -199,7 +199,7 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] M14 | Instances before types, and the root's own order | M13 |
 | [x] M15 | Json from Go: `null`, nil payloads and html escaping | — |
 | [x] M16 | Typed elements of a `[]any` message | — |
-| [ ] M17 | Call a function with resolved arguments | — |
+| [x] M17 | Call a function with resolved arguments | — |
 | [ ] M18 | Reconcile the feature map a third time | M13 to M17 |
 
 ---

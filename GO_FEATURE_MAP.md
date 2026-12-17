@@ -69,7 +69,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | `CallbackArg` (the callback as an argument) | `&HandleContext` (`callback()`), `&T` attachment, `key: &Key` | ✅ | | [`filter.rs`](miruken/src/filter.rs#L134) |
 | `args.FromOptions` | `FromOptions<T>` parameter, `Option<FromOptions<T>>` when optional | ✅ | Unresolved (the binding doesn't apply) when no layer has a `T`. | [`options.rs`](miruken/src/options.rs#L100) |
 | `UnresolvedArgError` | `Error::Unresolved { dependency, reason }` | ✅ | | [`error.rs`](miruken/src/error.rs#L13) |
-| `MakeCaller`, `CallerFunc` (call any function with resolved arguments) | `Inject<D>` in axum handlers; nothing outside http | ⚠️ | M17 adds `ctx.call(..)`. | [`handler.rs`](miruken-http/src/handler.rs#L530) |
+| `MakeCaller`, `CallerFunc` (call any function with resolved arguments) | `ctx.call(\|a: Arc<A>, b: Option<Arc<B>>\| async move { .. })`; `Inject<D>` in axum handlers | ✅ | Up to 8 dependencies. The closure captures the arguments Go passes first. | [`call.rs`](miruken/src/call.rs#L62)<br>[`handler.rs`](miruken-http/src/handler.rs#L530) |
 | `Async` binding flag | `async fn` | ➖ | | — |
 | `BindingGroup`, `BindingReducer`, `BindingParser`, `HandlerInfoObserver`, `HandlerInfoFactory` | none (the macro builds descriptors) | ➖ | compile-time code generation replaces the runtime parsers | — |
 
@@ -286,8 +286,8 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 ## Summary
 
 Task M12 checked the rows by running both libraries and exchanging messages between them over http. M13 put the most
-specific binding first, M14 ported the order of instances, types and contexts, M15 reads the `null`s Go writes, and M16 types
-the elements of `[]any` messages. One is ⚠️: `MakeCaller` (M17). M18 checks them again.
+specific binding first, M14 ported the order of instances, types and contexts, M15 reads the `null`s Go writes, M16 types
+the elements of `[]any` messages, and M17 calls functions with resolved arguments. No row is ⚠️. M18 checks them again.
 
 Every case of miruken-go's tests has a Rust test, or a comment in the nearest Rust test file saying why it can't apply;
 the README's Tests section lists those.

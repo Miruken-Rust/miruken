@@ -75,10 +75,10 @@ assert_eq!(reply, "Hello World");
 | `security/jwt` and `security/jwt/jwks`: JWT login module, JWKS documents over http(s) | Done (`jwt`, `jwks` features) |
 | `api/http` (`miruken-http` crate): server `/process` and `/publish` in any mapped format, multipart included, with mapped error status codes; `serve` with Go's timeouts; client router for `http(s)` routes with policies; request-scoped contexts; http handlers and middleware resolved through miruken; Basic/Bearer authentication and 401/403 for access denied; OpenAPI 3.1 document from the handlers, and Swagger UI | Done (`security`, `openapi`, `swagger-ui` features) |
 
-M12 checked the port against miruken-go by running both. Of what it found missing, M17 (calling a function with resolved
-arguments) is left: see [TASKS.md](TASKS.md).
+M12 checked the port against miruken-go by running both. M13 to M17 closed what it found missing; M18, which checks the
+feature map again, is left: see [TASKS.md](TASKS.md).
 
-There are 1004 integration tests: 864 in `miruken` (686 with the default features; one of them runs the compile-fail cases) and 140 in `miruken-http` (91 without its `security` and `openapi` features). There are 89 doctests: 73 in `miruken` (47 with the default features; 6 more are `ignore`d illustrations) and 16 in `miruken-http` (some of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 1019 integration tests: 879 in `miruken` (701 with the default features; one of them runs the compile-fail cases) and 140 in `miruken-http` (91 without its `security` and `openapi` features). There are 90 doctests: 74 in `miruken` (48 with the default features; 6 more are `ignore`d illustrations) and 16 in `miruken-http` (some of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -95,6 +95,7 @@ miruken-rs/
 │   │   ├── policy.rs       Policy trait, Variance, Handles/Provides/Maps/Creates
 │   │   ├── binding.rs      Binding, Invocation, HandlerDescriptor, dispatch/invoke
 │   │   ├── composer.rs     Composer (all async operations), PolicyCall
+│   │   ├── call.rs         Composer::call, Callable (functions with resolved arguments)
 │   │   ├── constraint.rs   Constraint trait; Named, Metadata, Qualifier, Group, For, ForGraph
 │   │   ├── dependency.rs   Dependency, DepSpec, Resolver, Lazy
 │   │   ├── filter.rs       Filter, Next, HandleContext, FilterSpec, FilterSet, stage
@@ -418,6 +419,23 @@ the `Composer`. That stack travels across `.await` points and uses no thread-loc
 The dependencies of a method, constructor or `#[init]` **overlap**, as in Go: they start in parameter order, and one
 that waits (an `async` provider doing I/O, say) lets the next start. If one fails without waiting, those after it
 don't start. Those already started finish, and then the first failure in parameter order is reported.
+
+Any async closure or function can be called with resolved arguments, without being a handler (Go's
+`miruken.MakeCaller`):
+
+```rust
+let order = ..;
+let receipt = ctx
+    .call(|store: Arc<Store>, audit: Option<Arc<dyn Audit>>| async move {
+        store.save(order, audit).await          // `order` is captured, not resolved
+    })
+    .await??;                                   // a dependency's failure, then the closure's own
+```
+
+It takes up to 8 parameters of the types above, except the references, and their types must be written out. They
+overlap like a method's, and layers apply to them: `ctx.with(v).call(..)`. An unresolved one is named by its position,
+`parameter 2 (app::Store)`, and the function isn't called. Parameter attributes don't work on closures, so a keyed, named
+or otherwise constrained dependency needs a handler, or `resolve_key` and `resolve_named` inside the closure.
 
 ### Variance: declared assignability
 
@@ -1949,7 +1967,7 @@ ctx.shutdown().await?;
 | Dependencies and effects that fail without waiting return at once, and leave those already started running | those already started finish first, then the first failure in order is returned | nothing is left running, or cancelled halfway |
 | `next.Abort()` ends in a `RejectedError` | `next.abort()` means not handled | |
 | An effect is any type with an `Apply` method, whose other arguments are resolved | `impl Effect`, which resolves from `ctx.composer()` | no reflection over methods |
-| `miruken.MakeCaller(fun)` | none yet (task M17); `Inject<D>` for http handlers | |
+| `miruken.MakeCaller(fun)` returns a function that takes the first arguments and resolves the others, with their tags | `ctx.call(closure)`: the closure captures the first arguments; up to 8 dependencies, without keys, names or other attributes; it must be `async` | closures are typed at compile time, and their parameters take no attributes |
 | `SetValidationOutcome` found on any source | `ValidationAware::set_validation_outcome(&self, ..)`, for types declaring `#[implements(dyn ValidationAware)]` | traits can't be detected at runtime, and sources are shared references |
 | `ValidateMe` found on any source | the `ValidateMe` trait, with `Setup::validate_me::<T>()` | traits can't be detected at runtime |
 | Stash keys of any type | `Key`s: names and types | |
@@ -2031,6 +2049,7 @@ ctx.shutdown().await?;
 | `tests/provides.rs` (21) | providers, an exact provider before an open one (also for injection), constructors, `#[init]`, lifestyles, fallible constructors, `implements(dyn Trait)`, named, cycle detection (also between the dependencies of one method); the rest of Go's provides test: implied and layered values, keys in constructors and methods, a provider that skips and fails, constructor values from the call, strict lists, no constructor, functions, open singles and scoped by type and name, async constructors, inits and arguments |
 | `tests/handle_context.rs` (7) | `&HandleContext` parameters: `greedy()` under `command`, `command_all` and `broadcast`; callback, key and policy; a provider reading the requested key (typed and string keys); an open provider reading its binding; a constructor; a free function |
 | `tests/callbacks.rs` (18) | port of Go's callback test (`#Result` single and multiple, async results, `#ReceiveResult`): typed results, `receive` with `many`, `Unit` and `Stop`; `Callback::builder` (input, erased input, named, many, groups, attachment); not handled without an error; a hand-written handler responding; a greedy call through layers, contexts, raw, inferred and instance handlers keeping the order of results |
+| `tests/call.rs` (15) | `ctx.call` (Go's `MakeCaller`, which has no test of its own): none, one, several and eight dependencies, an optional one, a missing one named by its position, a failing provider, captured arguments, the function's own `Result`, an `async fn`, layers, from a handler, overlapping and stopping at a failure, the future being `Send` |
 | `tests/metadata.rs` (5) | binding metadata: `#[meta]` on a method and on the handler (every binding, constructor included), the method's first, a filter and a handler method reading it |
 | `tests/filters.rs` (19) | port of Go's filter test: order, a handler that filters itself, abort (falling through to the next binding), `skip_filters` + `required`, `order = N`, unresolvable filters, handler and global filters, merged `FilterOptions`, compound filters; `pipe_with` (later filters, dependencies and effects see the composer, earlier ones don't), `fail`, the stages of the built-in filters; `FilterSet`: add, remove and clear between and during calls, `required` and `skip_filters`, not for `Provides`, duplicates, a `single` handler with a tuple field; a `single` handler behind a filter |
 | `tests/async.rs` (7) | async methods everywhere, `Send` futures, async filters, `Lazy`, `single` across 8 threads, cancelled construction |
@@ -2174,6 +2193,7 @@ detail in the source before relying on it for something subtle.
 |---|---|
 | change how a callback reaches handlers | `composer.rs` (`Composer::handle`, `handle_context`, `places`), `setup.rs` (`Registry::handle`, `candidates`, `next_step`, `type_step`, `infer`), `binding.rs` (`HandlerDescriptor::dispatch_bindings`, `provides_guard`, `invoke`) |
 | add a dependency (parameter) type | `dependency.rs` (`Dependency`, `DepSpec`, `Lazy` as a model) |
+| change how functions are called with resolved arguments | `call.rs` (`Callable`, its `callable!` impls) |
 | add a lifestyle or change caching | `lifestyle.rs` (`LifestyleProvider`, `Create`) for a custom one; `binding.rs` (`Lifestyle`, invoke), `context.rs` (`Scope::cell`), `rt.rs` (`InstanceCell`), `waits.rs` (`WaitGraph`) |
 | change captive checks | `Composer::captive_holder`, `captive_in`, `checked` (`composer.rs`), `invoke` (`binding.rs`), `layer::walk` |
 | add a policy or `Composer` call shape | `policy.rs` (`Policy`, `Variance`, `PolicyRef`), `composer.rs` (`PolicyCall`) |
@@ -2472,6 +2492,7 @@ The macro is in `miruken-macros/src/lib.rs`:
 | `key:"x"` / named constraint | `#[provides(key = "x")]` / `#[provides(named = "x")]` + `resolve_named` |
 | struct-tag metadata read by a resolver | `#[meta(expr)]` + `DepSpec::metadata::<M>()` |
 | `*promise.Promise[T]` | `async fn` / `Future`; `Deferred<T>` for batching; `Lazy<T>` parameter |
+| `miruken.MakeCaller(fun)`, then `caller(h, a)` | `ctx.call(\|b: Arc<B>\| async move { .. })`, capturing `a` |
 | `miruken.Handler` (interface) | `Handler` trait (raw) or `Composer` (to send) |
 | `creates.Key[T](h, "id")`, `_ creates.It `key:"id"`` | `ctx.create_key::<T>("id")`, `#[creates(key = "id")]` (repeatable) |
 | `maps.Out[T](h, v, maps.To("fmt", params))` / `maps.From("fmt")` | `ctx.map_to::<T>(&v, "fmt")` (or `Format::to("fmt").param(k, v)`) / `ctx.map_from::<T>(&v, "fmt")` |
@@ -4658,6 +4679,28 @@ reader).
   - `GoPolymorphism.Static` returns the same `*[]any` for every `[]interface {}`. A list inside a list therefore becomes
     the outer one and contains itself, and the next message decoded overwrites the list of the one before.
 
+### 92. M17: call a function with resolved arguments
+
+- **Request.** TASKS.md M17: Go's `miruken.MakeCaller`, which calls any function, passing some arguments and resolving the
+  others.
+- **The change.** `Composer::call` and the public trait `Callable<Args>` (`call.rs`), implemented by macro for functions of 0
+  to 8 `Dependency` parameters that return a future. They resolve through `rt::both`, nested as `#[handler]` nests a
+  method's dependencies, so they overlap by the same rule.
+- **`FnOnce`.** The task says `Fn`. `FnOnce` takes every `Fn`, and also a closure that moves a captured value into its future,
+  which is how the arguments Go passes first get there.
+- **Errors.** `Error::Unresolved` names `parameter 2 (app::Store)`, counting from 1. Other failures, such as a provider's own
+  error or a cycle, are returned as they are, as for a method; Go
+  wraps those of dependencies that don't wait in an `UnresolvedArgError`.
+- **A `Result` inside a `Result`.** What the function returns is kept apart from a failure to resolve, as in Go, where the
+  function's own error is among its results. Flattening it would tie the function to `miruken::Error`.
+- **Not ported.** Keys, names and other attributes, which closure parameters can't have, and functions that aren't `async`. A
+  `logs::Logger` parameter isn't named after a handler, as there is none. A `#[diagnostic::on_unimplemented]` message says
+  what a function needs.
+- **Problem.** The overlap test first used a provider that is pending once. `both` polls a pending first future again before
+  it starts the second, so that one finished early; the test's provider is now pending three times.
+- **Verification.** 15 new tests and a doctest; the five CI commands pass. miruken-go wasn't run: its behaviour was read from
+  `call.go` and `funcbind.go`.
+
 ### Possible next steps
 
-Tasks M17 and M18 in [TASKS.md](TASKS.md) close what M12 found. The rest needs a decision from the project owner first (its "Decisions needed" section).
+Task M18 in [TASKS.md](TASKS.md) checks what M13 to M17 closed, by running both libraries again. The rest needs a decision from the project owner first (its "Decisions needed" section).
