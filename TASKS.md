@@ -194,7 +194,13 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] M9 | Validation groups exclude validators without a group | — |
 | [x] M10 | Best-effort requests without an answer | — |
 | [x] M11 | Translated validation messages | — |
-| [ ] M12 | Reconcile the feature map again | M1 to M11 |
+| [x] M12 | Reconcile the feature map again | M1 to M11 |
+| [ ] M13 | The most specific binding answers first | — |
+| [ ] M14 | Instances before types, and the root's own order | M13 |
+| [ ] M15 | Json from Go: `null`, nil payloads and html escaping | — |
+| [ ] M16 | Typed elements of a `[]any` message | — |
+| [ ] M17 | Call a function with resolved arguments | — |
+| [ ] M18 | Reconcile the feature map a third time | M13 to M17 |
 
 ---
 
@@ -2402,6 +2408,153 @@ something else.
   - Send a message from a Go client to the port's server, and the reverse, with a result, a validation error and a
     `ConcurrentBatch`. So far the wire format was only compared by reading and with Rust on both ends. If Go can't
     be run, say so in the log entry.
+- **README:** **Status**, **Differences** and Possible next steps, and a log entry.
+
+### Found by M12
+
+M12 ran about 60 more cases against both libraries, and sent messages between a Go and a Rust process over http. M1 to
+M11 hold. These don't match yet. "Registered" lists handlers in the order they were given to `Setup`:
+
+| Scenario | Go | Port | Task |
+|---|---|---|---|
+| `command(&Made)`; registered: an `any`, a trait and a concrete handler | concrete | `any` | M13 |
+| the same with `command_all` | concrete, trait, `any` | `any`, trait, concrete | M13 |
+| the same three as methods of one handler | concrete | `any` | M13 |
+| `resolve::<Sq>()`; registered: an open provider, one of `dyn Shape`, one of `Sq` | the one of `Sq` | the open one | M13 |
+| `resolve::<dyn Shape>()`; registered: an open provider, one of `Sq`, one of `dyn Shape` | the one of `dyn Shape` | the open one | M13 |
+| `map::<String>(&Made)`; registered: a mapper of `any`, one of `Made` | the one of `Made` | the one of `any` | M13 |
+| `command_all`; a type registered before an instance | instance, type | type, instance | M14 |
+| `command_all` on the root; a registered type and an added handler | type, added | added, type | M14 |
+| the same on a child, with a handler added to each | child's, type, root's | child's, root's, type | M14 |
+| `resolve::<Sq>()` on the root; a stored `Sq` and a provider | the provider | the stored one | M14 |
+| a Go client sends a struct with a nil slice (`"Players":null`) | decoded as empty | 400, `invalid type: null, expected a sequence` | M15 |
+| the body of an answer without a value | `{"payload":null}` | `{}` | M15 |
+| a client receives a `[]any` of registered types | typed elements | `Vec<serde_json::Value>` | M16 |
+
+### M13. The most specific binding answers first
+
+- **Goal:** among the registered handlers, the binding closest to the callback's key comes first, as in Go: the exact
+  type, then traits, then `any`. Registration order only decides between equals.
+- **Why it matters:** a catch-all (`&dyn Any`, `#[provides(any)]`, a mapper of `&dyn Any`) registered early, by a feature
+  say, hides every specific handler of a call that isn't greedy. In Go the order of `Specs` can't cause that.
+- **Read first:**
+  - Go: `policy.go` (`policyInfo.insert`, `reduce`), `Less` in `contravar.go`, `covar.go` and `bivar.go`, `infer.go`
+    (`NewInferenceHandler` merges the bindings of all the specs into one ordered list).
+  - Rust: `Registry::candidates`, `dispatch_type` and `handle` (`miruken/src/setup.rs`), `dispatch_bindings`
+    (`miruken/src/binding.rs`), `Upcasts::related` (`miruken/src/upcast.rs`), `Key::accepts` (`miruken/src/key.rs`).
+- **Design:**
+  - Rank a candidate by how it matched: 0 for the exact key, 1 for a declared upcast, 2 for `Key::Any`. For a
+    `Key::Pair`, compare source and target: a pair with an `Any` part comes after one without. Sort type entries by
+    `(rank, entry, binding)`. `candidates` already knows which list a slot came from.
+  - Slots are now grouped by entry. A type with an exact and an `any` method can be split by another type's trait method,
+    so group by runs. Inference must still happen once per type and dispatch (Go's `inferenceGuard`), where its first
+    binding stands, and then offers the callback to all the matching methods of that type, in rank order.
+  - `dispatch_bindings` follows the same order for one handler, so for instances and handlers added to a context too.
+    Separate instances keep their order between them: Go doesn't sort `Handlers(..)`.
+  - Declared upcasts aren't transitive, so two traits are equals here even when one extends the other. Go puts the
+    sub-interface first. Either compare them through the declared upcasts or record it in Differences.
+  - String keys: the exact name, then `any`. Raw handlers have no key: keep them at their registered position among
+    the instances.
+  - An exact match with nothing else to try must cost no more than today.
+- **Tests:** in `miruken/tests/variance.rs`, `provides.rs`, `maps.rs` and `inference.rs`: the M13 rows above, each with the
+  registration order reversed as well; equals keep registration order; a transient with two matching methods is still
+  built once; a specific handler that returns `None` falls through to the trait one; filters, constraints and groups
+  still apply. Change `command_all_reaches_concrete_and_trait_handlers_in_registration_order` and the index tests of
+  `inference.rs`, which assert the old order.
+- **README:** Guide → Handlers and policies, Variance and Open providers, Internals → How a callback is handled (steps 2 and
+  3), the Tests table, and a log entry. **This is a visible change.** Check the http status codes: an application's
+  `#[maps(to = "http:status-code")]` on `&Error` overrides the built-in one by registration order, which must still work.
+
+### M14. Instances before types, and the root's own order
+
+- **Goal:** two more parts of Go's order. Instances given to `Setup` come before its types, and a root context offers a
+  callback to what `Setup` registered before the values stored in it and the handlers added to it.
+- **Read first:**
+  - Go: `setup/builder.go` (`build`: "Context overrides"), `context/context.go` (`New`, `Store`, `Handle`), `build.go`
+    (`MutableHandlers.Handle`, `InsertHandlers`).
+  - Rust: `Composer::handle_context`, `handle_contexts`, `handle_ancestors` and `handle_ancestors_checked`
+    (`miruken/src/composer.rs`), `Registry::handle` (`miruken/src/setup.rs`), `HandlerList` and `insert_handler`.
+- **Depends on:** M13.
+- **Design:**
+  - `Registry::handle` visits the entries of instances, then those of types.
+  - In Go the registered handlers are the first of the root's own list. So for a child: its own stored values and
+    handlers, its parent's, .., then at the root the registry, then the root's. The stash still comes first.
+  - `insert_handler(0, h)` on the root puts `h` before the registry, and `insert_handler(1, h)` right after it, as in Go. It
+    is the way to override a registered handler from a context that exists already; `ctx.with(..)`, `with_handler` and
+    a child context do it for one call or scope. `ctx.handlers()` must stay consistent with these indexes.
+  - Go keeps stored values and added handlers in one list, in the order they were added. The port offers a context's
+    stored values before its added handlers. Do the same as Go, or record it in Differences.
+  - The captive checks depend on who answered, not on the order: keep `Error::Captive` as it is. Along another axis
+    the registry is still consulted once, after the contexts (Differences has the reason).
+- **Tests:** in `miruken/tests/context.rs`, `scoped.rs` and `builders.rs`: the M14 rows above; `insert_handler` at 0 and 1; a
+  child's stored value still overrides a provider; a root value that nothing provides is still found; `ctx.store` with a
+  `single` that needs it. Expect to update tests that store a value over a provider on the root.
+- **README:** Guide → Lifestyles and contexts, Internals → How a callback is handled, the Tests table, and a log entry.
+  **This is a breaking change** for code that stores a value on the root to replace a registered provider: use
+  `Setup::with`, `insert_handler(0, ..)` or a child context.
+
+### M15. Json from Go: `null`, nil payloads and html escaping
+
+- **Goal:** a Go client's messages decode without surprises, and the port can write what Go writes.
+- **Read first:**
+  - Go: `api/json/stdjson/message.go`, `mapper.go` (`Options.EscapeHTML`).
+  - Rust: `miruken/src/api/json.rs` (`Json`, `Options`, the two places that write `{"payload": ..}`, `decode_poly`).
+- **Design:**
+  - Go writes a nil slice or map as `null`. `#[serde(default)]` covers a missing field but not `null`, so a `Vec` field
+    fails. Add `json::null_default`, for `#[serde(default, deserialize_with = "json::null_default")]`, which turns `null`
+    into `T::default()`. It must be opt-in per field: dropping every `null` would lose those of `Option<Option<T>>` and
+    `json::Any`. Document it where the Guide covers talking to Go.
+  - A message whose payload is `()` is written as `{"payload":null}`. It is `{}` today. Reading accepts both, as now.
+  - `Json::escape_html(bool)`, off by default, writes `<`, `>`, `&`, U+2028 and U+2029 as `\u00xx` escapes, through a
+    `serde_json::ser::Formatter`. Go escapes unless told not to. Both decode alike, so record the default in Differences.
+- **Tests:** in `miruken/tests/json.rs`: the helper with `null`, a missing field and a value, for a `Vec`, a map and a
+  `String`; escaping, with indentation and camel case. In `miruken-http/tests/server.rs`: a body copied from Go with
+  `"Players":null`, and the body of a command's answer.
+- **README:** Guide → JSON and HTTP, Differences, the Tests table, and a log entry.
+
+### M16. Typed elements of a `[]any` message
+
+- **Goal:** a message or answer that is a `[]any` gives its receiver typed elements, as in Go.
+- **Read first:**
+  - Go: `api/json/stdjson/poly.go` (`typeContainer.UnmarshalJSON`).
+  - Rust: `miruken/src/api/json.rs`: the registry entries of `"[]interface {}"` ("the last one decodes it"), `Any`,
+    `decode_many`, `Json::decode_slice_many_any`.
+- **Problem:** a handler may answer with a `Vec<json::Any>`, and it is written as Go writes it. On the way back,
+  `[]interface {}` decodes as a `Vec<serde_json::Value>`. `send_routed` then returns elements that only the caller can
+  decode, by going back to json. The types are in the message, next to each element.
+- **Design:** decode `[]interface {}` as a `Vec<json::Any>`. An element without a type stays an untyped `Value` inside its
+  `Any`. Keep writing both types. Check what `decode_slice_any` should return for a plain, unwrapped array: the
+  README says a `Value`, and that can stay.
+- **Tests:** in `miruken/tests/json.rs` and `miruken-http/tests/poly.rs`: an answer with two registered types, a number and a
+  `null`, through `send_routed`; the same inside a `ConcurrentBatch`; a message that is itself a `Vec<json::Any>`.
+- **README:** Guide → JSON (nested polymorphism), Differences (the `[]any` row), the Tests table, and a log entry.
+  **This is a breaking change** for callers that take the `Vec<Value>`.
+
+### M17. Call a function with resolved arguments
+
+- **Goal:** Go's `miruken.MakeCaller`: call any function, passing some arguments and resolving the others.
+- **Read first:**
+  - Go: `call.go`; its two uses are `api/http/httpsrv/handler.go` and `pipeline.go`.
+  - Rust: `miruken/src/dependency.rs` (`Dependency`, `DepSpec`), `rt::both` (`miruken/src/rt.rs`), `Inject` in
+    `miruken-http/src/handler.rs`, which covers http handlers only.
+- **Design:** `ctx.call(|a: Arc<A>, b: Option<Arc<B>>| async move { .. }).await`, through a trait implemented by macro for
+  `Fn`s of up to 8 `Dependency` arguments that return a future. A closure captures the arguments that Go passes first, so
+  they need no parameter. Dependencies overlap by M3's rule, and a failure names the parameter's position. Attributes
+  can't apply to closure parameters, so keyed and named dependencies stay with handlers.
+- **Tests:** in a new `miruken/tests/call.rs`: none, one and several dependencies, an optional one, a missing one, a captured
+  argument, layers (`ctx.with(v).call(..)`), and that the future is `Send`.
+- **README:** Guide → Dependency injection, the Go → Rust cheat sheet, the Tests table, and a log entry.
+
+### M18. Reconcile the feature map a third time
+
+- **Depends on:** M13 to M17.
+- **Goal:** every row of `GO_FEATURE_MAP.md` is ✅ or ➖.
+- **Steps:**
+  - Run the rows of the "Found by M12" table against both libraries again, and put the results in the log entry.
+    Keep the programs out of the repository.
+  - Repeat the http exchange of M12, with a Go client and server, a nil slice and a `[]any` included.
+  - M12 did not run Go for authentication, OpenAPI, JWT and JWKS, configuration and logging. Those rows rest on ported
+    tests. Try at least a bearer token and a basic login between the two over http.
 - **README:** **Status**, **Differences** and Possible next steps, and a log entry.
 
 ---

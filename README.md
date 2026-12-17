@@ -52,9 +52,9 @@ assert_eq!(reply, "Hello World");
 | Filters (handler, method, global; ordering and stages, `required`, `skip_filters`; runtime `FilterSet`s; continuing with another composer) | Done |
 | What a handler can see: `&HandleContext` parameters, public callbacks and results, binding metadata (`#[meta]`) | Done |
 | Constraints: `Named`, `Metadata`, `Qualifier<Q>`, custom `Constraint`s on bindings and calls; contextual providers (`for_type`, `for_graph`); constraints on authorization | Done |
-| Variance (Go's assignability), declared once: `&dyn Trait` handlers receive declared messages, providers and stored or layered values answer for declared traits | Done |
+| Variance (Go's assignability), declared once: `&dyn Trait` handlers receive declared messages, providers and stored or layered values answer for declared traits | Done, except that the most specific handler doesn't come first (M13) |
 | Async (runtime-agnostic, `async fn` everywhere) | Done |
-| Lifestyles: transient, `single`, `scoped`, `rooted` and custom ones (`LifestyleProvider`); captive checks for `single` and `rooted` holders, `Lazy` included; child contexts, handlers added to a context; deterministic disposal (`Disposable`) and contextual objects (`Contextual`) | Done |
+| Lifestyles: transient, `single`, `scoped`, `rooted` and custom ones (`LifestyleProvider`); captive checks for `single` and `rooted` holders, `Lazy` included; child contexts, handlers added to a context; deterministic disposal (`Disposable`) and contextual objects (`Contextual`) | Done, except Go's order on the root context (M14) |
 | Graph traversal (Go's `Traversing`): 13 axes, pre-, post-, level- and reverse-level-order walks with early stop and cycle detection; contexts are traversing; dispatch along an axis (`ctx.axis(..)`, `handle_axis`) | Done |
 | Per-call builders (Go's `BuildUp`): `with`, `with_handler(s)`, mutable handler lists, call semantics (`broadcast`, `best_effort`, `notify`), requests without an answer (`request_optional`), options (`#[derive(Options)]`, `with_options`, `FromOptions`), per-call filters and interceptors | Done |
 | Open providers (`#[provides(any)]`) | Done |
@@ -63,17 +63,20 @@ assert_eq!(reply, "Hello World");
 | Batching, with completion results | Done |
 | Validation (`validates`), with self-validating types and outcomes kept on the source; adapters for the `validator` and `garde` crates, with translated messages | Done (`validator`, `garde` features) |
 | Role attributes on free functions (`#[handles]`, `#[provides]`, `#[maps]`, `#[validates]`, ..) | Done |
-| Inference for handler types (Go's `infer.go`): bindings indexed by policy and key, every resolved instance dispatched; `without_inference` | Done |
+| Inference for handler types (Go's `infer.go`): bindings indexed by policy and key, every resolved instance dispatched; `without_inference` | Done, except the order of bindings (M13) |
 | Link-time discovery (Go's `go:generate miruken`) | Done (`discover` feature) |
 | Setup (Go's `setup` package): features that can fail, depend on and replace each other, closures and sets as features, after-install hooks, `Bootstrap` startup and shutdown with timeouts, `exclude`, `observe` | Done |
 | `api`: messaging, stash, scheduling, routing | Done |
-| `api/json` + `api/json/stdjson`: serde_json mapping, polymorphism (nested `json::Any`/`Poly<T>` fields included), Go-compatible surrogates | Done (`json` feature) |
+| `api/json` + `api/json/stdjson`: serde_json mapping, polymorphism (nested `json::Any`/`Poly<T>` fields included), Go-compatible surrogates | Done, except Go's `null` slices (M15) and typed `[]any` messages (M16) (`json` feature) |
 | `api`: media types, parts, multipart writer and reader | Done (`content` feature) |
 | `logs`: `tracing` spans and events around handled callbacks | Done (`logs` feature) |
 | `config`: typed configuration as `Load<T>` dependencies; provider over the `config` crate | Done (`config`, `config-rs` features) |
 | `security`: subjects and principals, `Authorizes` policy, authorization filter, login modules, callbacks and the login context; password module | Done (`security` feature) |
 | `security/jwt` and `security/jwt/jwks`: JWT login module, JWKS documents over http(s) | Done (`jwt`, `jwks` features) |
 | `api/http` (`miruken-http` crate): server `/process` and `/publish` in any mapped format, multipart included, with mapped error status codes; `serve` with Go's timeouts; client router for `http(s)` routes with policies; request-scoped contexts; http handlers and middleware resolved through miruken; Basic/Bearer authentication and 401/403 for access denied; OpenAPI 3.1 document from the handlers, and Swagger UI | Done (`security`, `openapi`, `swagger-ui` features) |
+
+M12 checked the port against miruken-go by running both. The tasks named above, and M17 (calling a function with resolved
+arguments), are what it found missing: see [TASKS.md](TASKS.md).
 
 There are 975 integration tests: 839 in `miruken` (661 with the default features; one of them runs the compile-fail cases) and 136 in `miruken-http` (87 without its `security` and `openapi` features). There are 87 doctests: 71 in `miruken` (45 with the default features; 5 more are `ignore`d illustrations) and 16 in `miruken-http` (some of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
 
@@ -1854,6 +1857,22 @@ ctx.shutdown().await?;
 | `openapi.Config` is only used for Swagger UI's client id; `openapi.Handler` replaces the base document's `servers` | `Config` is also documented as security schemes, and its scopes and PKCE are given to Swagger UI; the base's `servers` follow the request's | the application wrote the schemes by hand from `ScopeMap` |
 | `ui.Handler` always serves the bundled Swagger UI | from a CDN unless the `swagger-ui` feature is on | 1.7 MB |
 | `logs.Feature(logr.Logger)`: a `logr.Logger` provided per handler, named after its type, with `verbosity` | `logs::Feature` installs a filter that opens a `tracing` span per handled callback; `logs::Logger` is a dependency whose events have the handler's type name as target; `Verbosity` maps to `INFO`/`DEBUG`/`TRACE`, per binding with `#[meta(logs::Verbosity(n))]`. Failures are logged whatever the verbosity; no `WithName`/`WithValues` (use spans) | `tracing` has a global subscriber, so there is no root logger to pass; spans are its contextual loggers |
+| The most specific binding answers first: exact type, interface, `any` | registration order (task M13 ports Go's) | not on purpose: a catch-all registered early hides specific handlers |
+| Instances (`Handlers(..)`) come before types (`Specs(..)`), and on a root context what `setup` registered comes before stored values and added handlers | registration order; a context's values and handlers come before everything registered (task M14 ports Go's) | not on purpose |
+| A handler that returns a nil answer has handled the request | `None` means not handled, so the next handler is tried | an `Option` says which is meant; return a type of your own for "no answer" |
+| Dependencies and effects that fail without waiting return at once, and leave those already started running | those already started finish first, then the first failure in order is returned | nothing is left running, or cancelled halfway |
+| `next.Abort()` ends in a `RejectedError` | `next.abort()` means not handled | |
+| An effect is any type with an `Apply` method, whose other arguments are resolved | `impl Effect`, which resolves from `ctx.composer()` | no reflection over methods |
+| `miruken.MakeCaller(fun)` | none yet (task M17); `Inject<D>` for http handlers | |
+| `SetValidationOutcome` found on any source | `ValidationAware::set_validation_outcome(&self, ..)`, for types declaring `#[implements(dyn ValidationAware)]` | traits can't be detected at runtime, and sources are shared references |
+| `ValidateMe` found on any source | the `ValidateMe` trait, with `Setup::validate_me::<T>()` | traits can't be detected at runtime |
+| Stash keys of any type | `Key`s: names and types | |
+| `Timespan.Format(layout)`; hours wrap at 24 | `Display` with the layout of `logs`, and days in front | Rust has no time layouts |
+| Decoding json ignores the case of field names, and leaves missing and `null` fields at their zero value | a missing, `null` or differently cased field is an error, unless serde attributes allow it (`default`, `alias`; task M15 adds `null`) | serde has no zero values |
+| Json escapes `<`, `>` and `&` (`EscapeHTML`) | written as they are; they decode alike (task M15 adds the option) | serde_json doesn't escape them |
+| An answer without a value is `{"payload":null}` | `{}` (task M15) | Go reads both |
+| Malformed json and unknown type ids are often a 500 | always a 400 | they are the client's mistakes |
+| A json string sent as a message fails to decode (500) | it is offered to handlers as a `serde_json::Value` (404 without one) | |
 
 ## Known limitations
 
@@ -4401,7 +4420,52 @@ reader).
 - **Verification:** the five CI commands pass, with 11 new tests and a doctest. Go's `play`
   test declares an optional translator but never supplies one, so there was no case to port.
 
+### 87. M12: the feature map, checked by running both libraries
+
+- **Request.** TASKS.md M12: check the rows of `GO_FEATURE_MAP.md` by running both libraries, exchange messages between
+  a Go and a Rust process, and write tasks for what doesn't match.
+- **How.** The same programs for both, outside the repository, with go 1.27.5 and miruken-go at `6e291ae`. All of Go's own
+  tests pass too. The top-level exported names of every Go package were checked
+  against the map; their methods were not.
+- **The scenarios of section M.** Each async step takes 100 ms. All match:
+
+  | Scenario | Go | Port |
+  |---|---|---|
+  | a cascaded publish that nothing handles | succeeds | succeeds |
+  | two async commands in one cascade | 101 ms | 101 ms |
+  | a handler with two async dependencies | 101 ms | 101 ms |
+  | `command_all` reaching two async handlers | 100 ms | 102 ms |
+  | `effect.Async` around an effect that fails | waits 101 ms, then fails | waits 101 ms, then fails |
+  | validators in groups `G` and `H` and in none; asked for `G` / `H` / `*` / no group | `G` / `H` / `G`, `H` / none's | the same |
+
+- **Over http.** A Go client and a Rust client each called a Go server and a Rust server.
+  - These match in all four pairs: a result, a validation error, a `ConcurrentBatch` of successes and failures, a
+    `SequentialBatch` that stops at a failure, errors, and a publish.
+  - For the same requests, the two servers' bodies are the same for primitives, arrays, nested outcomes, `$type`,
+    `Accept` and multipart (form-data and related).
+  - A nil slice from Go is refused with a 400 (M15). A `[]any` reaches a Rust client untyped (M16).
+- **Found in the port.**
+  - Go tries the most specific binding first; the port goes by registration order. A catch-all registered early hides
+    specific handlers, providers and mappers (M13). A test and the Guide described this as intended, but Differences
+    didn't list it.
+  - Go offers instances a callback before types, and on a root context registered handlers before stored values and
+    added handlers (M14).
+  - `MakeCaller` was in neither the map nor Differences (M17).
+- **Found in Go.** These look like bugs, and aren't ported.
+  - A Go client can't decode an outcome with nested fields (`cannot add path Outcome directly`), not even from a Go
+    server. A Rust client can.
+  - A publish that nothing handles is a 404 from a Go server, since it treats `/publish` as `/process`.
+  - A batch holding a published message, which has no answer, is a 500 (`source cannot be nil`). The port answers `null`
+    for it.
+- **Decisions.**
+  - The tasks are M13 to M18 in `TASKS.md`. Nine rows of the map are ⚠️ again, so M12's goal of none isn't met.
+  - Sixteen rows were added to Differences: the gaps above, and differences on purpose that only the map or the Guide
+    mentioned.
+- **Not checked by running Go:** authentication, OpenAPI, JWT and JWKS, configuration and logging. They rest on the tests
+  ported from Go, and are part of M18.
+- **Verification:** documentation only; no code changed. The five CI commands pass.
+
 ### Possible next steps
 
-Task M12 in [TASKS.md](TASKS.md) checks the behaviour against miruken-go once more. Do it before
-optimizing. The rest needs a decision from the project owner first (its "Decisions needed" section).
+Tasks M13 to M18 in [TASKS.md](TASKS.md) close what M12 found. Do M13 and M14 before optimizing: they change the order in
+which dispatch tries handlers. The rest needs a decision from the project owner first (its "Decisions needed" section).

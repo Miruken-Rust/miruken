@@ -20,7 +20,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | `NotHandledError`, `RejectedError`, `CanceledError` | `Error::NotHandled`, `Error::Unresolved`, `Error::ContextEnded`, .. (one `Error` enum) | ✅ | errors are values of one enum, not separate types | [`error.rs`](miruken/src/error.rs#L8) |
 | `HandleResult` (`Handled`, `NotHandled`, `Stop`, `And`/`Or`/`Then`/`Otherwise` combinators) | `HandleResult` (`HANDLED`, `HANDLED_AND_STOP`, `NOT_HANDLED`, `NOT_HANDLED_AND_STOP`, `or`/`and`/`then`/`otherwise`..), `Outcome::Stop`, `Error::Multiple` | ✅ | Constants instead of package variables, closures for `HandleResultBlock`. Every dispatch loop stops on `is_stop() \|\| (is_handled() && !greedy)`. | [`error.rs`](miruken/src/error.rs#L308)<br>[`callback.rs`](miruken/src/callback.rs#L11) |
 | `Policy`, `PolicyDispatch`, `DispatchPolicy` | `Policy` trait, `#[policy(..)]`, `PolicyRef` | ✅ | | [`policy.rs`](miruken/src/policy.rs#L53)<br>[`macros`](miruken-macros/src/lib.rs#L616) |
-| `CovariantPolicy`, `ContravariantPolicy`, `BivariantPolicy` (`MatchesKey` by assignability) | `Variance::{Covariant, Contravariant, Bivariant}`; assignability through declared `Upcast`s (`#[derive(Implements)]`, `Setup::implements`, `Setup::assignable(upcast!(..))`) | ✅ | Rust can't test assignability at runtime, so each concrete type → trait object is declared once per `Setup`. `&dyn Trait` handlers receive declared messages; providers of declared types answer the trait. Not transitive; bivariant `maps` pairs match exactly. | [`upcast.rs`](miruken/src/upcast.rs)<br>[`binding.rs`](miruken/src/binding.rs) |
+| `CovariantPolicy`, `ContravariantPolicy`, `BivariantPolicy` (`MatchesKey` by assignability) | `Variance::{Covariant, Contravariant, Bivariant}`; assignability through declared `Upcast`s (`#[derive(Implements)]`, `Setup::implements`, `Setup::assignable(upcast!(..))`) | ⚠️ | Rust can't test assignability at runtime, so each concrete type → trait object is declared once per `Setup`. `&dyn Trait` handlers receive declared messages; providers of declared types answer the trait. Not transitive; bivariant `maps` pairs match exactly. Go tries the most specific binding first (exact, interface, `any`); the port goes by registration order: M13. | [`upcast.rs`](miruken/src/upcast.rs)<br>[`binding.rs`](miruken/src/binding.rs) |
 | `Callback`, `CallbackBase`, `CallbackBuilder`, results (`ReceiveResult`, `SetResult`, `AcceptResult`) | `Callback::builder(policy, key)` → `CallbackBuilder` (`input`, `many`, `named`, `group`, `attach`), `result::<T>()`, `results_of::<T>()`, `result_count()`, `respond`, `receive`; `Composer::handle(&mut cb, greedy)` | ✅ | One `Callback` type keyed by policy: custom policies stand in for custom callback types. Results are finished values, since async handlers are awaited during dispatch. | [`callback.rs`](miruken/src/callback.rs#L76)<br>[`callback.rs`](miruken/src/callback.rs#L492)<br>[`composer.rs`](miruken/src/composer.rs#L205) |
 | `CallbackGuard` (reentry) | the composer's frame stack (cycle detection, `Error::Cycle`) | ✅ | Cycles across tasks, between cached instances waiting for each other, are found too. | [`composer.rs`](miruken/src/composer.rs#L116) |
 | `Trampoline` | none | ➖ | internal Go plumbing | — |
@@ -42,7 +42,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | `provides.Explicit` | `Callback::explicit` (internal) | ✅ | Only inference uses it, as in Go; stored and layered values still answer for their declared traits. | [`callback.rs`](miruken/src/callback.rs#L87) |
 | Implied resolution (an instance answering for its own type and its interfaces) | registered instances through `implements`; stored (`Context::store`) and layered (`with`, `Setup::with`) values through declared upcasts | ✅ | Interfaces are declared (see variance). | [`context.rs`](miruken/src/context.rs)<br>[`layer.rs`](miruken/src/layer.rs) |
 | `creates.It`, `creates.New/Key/All`, several `creates.It` keys on one method | `#[creates]`, `#[creates(key = "a", key = "b")]` (one binding per key; the method reads the key from a `&HandleContext`), `composer.create::<T>()`, `composer.create_key::<T>("id")`, `policy::<Creates>().resolve_all` | ✅ | A method returning `Instance` answers with any type (Go's `any`). | [`policy.rs`](miruken/src/policy.rs#L91)<br>[`composer.rs`](miruken/src/composer.rs#L885) |
-| `maps.It`, `maps.Out[T]` | `#[maps]`, `composer.map::<R>(&v)` | ✅ | | [`policy.rs`](miruken/src/policy.rs#L82)<br>[`composer.rs`](miruken/src/composer.rs#L759) |
+| `maps.It`, `maps.Out[T]` | `#[maps]`, `composer.map::<R>(&v)` | ⚠️ | A mapper of `any` registered first hides a specific one: M13. | [`policy.rs`](miruken/src/policy.rs#L82)<br>[`composer.rs`](miruken/src/composer.rs#L759) |
 | `maps.To(format, params)`, `maps.From(format)`, `maps.Format` (`Direction`, `FlipDirection`, rules Equals/StartsWith/EndsWith/Pattern/All) | `maps::Format` (a required `Constraint`), `#[maps(to = "..")]`/`#[maps(from = "..")]`, `composer.map_to::<R>(&v, "fmt")`/`map_from`, `Format::to("fmt").param(k, v)`, `Format::requested(ctx)` | ✅ | Pattern formats need the `regex` feature. Go records the binding's format on the callback (`Matched`) when a call uses a rule; the callback is read-only here. | [`maps.rs`](miruken/src/maps.rs#L98)<br>[`composer.rs`](miruken/src/composer.rs#L771) |
 | `maps.Into[T]` (map into an existing target) | `composer.map_into(&src, &mut target)`; a `#[maps]` method with a `&mut T` parameter fills it in place, otherwise a returned value replaces it | ✅ | The callback carries the target once: only the first binding that takes it can fill it. | [`composer.rs`](miruken/src/composer.rs#L836) |
 | `maps.All[T]` | `composer.map_all::<R, S>(&sources)` | ✅ | Results keep the order of the elements. Async mappings overlap; Go overlaps them too, but then panics. | [`composer.rs`](miruken/src/composer.rs#L859) |
@@ -69,6 +69,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | `CallbackArg` (the callback as an argument) | `&HandleContext` (`callback()`), `&T` attachment, `key: &Key` | ✅ | | [`filter.rs`](miruken/src/filter.rs#L134) |
 | `args.FromOptions` | `FromOptions<T>` parameter, `Option<FromOptions<T>>` when optional | ✅ | Unresolved (the binding doesn't apply) when no layer has a `T`. | [`options.rs`](miruken/src/options.rs#L100) |
 | `UnresolvedArgError` | `Error::Unresolved { dependency, reason }` | ✅ | | [`error.rs`](miruken/src/error.rs#L13) |
+| `MakeCaller`, `CallerFunc` (call any function with resolved arguments) | `Inject<D>` in axum handlers; nothing outside http | ⚠️ | M17 adds `ctx.call(..)`. | [`handler.rs`](miruken-http/src/handler.rs#L530) |
 | `Async` binding flag | `async fn` | ➖ | | — |
 | `BindingGroup`, `BindingReducer`, `BindingParser`, `HandlerInfoObserver`, `HandlerInfoFactory` | none (the macro builds descriptors) | ➖ | compile-time code generation replaces the runtime parsers | — |
 
@@ -122,7 +123,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | `setup.New(..)`, `Builder` | `Setup::new()` | ✅ | | [`setup.rs`](miruken/src/setup.rs#L55) |
 | `Specs(..)` | `.handler::<T>()` | ✅ | | [`setup.rs`](miruken/src/setup.rs#L61) |
 | `go:generate miruken` (`cmd/miruken`) | `.discover()` (`discover` feature, link-time `inventory`) | ✅ | | [`setup.rs`](miruken/src/setup.rs#L241) |
-| `Handlers(..)` | `.instance(h)`, `.shared(arc)`, `.raw(h)` | ✅ | | [`setup.rs`](miruken/src/setup.rs#L99) |
+| `Handlers(..)` | `.instance(h)`, `.shared(arc)`, `.raw(h)` | ⚠️ | Go offers instances a callback before types, whatever the order they were registered in: M14. | [`setup.rs`](miruken/src/setup.rs#L99) |
 | `Filters(..)` | `.filter::<F>()`, `.filter_spec(..)` | ✅ | | [`setup.rs`](miruken/src/setup.rs#L130) |
 | `WithoutInference()` | `.without_inference()` | ✅ | | [`setup.rs`](miruken/src/setup.rs#L262) |
 | `Context()` | `.try_build()`, `.build()` (panics on errors), `.start()` (runs bootstraps) | ✅ | | [`setup.rs`](miruken/src/setup.rs#L317)<br>[`bootstrap.rs`](miruken/src/bootstrap.rs#L274) |
@@ -142,7 +143,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 
 | Go | Rust | Status | Notes | Source |
 |---|---|---|---|---|
-| `inferenceHandler`: resolve the handler type (greedy, explicit) and dispatch to each instance | `Registry::infer`, bindings indexed by policy and key | ✅ | | [`setup.rs`](miruken/src/setup.rs#L468)<br>[`setup.rs`](miruken/src/setup.rs#L553) |
+| `inferenceHandler`: resolve the handler type (greedy, explicit) and dispatch to each instance | `Registry::infer`, bindings indexed by policy and key | ⚠️ | The order of the bindings differs: M13. | [`setup.rs`](miruken/src/setup.rs#L468)<br>[`setup.rs`](miruken/src/setup.rs#L553) |
 | Once per handler type per dispatch (`inferenceGuard`) | first matching binding infers; the rest are skipped | ✅ | | [`setup.rs`](miruken/src/setup.rs#L477) |
 | Constructors linked directly | `Source::Construct` | ✅ | | [`binding.rs`](miruken/src/binding.rs#L336) |
 
@@ -151,8 +152,8 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | Go | Rust | Status | Notes | Source |
 |---|---|---|---|---|
 | `context.New`, `NewChild`, `Parent` | `Setup::build()`, `ctx.child()`, `ctx.parent()` | ✅ | | [`context.rs`](miruken/src/context.rs#L188)<br>[`context.rs`](miruken/src/context.rs#L198) |
-| `Store` | `ctx.store(v)`, `store_shared(arc)` | ✅ | | [`context.rs`](miruken/src/context.rs#L772) |
-| `AddHandlers` on a context | `add_handler`, `add_shared_handler`, `insert_handler`, `remove_handler::<T>`, `handlers()` | ✅ | Visible to the context and its descendants. | [`context.rs`](miruken/src/context.rs#L789) |
+| `Store` | `ctx.store(v)`, `store_shared(arc)` | ⚠️ | On the root, Go's registered providers come before stored values: M14. | [`context.rs`](miruken/src/context.rs#L772) |
+| `AddHandlers` on a context | `add_handler`, `add_shared_handler`, `insert_handler`, `remove_handler::<T>`, `handlers()` | ⚠️ | Visible to the context and its descendants. On the root, Go's registered handlers come before added ones, except those inserted at 0: M14. | [`context.rs`](miruken/src/context.rs#L789) |
 | `End(reason)`, `Dispose`, `State` | `ctx.end()`, `end_with(EndReason)`, `dispose()`, `state()` (`ContextState`), `is_ended()` | ✅ | A reason is an enum with a `Custom` case. Ending cascades to children. | [`context.rs`](miruken/src/context.rs#L844)<br>[`context.rs`](miruken/src/context.rs#L995)<br>[`context.rs`](miruken/src/context.rs#L54) |
 | `Children`, `HasChildren`, `Root` | `ctx.children()`, `has_children()`, `root()` | ✅ | Children are held weakly: a dropped child leaves the list. | [`context.rs`](miruken/src/context.rs#L737)<br>[`context.rs`](miruken/src/context.rs#L731) |
 | `Unwind`, `UnwindToRoot` | `ctx.unwind()`, `unwind_to_root()` | ✅ | The reason is always `EndReason::Unwound`. | [`context.rs`](miruken/src/context.rs#L983)<br>[`context.rs`](miruken/src/context.rs#L990) |
@@ -175,7 +176,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 
 | Go | Rust | Status | Notes | Source |
 |---|---|---|---|---|
-| Multiple returns `(T, *cascade.Messages)`; `Effect`, `MakeEffect` | `Effects<T>` (`.command`, `.publish`, `.commands`, `.effect`) | ✅ | Effects that wait overlap, as in Go. Those already started finish before a failure is returned. | [`effect.rs`](miruken/src/effect.rs#L119)<br>[`effect.rs`](miruken/src/effect.rs#L53) |
+| Multiple returns `(T, *cascade.Messages)`; `Effect`, `MakeEffect` | `Effects<T>` (`.command`, `.publish`, `.commands`, `.effect`) | ✅ | Effects that wait overlap, as in Go. Those already started finish before a failure is returned. An `Apply` method found by reflection, with dependencies as arguments, is `impl Effect`, which resolves them from `ctx.composer()`. | [`effect.rs`](miruken/src/effect.rs#L119)<br>[`effect.rs`](miruken/src/effect.rs#L53) |
 | `cascade.Post/Publish`, `Messages`, `WithHandler`, `WithConstraints`, `Greedy` | `Cascade::new().command(..)`, `.publish(..)`, `.greedy()`, `.with_handler(..)`, `.with_constraint(..)` | ✅ | `with_constraint` adds one constraint per call, and covers events too. | [`effect.rs`](miruken/src/effect.rs#L257) |
 | `effect.Async`, `effect.Group`, `effect.Ensure` | `effect::Async` on an `rt::Spawn` service (`rt::TokioSpawn`, `tokio` feature), `effect::Group` / `Effects::group`, `effect::ensure` | ✅ | The call waits for an `Async` effect and fails with it, as in Go. The effect's context has no input. `ensure` is checked at compile time. `effect::Detached`, which the call doesn't wait for, is an addition. | [`effect.rs`](miruken/src/effect.rs#L493)<br>[`effect.rs`](miruken/src/effect.rs#L547)<br>[`effect.rs`](miruken/src/effect.rs#L396)<br>[`rt.rs`](miruken/src/rt.rs#L142) |
 
@@ -224,13 +225,13 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 
 | Go | Rust | Status | Notes | Source |
 |---|---|---|---|---|
-| `stdjson` mapper, `Options`, `CamelCase` | `Json::new(&h)`, `.polymorphic()`, `.camel_case()` | ✅ | `json` feature | [`api/json.rs`](miruken/src/api/json.rs#L1117)<br>[`api/json.rs`](miruken/src/api/json.rs#L742) |
+| `stdjson` mapper, `Options`, `CamelCase` | `Json::new(&h)`, `.polymorphic()`, `.camel_case()` | ⚠️ | `json` feature Go's `null` for a nil slice doesn't decode into a `Vec`, an empty payload is `{}`, and `EscapeHTML` is missing: M15. | [`api/json.rs`](miruken/src/api/json.rs#L1117)<br>[`api/json.rs`](miruken/src/api/json.rs#L742) |
 | `maps.Out[[]byte](h, v, api.ToJson)` / options via `BuildUp` | `json::to_vec(&h, &v)` / per-call `Json` options | ✅ | | [`api/json.rs`](miruken/src/api/json.rs#L1459) |
 | Polymorphic `any` fields, interface-typed fields | `json::Any`, `Poly<T>`, `Poly<dyn Trait>` with `Feature::implements(cast)` | ✅ | They work through `Json` and the api codec. | [`api/json.rs`](miruken/src/api/json.rs#L869)<br>[`api/json.rs`](miruken/src/api/json.rs#L956)<br>[`api/json.rs`](miruken/src/api/json.rs#L1552) |
 | `maps` overrides for values nested in those fields | none: nested values use the registry's serde encoding | ➖ | serde gives an impl no context, and an async handler can't be called inside it. Overrides apply to the top-level value. | — |
 | Surrogates (`SurrogateMapper`, `MessageSurrogate`, `Either`, error/outcome/concurrent/sequential/scheduled replacements) | surrogates in `api::json` | ✅ | Go-compatible wire format. | [`api/json.rs`](miruken/src/api/json.rs#L1339) |
-| nil slices as `null` | none: empty `Vec`s are `[]` | ➖ | Rust has no nil `Vec`; `Option<Vec<T>>` writes `null`. |  |
-| decoding `[]any` into typed elements | `Json::decode_slice_many_any` → `Vec<Instance>` | ✅ | | [`api/json.rs`](miruken/src/api/json.rs#L1313) |
+| nil slices as `null` | none: empty `Vec`s are `[]` | ➖ | Rust has no nil `Vec`; `Option<Vec<T>>` writes `null`. Decoding them is M15. |  |
+| decoding `[]any` into typed elements | `Json::decode_slice_many_any` → `Vec<Instance>` | ⚠️ | As a message over http, or through the api codec, the elements are `serde_json::Value`s: M16. | [`api/json.rs`](miruken/src/api/json.rs#L1313) |
 
 ## 17. Logging (`logs`)
 
@@ -247,7 +248,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | `Provider.Unmarshal` | `Provider::get(path, flat)` → `serde_json::Value` | ✅ | | [`config.rs`](miruken/src/config.rs#L73) |
 | `Validate() error` by reflection | `Settings::validate`, implemented per type | ✅ | Traits can't be detected at runtime, so every configuration type implements `Settings`. | [`config.rs`](miruken/src/config.rs#L187) |
 | A missing path unmarshals to a zero value | none: `Error::Config`, or `None` for an `Option<T>` | ➖ | serde has no zero values. | [`config.rs`](miruken/src/config.rs#L363) |
-| `config/koanf` | `config::ConfigRsProvider` (`config-rs` feature) | ✅ | | [`config/config_rs.rs`](miruken/src/config/config_rs.rs#L47) |
+| `config/koanf` | `config::ConfigRsProvider` (`config-rs` feature) | ✅ | `Merge`/`MergeStrict` have no counterpart: the `config` crate merges its sources itself. | [`config/config_rs.rs`](miruken/src/config/config_rs.rs#L47) |
 
 ## 19. Security (`security`, `principal`, `authorizes`, `login`, `password`, `jwt`, `jwks`)
 
@@ -284,8 +285,12 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 
 ## Summary
 
-No row above is ⚠️ any more. Task M12 in `TASKS.md` checks them once more by running both libraries. Every case of miruken-go's tests has a Rust test, or a
-comment in the nearest Rust test file saying why it can't apply; the README's Tests section lists those.
+Task M12 checked the rows by running both libraries and exchanging messages between them over http. Nine are ⚠️: the
+order in which bindings and contexts are tried (M13, M14), json written by Go (M15, M16) and `MakeCaller` (M17). M18
+checks them again.
+
+Every case of miruken-go's tests has a Rust test, or a comment in the nearest Rust test file saying why it can't apply;
+the README's Tests section lists those.
 
 Not ported, because Rust can't express it or makes it moot (➖):
 - promises and `either` (native `async` and `Result`)
