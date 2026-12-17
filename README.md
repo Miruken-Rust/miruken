@@ -75,10 +75,11 @@ assert_eq!(reply, "Hello World");
 | `security/jwt` and `security/jwt/jwks`: JWT login module, JWKS documents over http(s) | Done (`jwt`, `jwks` features) |
 | `api/http` (`miruken-http` crate): server `/process` and `/publish` in any mapped format, multipart included, with mapped error status codes; `serve` with Go's timeouts; client router for `http(s)` routes with policies; request-scoped contexts; http handlers and middleware resolved through miruken; Basic/Bearer authentication and 401/403 for access denied; OpenAPI 3.1 document from the handlers, and Swagger UI | Done (`security`, `openapi`, `swagger-ui` features) |
 
-M12 checked the port against miruken-go by running both. M13 to M17 closed what it found missing; M18, which checks the
-feature map again, is left: see [TASKS.md](TASKS.md).
+M12 checked the port against miruken-go by running both, M13 to M17 closed what it found missing, and M18 checked it
+again: every row of [GO_FEATURE_MAP.md](GO_FEATURE_MAP.md) is ported or not applicable. No task is left in
+[TASKS.md](TASKS.md).
 
-There are 1019 integration tests: 879 in `miruken` (701 with the default features; one of them runs the compile-fail cases) and 140 in `miruken-http` (91 without its `security` and `openapi` features). There are 90 doctests: 74 in `miruken` (48 with the default features; 6 more are `ignore`d illustrations) and 16 in `miruken-http` (some of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 1022 integration tests: 882 in `miruken` (701 with the default features; one of them runs the compile-fail cases) and 140 in `miruken-http` (91 without its `security` and `openapi` features). There are 90 doctests: 74 in `miruken` (48 with the default features; 6 more are `ignore`d illustrations) and 16 in `miruken-http` (some of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -1264,7 +1265,8 @@ let urls = ctx.config::<Services>("services").await?;   // Arc<Services>, outsid
 
 - A `Load<T>` parameter (or constructor parameter) loads `T: Settings` from the installed `Provider` and
   derefs to it. Without metadata it loads the root; `#[meta(config::Path("a.b"))]` loads a dotted path
-  (array indices work too: `databases.1.name`); `#[meta(config::Flat)]` flattens the objects into dotted
+  (`ValueProvider` takes array indices too, `databases.1.name`; `ConfigRsProvider` writes them
+  `databases[1].name`); `#[meta(config::Flat)]` flattens the objects into dotted
   keys, so a struct can name nested values with `#[serde(rename = "services.customerUrl")]` (Go's
   `path:",flat"`).
 - `Settings` is a `DeserializeOwned` type with an optional `validate(&self) -> Result<(), String>` (Go's
@@ -1380,7 +1382,8 @@ let balance: Money = request.request(&TransferFunds { amount: 20_000 }).await?;
   token's `kid`, and only its algorithm family is accepted. `sub`, `scp`/`scope`, `email`, `role(s)`,
   `group(s)` and `entitlement(s)` claims become principals (`Id`, `jwt::Scope`, `Email`, ..) and the claims a
   `jwt::Claims` credential. A token that doesn't validate fails with `Error::Failed` wrapping the
-  `jsonwebtoken` error (expired, wrong issuer or audience, bad signature). `LoginModule::new(key_set)` builds
+  `jsonwebtoken` error (expired, not valid yet, wrong or missing issuer or audience, bad signature). `exp` and
+  `nbf` are checked when present, with a minute of leeway. `LoginModule::new(key_set)` builds
   one by hand from any `jwt::KeySet`.
 - **JWKS (`jwks` feature).** With `jwks.uri`, the module fetches the document through a `jwks::JwksCache`
   resolved from the composer (`install(jwks::Feature::new(cache))`) or the process-wide
@@ -1917,6 +1920,7 @@ ctx.shutdown().await?;
 | `config.Provider.Unmarshal(path, flat, out)` | `Provider::get(path, flat)` returns a `serde_json::Value` that the factory deserializes | serde does the unmarshaling |
 | `Validate() error` found by reflection | `Settings::validate`, implemented per type (a default no-op) | traits can't be detected at runtime |
 | A missing config path unmarshals into a zero value | `null`: `Error::Config` unless the type accepts `null` (`Option<T>`) | serde has no zero values |
+| koanf converts strings and numbers into each other, and ignores the case of field names | serde does neither: use the type the source has, `Environment::try_parsing(true)`, and serde's `rename` | |
 | `config/koanf` | `config::ConfigRsProvider` over the `config` crate (`config-rs` feature); slices converted on every load | the `config` crate is Rust's koanf |
 | `security.Subject` interface with `NewSubject(WithPrincipals(..))` | `Subject` struct with `Subject::new().with_principal(..)`, `&self` mutators behind a mutex | shared as `Arc<Subject>` |
 | `principal.All(subject, ps...)` / `principal.First[T]` | `subject.has_all(&[..])` / `subject.first::<T>()` | methods on the type |
@@ -1932,6 +1936,7 @@ ctx.shutdown().await?;
 | `httpsrv.ListenAndServe(handler, config)` ignores `config`; a response past `WriteTimeout` closes the connection, and the handler runs on | `serve(ctx, ServerConfig)` uses it; the handler is dropped and the client gets a 503 | the first looks like a Go bug; a status says more than a closed connection |
 | `Config.MaxHeaderBytes` defaults to 1024, to which `net/http` adds 4096 | `max_header_bytes` is the limit, 8 KiB by default | bearer tokens are long |
 | `auth.Basic` challenges with `WWW-Authenticate: Bearer` | `Basic` challenges with `Basic` | looks like a Go bug |
+| `Authorization` schemes are matched by case, and unreadable `Basic` credentials count as none | any case; unreadable credentials are a 401 | RFC 7235 ignores the case; a client that sent credentials should hear that they failed |
 | `auth.Authentication` with `required` answers 401 with no challenge | a challenge per configured scheme | RFC 7235 requires one |
 | `callback.Name` / `callback.Password` with raw `Handle` handlers | `NameCallback` / `PasswordCallback` sent as commands; `NameHandler` / `PasswordHandler` are `#[handler]` types | ordinary handles bindings |
 | `ModuleEntry.Validate()` returning `errors.New(..)` | `validate()` returning `Error::Login(..)` | |
@@ -1943,6 +1948,8 @@ ctx.shutdown().await?;
 | `password.Map` compared with `bytes.Equal` | `password::Credentials`, constant time for equal lengths | |
 | The jwt module reads the token from a `callback.Name` | from a `jwt::Token` credential on the subject, else a `NameCallback` | lets callers log in a subject carrying its token (`login_with`) |
 | jwt `groups` claims parsed as `Role` | parsed as `Group` | looks like a Go bug |
+| a jwt `sub` claim never becomes a principal | an `Id` | Go adds it only if reading it failed, which looks like a bug |
+| jwt `exp` and `nbf` are exact; a token needs a `kid`, and the `alg` of its key | a minute of leeway; without a `kid` the only key of the set is used; any algorithm of the key's family | clocks differ; a set with one key leaves no choice; `jsonwebtoken` checks the family |
 | jwt `scp` claim only | `scp` or `scope`, split on whitespace; string claims (`roles: "a b"`) are split too | OAuth's `scope` is space-separated |
 | `KeySet.At(uri)` / `From(json)` returning a `jwt.Keyfunc` (keyfunc library) | `async fn key(kid) -> DecodingKey` on `jwt::KeySet`; `jwks::JwksCache` caches by url with a ttl | `jsonwebtoken` takes a key, not a callback |
 | `httpsrv.PolyHandler` (an `http.Handler`) | `miruken_http::router(ctx)`, an axum `Router` with `/process` and `/publish` routes | axum is the Rust idiom |
@@ -1954,11 +1961,11 @@ ctx.shutdown().await?;
 | a nil payload is `400 missing payload` | a body without `payload` is 400 (`JsonError::Malformed`); `"payload": null` decodes as `()` | |
 | `HandleContext` struct with public fields; `Callback` interface with `Result(many)` returning a promise | `&HandleContext<'_>` with accessor methods; `Callback` with `result::<T>()` / `results_of::<T>()` | results are finished values: async handlers are awaited during dispatch |
 | `http.Options` from `miruken.BuildUp(h, http.Format(..))` | `HttpOptions` options (format, paths, timeout, pipeline) via `with_options`; a stored one is still read for one release | |
-| `openapi.Feature` builds OpenAPI 3.0 documents with kin-openapi, one per Go module, of every exported handler binding | `ApiSchema` builds one OpenAPI 3.1 `serde_json::Value` of the `#[handles]` methods whose message implements `JsonSchema` and has a json id; `/process` and `/publish` take a `oneOf` of the messages | schemas come from `schemars`, found by the macro; Rust modules aren't versioned apart |
+| `openapi.Feature` builds OpenAPI 3.0 documents with kin-openapi, one per Go module, of every exported handler binding | `ApiSchema` builds one OpenAPI 3.1 `serde_json::Value` of the `#[handles]` methods whose message implements `JsonSchema` and has a json id; `/process` and `/publish` take a `oneOf` of the messages; properties have the names they have on the wire, where Go's document writes them in camel case | schemas come from `schemars`, found by the macro; Rust modules aren't versioned apart |
 | `openapi.Surrogates` | implement `JsonSchema` for the type | |
 | `openapi.Config` is only used for Swagger UI's client id; `openapi.Handler` replaces the base document's `servers` | `Config` is also documented as security schemes, and its scopes and PKCE are given to Swagger UI; the base's `servers` follow the request's | the application wrote the schemes by hand from `ScopeMap` |
 | `ui.Handler` always serves the bundled Swagger UI | from a CDN unless the `swagger-ui` feature is on | 1.7 MB |
-| `logs.Feature(logr.Logger)`: a `logr.Logger` provided per handler, named after its type, with `verbosity` | `logs::Feature` installs a filter that opens a `tracing` span per handled callback; `logs::Logger` is a dependency whose events have the handler's type name as target; `Verbosity` maps to `INFO`/`DEBUG`/`TRACE`, per binding with `#[meta(logs::Verbosity(n))]`. Failures are logged whatever the verbosity; no `WithName`/`WithValues` (use spans) | `tracing` has a global subscriber, so there is no root logger to pass; spans are its contextual loggers |
+| `logs.Feature(logr.Logger)`: a `logr.Logger` provided per handler, named after its type, with `verbosity` | `logs::Feature` installs a filter that opens a `tracing` span per handled callback; `logs::Logger` is a dependency whose events have the handler's type name as target; `Verbosity` maps to `INFO`/`DEBUG`/`TRACE`, per binding with `#[meta(logs::Verbosity(n))]`. Failures are logged whatever the verbosity; no `WithName`/`WithValues` (use spans). "handling" is a `DEBUG` event without the message's content, where Go writes both at the filter's verbosity; a binding's verbosity replaces the feature's, where Go logs it twice, once for each | `tracing` has a global subscriber, so there is no root logger to pass; spans are its contextual loggers |
 | The most specific binding answers first: exact type, interface, `any` | the same, but two traits are equals, even when one extends the other; Go puts the sub-interface first | declared upcasts aren't transitive, so the port doesn't know one trait extends another |
 | A handler type answers for an interface through its constructor, after a provider of the interface itself | an `implements(dyn T)` binding is keyed `dyn T`, so it is an equal of a provider of `dyn T`: registration order decides | the binding exists so the type can answer for the trait |
 | Instances (`Handlers(..)`) come before types (`Specs(..)`), and on a root context what `setup` registered comes before stored values and added handlers | the same, but each context offers its stored values before its added handlers, where Go keeps both in one list, in the order they were added; a handler inserted at 0 comes after the values of a child | values are kept apart, by key |
@@ -2082,7 +2089,7 @@ ctx.shutdown().await?;
 | `tests/security.rs` (46) | `security` feature: port of Go's subject test (principals and credentials added distinct, removed, the immutable system subject), `has_all`/`has_any`/`first`/`find`, port of Go's authorizes test (default, require policy (also per call and as root options), granted, denied without role, granted with role, async policy, constrained policy; a constraint no policy declares still reads stored options), the `Required` filter (no subject, granted, denied, role requirements, system subject, global filter, `require_policy`; `Requires` metadata on methods and the handler, with the filter's own principals), parsing principals (each kind, lists, bad text, `Requires::parse` metadata and its panic at registration), login flow validation and json, name/password callbacks, a login module prompting through the composer |
 | `tests/login.rs` (17) | `security` feature, the login context (S5): rollback in reverse order, logout order, cached subject and modules, unknown module, factory errors, invalid flow; port of Go's login test (S6): succeed, fail, recover, no modules, logout, login required; with `config`: flows and configurations from a file and the environment, a configured flow, a missing flow, an empty path |
 | `tests/password.rs` (9) | `security` + `config` features, port of Go's password login test: json and environment configurations, success and failure (with logout), missing username and password, invalid `credentials` options, `Credentials` verification and redacted `Debug`, provided verifiers, the module on its own |
-| `tests/jwt.rs` (16) | `jwt` feature: principals and claims from a token, expired token, wrong audience, wrong issuer, wrong signature, key choice by `kid`, a `Token` credential with `login_with`, missing and empty tokens, a module over a `DecodingKey`, invalid options; with `jwks`, against a local http server: key by `kid` and caching, refetch for an unknown `kid`, refetch after the ttl, an unreachable url, login with `jwks.uri` |
+| `tests/jwt.rs` (19) | `jwt` feature: principals and claims from a token, expired token, one not valid yet, wrong or missing audience and issuer, tokens without them when none is configured, wrong signature, key choice by `kid`, a `Token` credential with `login_with`, missing and empty tokens, a module over a `DecodingKey`, invalid options; with `jwks`, against a local http server: key by `kid` and caching, refetch for an unknown `kid`, refetch after the ttl, an unreachable url, login with `jwks.uri` |
 | `tests/content.rs` (18) | `content` feature: parsing, formatting and json detection of media types, headers from metadata, part and container builders (filenames, metadata strings, errors), write builder defaults and boundaries; the multipart writer (exact form-data output, mixed with `Content-Id` and `start`, json values, empty containers, errors) and reader (form-data and mixed round trips, a handwritten `multipart/related` body, an empty main part, errors); `MultipartMapper` both ways by format (subtype and boundary from it, a missing one, other messages, wildcards); part bodies mapped by their media type |
 | `tests/schema.rs` (2) | `openapi` feature: the `MessageSchema` metadata of `#[handles]` bindings (responses inside `Result`, `Option` and `Effects`, lists, commands, types without a schema), on methods and free functions |
 | `tests/discover.rs` (1) | link-time discovery |
@@ -4701,6 +4708,56 @@ reader).
 - **Verification.** 15 new tests and a doctest; the five CI commands pass. miruken-go wasn't run: its behaviour was read from
   `call.go` and `funcbind.go`.
 
+### 93. M18: the feature map, checked a third time
+
+- **Request.** TASKS.md M18: run the "Found by M12" rows and the http exchange against both libraries again, and try what M12
+  didn't run in Go: authentication at least.
+- **How.** The same programs for both, outside the repository, with go 1.27.5 and miruken-go at `6e291ae`.
+- **The rows of "Found by M12".** All match. Those of M13 were run in both registration orders:
+
+  | Scenario | Go | Port |
+  |---|---|---|
+  | `command(&Made)`; an `any`, a trait and a concrete handler | concrete | concrete |
+  | the same with `command_all` | concrete, trait, `any` | the same |
+  | the same three as methods of one handler | concrete | concrete |
+  | `resolve::<Sq>()`; an open provider, one of `dyn Shape`, one of `Sq` | the one of `Sq` | the same |
+  | `resolve::<dyn Shape>()`; an open provider, one of `Sq`, one of `dyn Shape` | the one of `dyn Shape` | the same |
+  | `map::<String>(&Made)`; a mapper of `any`, one of `Made` | the one of `Made` | the same |
+  | `command_all`; a type and an instance | instance, type | the same |
+  | `command_all` on the root; a registered type and an added handler | type, added | the same |
+  | the same on a child, with a handler added to each | child's, type, root's | the same |
+  | `resolve::<Sq>()` on the root; a stored `Sq` and a provider | the provider | the same |
+  | a Go client sends a struct with a nil slice | decoded as empty | the same, with `json::null_default` |
+  | the body of an answer without a value | `{"payload":null}` | the same |
+  | a client receives a `[]any` of registered types | typed elements | the same |
+
+  `MakeCaller` and `ctx.call` (M17) agree too: passed and resolved arguments, a missing one, and the function's own error.
+- **Over http.** A Go and a Rust client each called a Go and a Rust server. All four pairs agree on a result, a nil slice, a
+  validation error, a command, a failure, a publish, a `ConcurrentBatch` with a `[]any` in it, and a `[]any` as the answer and as
+  the message.
+- **Authentication.** The same four pairs, with `login.pwd` behind `Basic` and `login.jwt` behind `Bearer`, its keys inline
+  (HS256) and from a JWKS url (RS256). They agree on who is logged in, 401 and 403 for a principal that is missing, a wrong password,
+  and tokens that are expired, forged, or for another audience or issuer. Only the principals differ: `Group` and `Id`, below.
+- **Fixed: JWT claims that are missing.** With an `audience` or `issuer` configured, the port accepted a token **without** an
+  `aud` or `iss`, and it never looked at `nbf`. `jsonwebtoken` compares only the claims a token has, and leaves `nbf` out, by default.
+  `LoginModule::validate` now requires what it compares and checks `nbf`, as Go does. **Tokens that were accepted may now be
+  refused.** M12's ported tests didn't show it, since Go's `security/jwt` has none.
+- **Configuration.** The same json file and environment: the root, a path, flat keys, lists, validation, a login flow by its
+  alias. Go's koanf also converts `"8080"` into a number and ignores the case of names. The Guide said that a path can hold array
+  indices; that is true of `ValueProvider` only.
+- **Logging.** The same events, from the same handlers, but for the differences now listed.
+- **OpenAPI.** The two documents have the same operations for the same handlers. Their schemas were compared by reading one.
+- **Differences.** Four rows added (jwt `sub`, jwt times and keys, `Authorization` headers, koanf's conversions), two completed (logging,
+  OpenAPI).
+- **Found in Go.** These look like bugs, and aren't ported:
+  - a client can't decode an answer that is a plain string (`cannot unmarshal string into Go value of type api.Late`);
+  - `InsertHandlers(i, ..)` panics when `i` is more than the number of handlers inserted, whatever the list's length;
+  - `openapi.Feature` panics if a handler takes an unnamed type, such as `*[]any`, and documented every answer here as
+    `NoResponse`;
+  - a jwt whose `scp` is a list fails the login (`login failed`), since the module expects a string.
+- **Not checked by running Go:** Swagger UI and its OAuth settings, and refetching a JWKS document.
+- **Verification.** 3 new tests in `tests/jwt.rs`; the five CI commands pass.
+
 ### Possible next steps
 
-Task M18 in [TASKS.md](TASKS.md) checks what M13 to M17 closed, by running both libraries again. The rest needs a decision from the project owner first (its "Decisions needed" section).
+Every task in [TASKS.md](TASKS.md) is done. What is left needs a decision from the project owner first (its "Decisions needed" section).

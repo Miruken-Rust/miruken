@@ -2,7 +2,7 @@
 //!
 //! [`Feature`] registers the `login.jwt` module. It takes a bearer token from the
 //! subject's [`Token`] credential or, failing that, from a [`NameCallback`] (as in
-//! Go), checks its signature with a [`KeySet`], validates its expiry and the
+//! Go), checks its signature with a [`KeySet`], validates its `exp` and `nbf` times and the
 //! `issuer` and `audience` options, and adds principals from its claims: `sub` →
 //! [`Id`], `scp`/`scope` → [`Scope`], `email` → [`Email`], `role`/`roles` →
 //! [`Role`], `group`/`groups` → [`Group`] and `entitlement`/`entitlements` →
@@ -325,8 +325,9 @@ impl LoginModule {
         }
     }
 
-    /// Checks the token's signature, expiry, issuer and audience, returning its
-    /// claims.
+    /// Checks the token's signature, expiry (`exp`), start (`nbf`), issuer and audience,
+    /// returning its claims. The two times have a minute of leeway, and a token may leave
+    /// them out; it can't leave out an issuer or audience this module requires.
     pub async fn validate(&self, token: &str, composer: &Composer) -> Result<Claims, Error> {
         if token.is_empty() {
             return Err(Error::Login("empty security token".into()));
@@ -335,15 +336,22 @@ impl LoginModule {
         let key = self.decoding_key(header.kid.as_deref(), composer).await?;
         // Only the key's algorithm family, so a token can't pick a weaker one.
         let mut validation = Validation::new_for_family(key.family());
-        // Go's jwt parser checks `exp` when present but doesn't require it.
-        validation.required_spec_claims = HashSet::new();
+        validation.validate_nbf = true;
+        // Go's jwt parser checks `exp` when present but doesn't require it. It does
+        // require the claims it compares; `jsonwebtoken` skips one that is missing.
+        let mut required = HashSet::new();
         match &self.audience {
-            Some(audience) => validation.set_audience(&[audience]),
+            Some(audience) => {
+                validation.set_audience(&[audience]);
+                required.insert("aud".to_owned());
+            }
             None => validation.validate_aud = false,
         }
         if let Some(issuer) = &self.issuer {
             validation.set_issuer(&[issuer]);
+            required.insert("iss".to_owned());
         }
+        validation.required_spec_claims = required;
         let data = decode::<Map<String, Value>>(token, &key, &validation).map_err(Error::failed)?;
         Ok(Claims(data.claims))
     }

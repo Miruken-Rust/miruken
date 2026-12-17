@@ -248,7 +248,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | `Provider.Unmarshal` | `Provider::get(path, flat)` → `serde_json::Value` | ✅ | | [`config.rs`](miruken/src/config.rs#L73) |
 | `Validate() error` by reflection | `Settings::validate`, implemented per type | ✅ | Traits can't be detected at runtime, so every configuration type implements `Settings`. | [`config.rs`](miruken/src/config.rs#L187) |
 | A missing path unmarshals to a zero value | none: `Error::Config`, or `None` for an `Option<T>` | ➖ | serde has no zero values. | [`config.rs`](miruken/src/config.rs#L363) |
-| `config/koanf` | `config::ConfigRsProvider` (`config-rs` feature) | ✅ | `Merge`/`MergeStrict` have no counterpart: the `config` crate merges its sources itself. | [`config/config_rs.rs`](miruken/src/config/config_rs.rs#L47) |
+| `config/koanf` | `config::ConfigRsProvider` (`config-rs` feature) | ✅ | `Merge`/`MergeStrict` have no counterpart: the `config` crate merges its sources itself. Values aren't converted between strings and numbers, as koanf does. | [`config/config_rs.rs`](miruken/src/config/config_rs.rs#L47) |
 
 ## 19. Security (`security`, `principal`, `authorizes`, `login`, `password`, `jwt`, `jwks`)
 
@@ -263,7 +263,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | `login.Context`, `NewFlow`, `Module`, `ModuleEntry`, `Login`/`Logout` | `login::Context::new(flow)` (returns `Result`), `Module` trait, `async login/logout` | ✅ | | [`security/login.rs`](miruken/src/security/login.rs#L311)<br>[`security/login.rs`](miruken/src/security/login.rs#L76) |
 | `login/callback` `Name`/`Password` handlers | `NameCallback`/`PasswordCallback` commands, `NameHandler`/`PasswordHandler` | ✅ | | [`security/login.rs`](miruken/src/security/login.rs#L461)<br>[`security/login.rs`](miruken/src/security/login.rs#L564) |
 | `security/password` | `password` module, constant-time `Credentials` | ✅ | | [`security/password.rs`](miruken/src/security/password.rs#L54) |
-| `security/jwt` | `jwt` module (`jwt` feature); groups parsed as `Group`; `scp` or `scope` | ✅ | Differences are listed in the README. | [`security/jwt.rs`](miruken/src/security/jwt.rs#L456) |
+| `security/jwt` | `jwt` module (`jwt` feature); `sub` becomes an `Id`, groups parsed as `Group`; `scp` or `scope` | ✅ | `iss` and `aud`, when configured, and `nbf` are checked as in Go. Differences are listed in the README. | [`security/jwt.rs`](miruken/src/security/jwt.rs#L464) |
 | `security/jwt/jwks` (keyfunc) | `jwks::JwksCache` (`jwks` feature, `reqwest`) | ✅ | Needs a tokio runtime. | [`security/jwt/jwks.rs`](miruken/src/security/jwt/jwks.rs#L32) |
 
 ## 20. HTTP (`api/http`, `httpsrv`, `auth`, `openapi`) → `miruken-http` crate
@@ -285,9 +285,10 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 
 ## Summary
 
-Task M12 checked the rows by running both libraries and exchanging messages between them over http. M13 put the most
-specific binding first, M14 ported the order of instances, types and contexts, M15 reads the `null`s Go writes, M16 types
-the elements of `[]any` messages, and M17 calls functions with resolved arguments. No row is ⚠️. M18 checks them again.
+Tasks M12 and M18 checked the rows by running both libraries and exchanging messages between them over http. M13 to M17
+closed what M12 found: the most specific binding first, the order of instances, types and contexts, the `null`s Go
+writes, typed elements of `[]any` messages, and calling functions with resolved arguments. M18 ran those again, and
+authentication, JWT and JWKS, configuration, logging and OpenAPI for the first time. No row is ⚠️.
 
 Every case of miruken-go's tests has a Rust test, or a comment in the nearest Rust test file saying why it can't apply;
 the README's Tests section lists those.

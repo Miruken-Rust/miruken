@@ -131,6 +131,44 @@ fn wrong_issuer_fails() {
     assert_eq!(jwt_kind(&err), ErrorKind::InvalidIssuer);
 }
 
+/// A required audience or issuer can't be left out.
+#[test]
+fn missing_audience_or_issuer_fails() {
+    for name in ["aud", "iss"] {
+        let mut without = claims();
+        without.as_object_mut().unwrap().remove(name);
+        let err = login_error(
+            entry(json!([hmac_jwk(None, SECRET)])),
+            sign(without, None, SECRET),
+        );
+        assert_eq!(
+            jwt_kind(&err),
+            ErrorKind::MissingRequiredClaim(name.to_owned())
+        );
+    }
+}
+
+#[test]
+fn audience_issuer_and_expiry_are_optional_unless_configured() {
+    let ctx = setup(sign(json!({ "sub": "user-1" }), None, SECRET));
+    let entry =
+        ModuleEntry::new(jwt::MODULE).option("jwks", json!({ "keys": [hmac_jwk(None, SECRET)] }));
+    let login = login::Context::new(Flow(vec![entry])).unwrap();
+    let subject = block_on(login.login(&ctx)).unwrap();
+    assert!(subject.has_all(&[&Id::new("user-1")]));
+}
+
+#[test]
+fn a_token_that_is_not_valid_yet_fails() {
+    let mut early = claims();
+    early["nbf"] = json!(now() + 3600);
+    let err = login_error(
+        entry(json!([hmac_jwk(None, SECRET)])),
+        sign(early, None, SECRET),
+    );
+    assert_eq!(jwt_kind(&err), ErrorKind::ImmatureSignature);
+}
+
 #[test]
 fn wrong_signature_fails() {
     let err = login_error(
