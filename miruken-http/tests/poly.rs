@@ -7,11 +7,13 @@
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Mutex;
 
+use miruken::api::json::Any;
 use miruken::api::{ConcurrentBatch, Message, Routed, ScheduledResult};
 use miruken::validates::{self, Outcome, Validation};
-use miruken::{handler, maps, Composer, Deferred, Error, Instance};
+use miruken::{handler, handles, maps, Composer, Deferred, Error, Instance};
 use miruken_http::HttpOptions;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 // --- messages ---------------------------------------------------------------------------
 
@@ -48,11 +50,17 @@ struct TeamCreated {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct GetTeamNotifications {}
 
+/// Answered with a `[]any` of several types.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct GetMixed {}
+
 fn feature() -> miruken_http::Feature {
     miruken_http::Feature::new()
         .register::<CreateTeam>("test.CreateTeam")
         .register::<TeamCreated>("test.TeamCreated")
         .register::<GetTeamNotifications>("test.GetTeamNotifications")
+        .register::<GetMixed>("test.GetMixed")
+        .register::<PlayerData>("test.PlayerData")
         .register::<TeamData>("test.TeamData")
 }
 
@@ -124,6 +132,30 @@ impl TeamApiConsumer {
     }
 }
 
+fn mixed() -> Vec<Any> {
+    vec![
+        Any::new(team(3, "Everton")),
+        Any::new(PlayerData {
+            id: 9,
+            name: "Dixie Dean".into(),
+        }),
+        Any::new(5_i64),
+        Any::new(()),
+    ]
+}
+
+#[handles]
+fn get_mixed(_: &GetMixed) -> Vec<Any> {
+    mixed()
+}
+
+/// Answers a message that is itself a `[]any` with the elements, last one first.
+#[handles]
+#[allow(clippy::ptr_arg)] // the message's type is `Vec<Any>`
+fn reverse(list: &Vec<Any>) -> Vec<Any> {
+    list.iter().rev().cloned().collect()
+}
+
 // --- setup ------------------------------------------------------------------------------
 
 /// Starts a server on `127.0.0.1:0` and returns its url.
@@ -132,6 +164,8 @@ async fn serve() -> String {
         .install(feature())
         .handler::<TeamApiHandler>()
         .handler::<TeamApiConsumer>()
+        .handler::<get_mixed>()
+        .handler::<reverse>()
         .filter_spec(validates::filter())
         .build();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -180,6 +214,15 @@ fn outcome_of(err: &Error) -> &Outcome {
         Error::Validation(outcome) => outcome,
         other => panic!("expected a validation error, got {other:?}"),
     }
+}
+
+fn assert_mixed<'a>(items: impl IntoIterator<Item = &'a Any>) {
+    let items: Vec<&Any> = items.into_iter().collect();
+    assert_eq!(items.len(), 4);
+    assert_eq!(*items[0].get::<TeamData>().unwrap(), team(3, "Everton"));
+    assert_eq!(items[1].get::<PlayerData>().unwrap().name, "Dixie Dean");
+    assert_eq!(*items[2].get::<Value>().unwrap(), json!(5));
+    assert!(items[3].is::<()>());
 }
 
 // --- tests ------------------------------------------------------------------------------
@@ -322,4 +365,36 @@ async fn unknown_format() {
         .await
         .unwrap_err();
     assert!(matches!(error, Error::NotHandled { .. }), "{error}");
+}
+
+/// Go's `[]any`: the elements of an answer have their own types.
+#[tokio::test(flavor = "multi_thread")]
+async fn any_list_answer() {
+    let url = serve().await;
+    let response = route(&client(), &Routed::new(GetMixed {}, url))
+        .await
+        .unwrap();
+    assert_mixed(response.get::<Vec<Any>>().unwrap().iter());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn any_list_answer_in_a_batch() {
+    let url = serve().await;
+    let batch = ConcurrentBatch {
+        requests: vec![Message::new(GetMixed {}), Message::new(mixed())],
+    };
+    let response = route(&client(), &Routed::new(batch, url)).await.unwrap();
+    let result = response.get::<ScheduledResult>().unwrap();
+    assert_eq!(result.responses.len(), 2);
+    let answer = result.responses[0].as_ref().unwrap();
+    assert_mixed(answer.get::<Vec<Any>>().unwrap().iter());
+    let reversed = result.responses[1].as_ref().unwrap();
+    assert_mixed(reversed.get::<Vec<Any>>().unwrap().iter().rev());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn any_list_message() {
+    let url = serve().await;
+    let response = route(&client(), &Routed::new(mixed(), url)).await.unwrap();
+    assert_mixed(response.get::<Vec<Any>>().unwrap().iter().rev());
 }

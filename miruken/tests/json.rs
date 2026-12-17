@@ -233,11 +233,16 @@ fn to_json_typed_array() {
         let back = poly.decode_slice_many_any(text.as_bytes()).await.unwrap();
         assert_eq!(*back[0].get::<TeamData>().unwrap(), breakaway(9));
         assert!(back[1].is::<()>());
-        // The same array inside an untyped value, which decodes as plain json.
+        // The same array inside an untyped value: the elements are typed there too.
         let nested = poly.to_vec_any(&Instance::new(any)).await.unwrap();
         assert_eq!(s(nested), text);
-        let plain = poly.decode_slice_any(text.as_bytes()).await.unwrap();
-        assert!(plain.is::<Vec<Value>>());
+        let late = poly.decode_slice_any(text.as_bytes()).await.unwrap();
+        let late = late.get::<Vec<json::Any>>().unwrap();
+        assert_eq!(*late[0].get::<TeamData>().unwrap(), breakaway(9));
+        assert!(late[1].is::<()>());
+        // A plain array names no type, so it stays json.
+        let plain = poly.decode_slice_any(br#"[1,null]"#).await.unwrap();
+        assert_eq!(*plain.get::<Value>().unwrap(), js!([1, null]));
     })
 }
 
@@ -762,6 +767,64 @@ fn scheduled_result_round_trip() {
     })
 }
 
+/// Go's `[]any` as a message: each element has the type it names.
+#[test]
+fn any_list_message_round_trip() {
+    block_on(async {
+        let ctx = Setup::new()
+            .install(
+                json::Feature::new()
+                    .register::<TeamData>("test.TeamData")
+                    .register::<PlayerData>("test.PlayerData"),
+            )
+            .build();
+        let j = Json::new(&ctx);
+        let list = vec![
+            json::Any::new(chelsea()),
+            json::Any::new(player(4, "Mark Kingston")),
+            json::Any::new(5_i64),
+            json::Any::new(()),
+            json::Any::new(vec![json::Any::new(chelsea())]),
+        ];
+        let bytes = j.encode_message(&Message::new(list)).await.unwrap();
+        assert_eq!(
+            s(bytes.clone()),
+            format!(
+                r#"{{"payload":{{"@type":"[]interface {{}}","@values":[{{"@type":"test.TeamData",{CHELSEA}}},{{"@type":"test.PlayerData","Id":4,"Name":"Mark Kingston"}},5,null,{{"@type":"[]interface {{}}","@values":[{{"@type":"test.TeamData",{CHELSEA}}}]}}]}}}}"#
+            )
+        );
+
+        let message = j.decode_message(&bytes).await.unwrap();
+        let list = message.get::<Vec<json::Any>>().unwrap();
+        assert_eq!(list.len(), 5);
+        assert_eq!(*list[0].get::<TeamData>().unwrap(), chelsea());
+        assert_eq!(
+            *list[1].get::<PlayerData>().unwrap(),
+            player(4, "Mark Kingston")
+        );
+        assert_eq!(*list[2].get::<Value>().unwrap(), js!(5));
+        assert!(list[3].is::<()>());
+        let nested = list[4].get::<Vec<json::Any>>().unwrap();
+        assert_eq!(*nested[0].get::<TeamData>().unwrap(), chelsea());
+
+        // Writing what was read gives the same json.
+        assert_eq!(j.encode_message(&message).await.unwrap(), bytes);
+    })
+}
+
+#[test]
+fn any_list_with_an_unknown_type_id_fails() {
+    let ctx = ctx();
+    let err = block_on(Json::new(&ctx).decode_message(
+        br#"{"payload":{"@type":"[]interface {}","@values":[{"@type":"test.Nope","Id":1}]}}"#,
+    ))
+    .unwrap_err();
+    assert!(
+        matches!(&err, Error::Json(JsonError::UnknownTypeId(id)) if id == "test.Nope"),
+        "{err}"
+    );
+}
+
 #[test]
 fn unregistered_types_cannot_be_sent_untyped() {
     let ctx = ctx();
@@ -1272,8 +1335,8 @@ fn go_primitive_type_ids_round_trip() {
             r#"{"@type":"[]float64","@values":[1.5]}"#,
         ),
         (
-            Instance::new(vec![js!({"k": 1})]),
-            r#"{"@type":"[]interface {}","@values":[{"k":1}]}"#,
+            Instance::new(vec![json::Any::new(js!("k")), json::Any::new(())]),
+            r#"{"@type":"[]interface {}","@values":["k",null]}"#,
         ),
     ];
     for (value, expected) in cases {
@@ -1282,6 +1345,16 @@ fn go_primitive_type_ids_round_trip() {
         let back = block_on(Json::new(&ctx).decode_slice_any(&bytes)).unwrap();
         assert_eq!(back.type_name(), value.type_name(), "{expected}");
     }
+    // A `Vec<Value>` is written as Go's `[]any` too, which comes back as `Vec<json::Any>`.
+    let values = Instance::new(vec![js!({"k": 1})]);
+    let bytes = block_on(Json::new(&ctx).to_vec_any(&values)).unwrap();
+    assert_eq!(
+        s(bytes.clone()),
+        r#"{"@type":"[]interface {}","@values":[{"k":1}]}"#
+    );
+    let back = block_on(Json::new(&ctx).decode_slice_any(&bytes)).unwrap();
+    let back = back.get::<Vec<json::Any>>().unwrap();
+    assert_eq!(*back[0].get::<Value>().unwrap(), js!({"k": 1}));
     let ints = block_on(Json::new(&ctx).decode_slice_any(br#"{"@type":"[]int64","@values":[3]}"#))
         .unwrap();
     assert_eq!(*ints.get::<Vec<i64>>().unwrap(), [3]);

@@ -216,7 +216,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | `Scheduler.New` | `Scheduler`'s `#[creates(key = "api.ConcurrentBatch", ..)]`: `create_key::<ConcurrentBatch>("api.ConcurrentBatch")` | ✅ | Fresh, empty values of the four api types. | [`api/schedule.rs`](miruken/src/api/schedule.rs#L73) |
 | `Routed`, `RouteTo`, `Routes` filter, `PassThroughRouter` | `Routed::new`, `send_routed`, `Routes::scheme(s)`, `PassThroughRouter` | ✅ | | [`api/route.rs`](miruken/src/api/route.rs#L29)<br>[`api/route.rs`](miruken/src/api/route.rs#L70)<br>[`api/route.rs`](miruken/src/api/route.rs#L128) |
 | `RouteReply`, `RouteBatch` replies | `api::RouteReply { uri, responses }`, a `Vec` of them as the router's batch result | ✅ | Responses are `Result`s. | [`api/route.rs`](miruken/src/api/route.rs#L150) |
-| `Surrogate`, `GoPolymorphism` (`Static`/`Dynamic` type info), `TypeFieldInfo`, `UnknownTypeIdError` | json registry ids (`json::Feature::register`, Go's static names built in), `std::any::type_name` fallback, `@type`; ids the registry lacks come from `#[creates(key = "id")]` methods returning a `json::JsonType` (`[]id` and `*id` ask for `id`) | ✅ | There's no reflection, so a handler supplies a `JsonType` (how to decode) where Go supplies a prototype value. | [`api/json.rs`](miruken/src/api/json.rs#L456)<br>[`api/json.rs`](miruken/src/api/json.rs#L1647) |
+| `Surrogate`, `GoPolymorphism` (`Static`/`Dynamic` type info), `TypeFieldInfo`, `UnknownTypeIdError` | json registry ids (`json::Feature::register`, Go's static names built in), `std::any::type_name` fallback, `@type`; ids the registry lacks come from `#[creates(key = "id")]` methods returning a `json::JsonType` (`[]id` and `*id` ask for `id`) | ✅ | There's no reflection, so a handler supplies a `JsonType` (how to decode) where Go supplies a prototype value. | [`api/json.rs`](miruken/src/api/json.rs#L456)<br>[`api/json.rs`](miruken/src/api/json.rs#L1648) |
 | `Content`, `Part`, `PartContainer`, part builders, `ParseMediaType`/`FormatMediaType` | `Content` trait, `Part`/`PartContainer` structs, builders returning `Result` | ✅ | `content` feature | [`api/content.rs`](miruken/src/api/content.rs#L54)<br>[`api/content.rs`](miruken/src/api/content.rs#L261)<br>[`api/content.rs`](miruken/src/api/content.rs#L77) |
 | `MultipartMapper` | `MultipartMapper` (`#[maps]` between messages and `Vec<u8>`), over `write_multipart` / `read_multipart` | ✅ | Bodies of parts are mapped by their media type, as in Go; without a mapper a main part stays as bytes. | [`api/content/multipart.rs`](miruken/src/api/content/multipart.rs#L66)<br>[`api/content/multipart.rs`](miruken/src/api/content/multipart.rs#L236) |
 | Multipart from an `io.Reader` and to an `io.Writer` | none: a `Vec<u8>` | ➖ | Not needed: Go's mapper also reads each part into memory, and `miruken-http` limits and collects the body before mapping it. | — |
@@ -226,12 +226,12 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | Go | Rust | Status | Notes | Source |
 |---|---|---|---|---|
 | `stdjson` mapper, `Options`, `CamelCase` | `Json::new(&h)`, `.polymorphic()`, `.camel_case()`, `.escape_html(true)` | ✅ | `json` feature. Html isn't escaped unless asked; Go escapes it unless told not to. | [`api/json.rs`](miruken/src/api/json.rs#L1155)<br>[`api/json.rs`](miruken/src/api/json.rs#L746) |
-| `maps.Out[[]byte](h, v, api.ToJson)` / options via `BuildUp` | `json::to_vec(&h, &v)` / per-call `Json` options | ✅ | | [`api/json.rs`](miruken/src/api/json.rs#L1584) |
-| Polymorphic `any` fields, interface-typed fields | `json::Any`, `Poly<T>`, `Poly<dyn Trait>` with `Feature::implements(cast)` | ✅ | They work through `Json` and the api codec. | [`api/json.rs`](miruken/src/api/json.rs#L904)<br>[`api/json.rs`](miruken/src/api/json.rs#L991)<br>[`api/json.rs`](miruken/src/api/json.rs#L1677) |
+| `maps.Out[[]byte](h, v, api.ToJson)` / options via `BuildUp` | `json::to_vec(&h, &v)` / per-call `Json` options | ✅ | | [`api/json.rs`](miruken/src/api/json.rs#L1585) |
+| Polymorphic `any` fields, interface-typed fields | `json::Any`, `Poly<T>`, `Poly<dyn Trait>` with `Feature::implements(cast)` | ✅ | They work through `Json` and the api codec. | [`api/json.rs`](miruken/src/api/json.rs#L904)<br>[`api/json.rs`](miruken/src/api/json.rs#L991)<br>[`api/json.rs`](miruken/src/api/json.rs#L1678) |
 | `maps` overrides for values nested in those fields | none: nested values use the registry's serde encoding | ➖ | serde gives an impl no context, and an async handler can't be called inside it. Overrides apply to the top-level value. | — |
-| Surrogates (`SurrogateMapper`, `MessageSurrogate`, `Either`, error/outcome/concurrent/sequential/scheduled replacements) | surrogates in `api::json` | ✅ | Go-compatible wire format. | [`api/json.rs`](miruken/src/api/json.rs#L1387) |
+| Surrogates (`SurrogateMapper`, `MessageSurrogate`, `Either`, error/outcome/concurrent/sequential/scheduled replacements) | surrogates in `api::json` | ✅ | Go-compatible wire format. | [`api/json.rs`](miruken/src/api/json.rs#L1388) |
 | nil slices as `null` | none: empty `Vec`s are `[]` | ➖ | Rust has no nil `Vec`; `Option<Vec<T>>` writes `null`. `json::null_default` decodes them, field by field. | [`api/json.rs`](miruken/src/api/json.rs#L801) |
-| decoding `[]any` into typed elements | `Json::decode_slice_many_any` → `Vec<Instance>` | ⚠️ | As a message over http, or through the api codec, the elements are `serde_json::Value`s: M16. | [`api/json.rs`](miruken/src/api/json.rs#L1361) |
+| decoding `[]any` into typed elements | `Vec<json::Any>` for a `[]interface {}` message, answer or field; `Json::decode_slice_many_any` → `Vec<Instance>` | ✅ | An element without a type is a `serde_json::Value`, and `null` is `()`; Go panics on a `null` element. | [`api/json.rs`](miruken/src/api/json.rs#L1362) |
 
 ## 17. Logging (`logs`)
 
@@ -286,8 +286,8 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 ## Summary
 
 Task M12 checked the rows by running both libraries and exchanging messages between them over http. M13 put the most
-specific binding first, M14 ported the order of instances, types and contexts, and M15 reads the `null`s Go writes. Two are ⚠️:
-typed `[]any` messages (M16) and `MakeCaller` (M17). M18 checks them again.
+specific binding first, M14 ported the order of instances, types and contexts, M15 reads the `null`s Go writes, and M16 types
+the elements of `[]any` messages. One is ⚠️: `MakeCaller` (M17). M18 checks them again.
 
 Every case of miruken-go's tests has a Rust test, or a comment in the nearest Rust test file saying why it can't apply;
 the README's Tests section lists those.

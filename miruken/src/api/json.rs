@@ -334,9 +334,9 @@ impl TypeRegistry {
             Vec<f64> => "[]float64";
             Vec<f32> => "[]float32";
             Vec<String> => "[]string";
-            // Both write Go's `[]any`; the last one decodes it.
-            Vec<Any> => "[]interface {}";
+            // Both write Go's `[]any`; the last one decodes it, so its elements are typed.
             Vec<Value> => "[]interface {}";
+            Vec<Any> => "[]interface {}";
         }
         // Go's api surrogates (api/json, api/json/stdjson).
         r.add_custom::<ConcurrentBatch>(
@@ -1339,7 +1339,8 @@ impl<'c> Json<'c> {
     }
 
     /// Decodes a value whose type comes from its discriminator (Go's `api.Late`);
-    /// without one, the result holds a `serde_json::Value`.
+    /// without one, the result holds a `serde_json::Value`. A wrapped `[]interface {}`
+    /// (Go's `[]any`) is a `Vec<`[`Any`]`>`, whose elements have their own types.
     pub async fn decode_slice_any(&self, bytes: &[u8]) -> Result<Instance, Error> {
         let json: Value = serde_json::from_slice(bytes).map_err(serde_err)?;
         let registry = self.decoding_registry(&json).await?;

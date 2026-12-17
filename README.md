@@ -67,7 +67,7 @@ assert_eq!(reply, "Hello World");
 | Link-time discovery (Go's `go:generate miruken`) | Done (`discover` feature) |
 | Setup (Go's `setup` package): features that can fail, depend on and replace each other, closures and sets as features, after-install hooks, `Bootstrap` startup and shutdown with timeouts, `exclude`, `observe` | Done |
 | `api`: messaging, stash, scheduling, routing | Done |
-| `api/json` + `api/json/stdjson`: serde_json mapping, polymorphism (nested `json::Any`/`Poly<T>` fields included), Go-compatible surrogates | Done, except typed `[]any` messages (M16) (`json` feature) |
+| `api/json` + `api/json/stdjson`: serde_json mapping, polymorphism (nested `json::Any`/`Poly<T>` fields included), typed `[]any` messages, Go-compatible surrogates | Done (`json` feature) |
 | `api`: media types, parts, multipart writer and reader | Done (`content` feature) |
 | `logs`: `tracing` spans and events around handled callbacks | Done (`logs` feature) |
 | `config`: typed configuration as `Load<T>` dependencies; provider over the `config` crate | Done (`config`, `config-rs` features) |
@@ -75,10 +75,10 @@ assert_eq!(reply, "Hello World");
 | `security/jwt` and `security/jwt/jwks`: JWT login module, JWKS documents over http(s) | Done (`jwt`, `jwks` features) |
 | `api/http` (`miruken-http` crate): server `/process` and `/publish` in any mapped format, multipart included, with mapped error status codes; `serve` with Go's timeouts; client router for `http(s)` routes with policies; request-scoped contexts; http handlers and middleware resolved through miruken; Basic/Bearer authentication and 401/403 for access denied; OpenAPI 3.1 document from the handlers, and Swagger UI | Done (`security`, `openapi`, `swagger-ui` features) |
 
-M12 checked the port against miruken-go by running both. The tasks named above, and M17 (calling a function with resolved
-arguments), are what it found missing: see [TASKS.md](TASKS.md).
+M12 checked the port against miruken-go by running both. Of what it found missing, M17 (calling a function with resolved
+arguments) is left: see [TASKS.md](TASKS.md).
 
-There are 999 integration tests: 862 in `miruken` (684 with the default features; one of them runs the compile-fail cases) and 137 in `miruken-http` (88 without its `security` and `openapi` features). There are 89 doctests: 73 in `miruken` (47 with the default features; 6 more are `ignore`d illustrations) and 16 in `miruken-http` (some of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 1004 integration tests: 864 in `miruken` (686 with the default features; one of them runs the compile-fail cases) and 140 in `miruken-http` (91 without its `security` and `openapi` features). There are 89 doctests: 73 in `miruken` (47 with the default features; 6 more are `ignore`d illustrations) and 16 in `miruken-http` (some of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -1445,6 +1445,9 @@ let items: Vec<Instance> = Json::new(&ctx).decode_slice_many_any(bytes).await?; 
   - `decode_slice_many_any` decodes an array of untyped values (Go's `[]any`), plain or wrapped as
     `{"@type": "[]id", "@values": [..]}`. Each element is typed by its own discriminator; elements without
     one take the wrapper's element type when it is registered, and otherwise stay `serde_json::Value`.
+  - a wrapped `[]interface {}` decodes as a `Vec<json::Any>` wherever its type comes from the json: a message, an
+    answer, an element of a batch, `decode_slice_any`, a `json::Any` field. See
+    [Lists of several types](#lists-of-several-types). `decode_slice_any` gives a `serde_json::Value` for a plain array.
 - **The type registry** comes from `json::Feature`. `register::<T>(id)` also registers `Vec<T>` as
   `"[]id"`. Go's primitive ids (`int`, `int8`, `float64`, `string`, `[]string`, `interface {}`, ..) are
   built in.
@@ -1510,6 +1513,30 @@ let items: Vec<Instance> = Json::new(&ctx).decode_slice_many_any(bytes).await?; 
   - Nested values use the registry's serde encoding and the default `@type`/`@values` names: `#[maps]`
     overrides (`application/json`, `type:info`) apply to the top-level value only. `camel_case` leaves
     `@type`/`$type` keys alone.
+
+#### Lists of several types
+
+A message or an answer that is a `Vec<json::Any>` is Go's `[]any`. Each element is written with its own type, and is
+read as that type on the other side:
+
+```rust
+#[handles]
+fn recent(_: &GetRecent) -> Vec<json::Any> {
+    vec![json::Any::new(team), json::Any::new(player), json::Any::new(5_i64)]
+}
+
+let answer = client.send_routed(&Routed::new(GetRecent {}, url)).await?.await?;
+let items = answer.get::<Vec<json::Any>>().unwrap();
+let team = items[0].get::<TeamData>();       // Some
+let five = items[2].get::<Value>();          // a primitive names no type
+```
+
+- An element without a type is a `serde_json::Value` inside its `json::Any`, and `null` is `()`. A type id that isn't
+  registered fails with `JsonError::UnknownTypeId`.
+- A `Vec<serde_json::Value>` is written as `[]interface {}` too, and arrives as a `Vec<json::Any>`. So a handler of such
+  messages from the wire takes a `&Vec<json::Any>`.
+- Avoid two things when miruken-go is the reader: a `null` element, which makes its decoder panic, and a list inside a
+  list, which it decodes as a list that contains itself.
 
 ### Content and multipart (`api::content`, `content` feature)
 
@@ -1842,7 +1869,7 @@ ctx.shutdown().await?;
 | Type ids from Go reflection (`test.TeamData`) | registered ids (`json::Feature::register`), else `std::any::type_name` | no runtime reflection |
 | `stdjson.CamelCase` (conjson transformers) | `Json::camel_case()` (also converts `snake_case` keys) | |
 | nil slices encode as `null` | empty `Vec`s encode as `[]`; `json::null_default` reads the `null`s | |
-| decoding `[]any` into typed elements | `Json::decode_slice_many_any` returns `Vec<Instance>` | `decode_slice_any` still returns a `serde_json::Value` for an untyped array |
+| decoding `[]any` into typed elements | `Vec<json::Any>` for a `[]interface {}` message, answer or field; `Json::decode_slice_many_any` returns `Vec<Instance>` | `decode_slice_any` returns a `serde_json::Value` for a plain array. A `null` element is `()`, where Go panics; Go also decodes a nested `[]any` as the outer one |
 | `any` fields of a struct, written with their type through the mapper | `json::Any` and `Poly<T>` fields, registry-driven | serde impls get no context: nested values use the registry's serde encoding, without `#[maps]` overrides |
 | interface-typed fields decoded through reflection | `Poly<dyn Trait>`, with `Feature::implements(cast)` at registration and `AsAny` as a supertrait | Rust can't turn an `Arc<Circle>` into an `Arc<dyn Shape>` at runtime without being told how |
 | `Scheduler.New` | `Scheduler`'s `#[creates(key = "api.ConcurrentBatch", ..)]`, used with `create_key` | |
@@ -2025,7 +2052,7 @@ ctx.shutdown().await?;
 | `tests/validates_validator.rs` (14) | `validator` adapter (feature): field, nested and list paths, message/code, alongside `#[validates]` and after it, a failure stops later validators, skipped when groups are requested, other types ignored, the filter; Go's `play` users, with attributes and with a hand-written `Validate`; translated messages: field, nested, list and struct-level paths, rules left untranslated, one for the application and one for a call (the filter included), a type's own first, a failing provider |
 | `tests/validates_garde.rs` (12) | `garde` adapter (feature): the same cases as `validates_validator.rs`, without Go's users and struct-level errors; a `custom` rule isn't translated |
 | `tests/api.rs` (33) | port of Go's api tests: post/send/publish (panics, publish to all), `send_optional` (an answer, none, a panic, a wrong type), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access; not created implicitly; the same by key, injected with `#[key]`), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes and their `RouteReply`s) |
-| `tests/json.rs` (41) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding, untyped arrays into `Vec<Instance>`), the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes), nested `json::Any`/`Poly<T>` fields (exact round trips, `$type`/`$values`, unknown ids, unregistered types, wrong ids, inside a message payload, outside the codec) and `Poly<dyn Trait>` fields (round trip with trait calls, a type without the cast, an unregistered concrete type); type ids from `#[creates]` `JsonType`s (several keys, `*id`, `[]id`, `$type`, nested, in messages, ids nothing creates); Go's primitive ids round-tripping; `Vec<json::Any>` as `[]interface {}`; `null_default` with `null`, a missing field and a value, for a `Vec`, a map and a `String`; html escaping against Go's output, with indentation, a prefix and camel case, and in a message; a `()` message as `{"payload":null}` |
+| `tests/json.rs` (43) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding, untyped arrays into `Vec<Instance>`), the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes), nested `json::Any`/`Poly<T>` fields (exact round trips, `$type`/`$values`, unknown ids, unregistered types, wrong ids, inside a message payload, outside the codec) and `Poly<dyn Trait>` fields (round trip with trait calls, a type without the cast, an unregistered concrete type); type ids from `#[creates]` `JsonType`s (several keys, `*id`, `[]id`, `$type`, nested, in messages, ids nothing creates); Go's primitive ids round-tripping; `Vec<json::Any>` as `[]interface {}`, and as a message with typed, untyped, `null`, nested and unknown elements; `null_default` with `null`, a missing field and a value, for a `Vec`, a map and a `String`; html escaping against Go's output, with indentation, a prefix and camel case, and in a message; a `()` message as `{"payload":null}` |
 | `tests/timespan.rs` (6) | Go's log format both ways, days, precision, shorter forms, rejected text, json |
 | `tests/tokio.rs` (38) | tokio multi-threaded runtime: a `Detached` effect, and two `Async` effects that block at the same time, on `TokioSpawn` (`tokio` feature); handlers awaiting tokio timers, a `single` built once across 32 spawned tasks, batch `Deferred`s awaited after the batch, the await-inside-batch guard after the task may have moved threads, overlapping `concurrent` requests, effects and cascaded commands; `single`, `scoped` and `rooted` instances built by two tasks that need each other are a cycle (nested constructions and sibling contexts too), a diamond isn't, a cancelled wait can be retried; overlapping dependencies of a method, a constructor and an `#[init]`, next to a `#[resolver]`, the first failure in parameter order, two that need each other; overlapping handlers of `command_all`, `publish` and `broadcast`, in one type, two contexts, layers and inferred instances, providers of `resolve_all` and elements of `map_all`; a stop or failure before and after waiting, failures combined in order, calls that aren't greedy staying one at a time |
 | `tests/functions.rs` (8) | role attributes on free functions: handles with injection, provides with `single`, async, `#[maps]`, `#[validates]`, `#[filter]` stacking, calling the function through its type, discovery |
@@ -2052,7 +2079,7 @@ ctx.shutdown().await?;
 | `miruken-http/tests/content.rs` (9) | formats: `Accept` (exact, wildcards, `q`, 406), `Content-Type`, json errors, the client's format; multipart requests (the message and its files, malformed ones), content sent by the client, `Part` and `PartContainer` responses |
 | `miruken-http/tests/handler.rs` (13) | ports of Go's `handler_test` and `pipeline_test`: handlers and middleware as instances, functions and resolved types, options, dependencies in axum handlers; unresolved ones, no scope, panics, scoped lifestyles, order, nested pipelines, answering without going on, going on with another composer (handlers, extractors and messages see it) |
 | `miruken-http/tests/serve.rs` (13; 11 without `security`) | `serve`, `app` and `Server`: a round trip until the context ends, an address in use, finishing requests when stopped, each timeout (headers, body, handler, a client that doesn't read, idle), the header limit, the installed `Authentication`, and in a pipeline |
-| `miruken-http/tests/poly.rs` (9) | end to end (port of Go's `poly_test` `Route` cases): a client context routing to a server on `127.0.0.1:0` with validated `CreateTeam` handlers; send (and the published `TeamCreated` seen by `GetTeamNotifications`), publish, a routed `ConcurrentBatch` with one request, one failing request and a mix, the same through `ctx.batch`, validation errors (422 → `Error::Validation`), an unknown format (415) |
+| `miruken-http/tests/poly.rs` (12) | end to end (port of Go's `poly_test` `Route` cases): a client context routing to a server on `127.0.0.1:0` with validated `CreateTeam` handlers; send (and the published `TeamCreated` seen by `GetTeamNotifications`), publish, a routed `ConcurrentBatch` with one request, one failing request and a mix, the same through `ctx.batch`, validation errors (422 → `Error::Validation`), an unknown format (415); a `Vec<json::Any>` as an answer, as a message, and both in a routed `ConcurrentBatch` |
 | `tests/ui.rs` (1) | `trybuild` compile-fail cases in `tests/ui/`: `#[init]` without a receiver, `&mut self` and `self` by value on `#[handles]`, conflicting lifestyles (`lifestyle = ..` included), `#[derive(Options)]` on an enum or with an unknown option, `#[maps]` with `key`, an empty format or both `to` and `from`, `disposable` with `no_constructor`, `filters_from` given twice or naming a field that isn't a `FilterSet`, `ensure` on a type that isn't an `Effect` |
 
 **Go cases that can't apply.** Every other case of miruken-go's tests has a Rust test. These don't, and the
@@ -4610,6 +4637,27 @@ reader).
   at `6e291ae`. No messages were exchanged with a running Go process; that is part of M18. 6 new tests and a doctest; the
   five CI commands pass. The test totals in Status were out of date and have been counted again.
 
+### 91. M16: typed elements of a `[]any` message
+
+- **Request.** TASKS.md M16: a message or answer that is a `[]any` gives its receiver typed elements, as in Go.
+- **The change.** `Vec<json::Any>` and `Vec<serde_json::Value>` are both registered as `[]interface {}`, and the last one
+  registered decodes the id. That is now `Vec<json::Any>`. Both are still written alike. Elements decode as a `json::Any`
+  field does, so nested lists and types supplied by `#[creates]` work as well.
+- **Breaking.** Code that takes a `Vec<Value>` from `send_routed`, `decode_slice_any` or a decoded message must take a
+  `Vec<json::Any>`. So must a handler of `&Vec<Value>` that answers messages from the wire; called in process, it still
+  gets its `Vec<Value>`. An element with an unregistered type id now fails with `JsonError::UnknownTypeId`, where it used
+  to stay json; Go fails too.
+- **Kept.** `decode_slice_any` gives a `Value` for a plain array: it names no type.
+- **Tests changed.** `to_json_typed_array` and `go_primitive_type_ids_round_trip` asserted the `Vec<Value>`.
+- **Verification.** The `[]any` payload of the json test, without its `null`, was decoded by miruken-go at `6e291ae`:
+  elements of the same types, with a `float64` for the number. The exchange with a running Go process over http is part of
+  M18. 5 new tests; the five CI commands pass.
+- **Found in Go.** The port has none of these:
+  - a `null` element of a `[]any` panics (`stdjson/poly.go` dereferences a nil `RawMessage`), though Go writes them;
+  - a plain array as a message's payload panics too;
+  - `GoPolymorphism.Static` returns the same `*[]any` for every `[]interface {}`. A list inside a list therefore becomes
+    the outer one and contains itself, and the next message decoded overwrites the list of the one before.
+
 ### Possible next steps
 
-Tasks M16 to M18 in [TASKS.md](TASKS.md) close what M12 found. The rest needs a decision from the project owner first (its "Decisions needed" section).
+Tasks M17 and M18 in [TASKS.md](TASKS.md) close what M12 found. The rest needs a decision from the project owner first (its "Decisions needed" section).
