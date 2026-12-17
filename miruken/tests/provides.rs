@@ -727,3 +727,62 @@ fn async_arguments() {
         assert_eq!(ctx.require::<Foo>().await.unwrap().count(), 7);
     })
 }
+
+// --- the most specific provider first (Go's `Policy.Less`) ------------------------
+
+#[provides(any)]
+fn open_foo(key: &Key) -> Option<Instance> {
+    key.is::<Foo>()
+        .then(|| Instance::new(Foo(Counted::new(100))))
+}
+
+#[provides]
+fn exact_foo() -> Foo {
+    Foo(Counted::new(1))
+}
+
+#[test]
+fn an_exact_provider_comes_before_an_open_one() {
+    block_on(async {
+        for ctx in [
+            Setup::new()
+                .handler::<open_foo>()
+                .handler::<exact_foo>()
+                .build(),
+            Setup::new()
+                .handler::<exact_foo>()
+                .handler::<open_foo>()
+                .build(),
+        ] {
+            assert_eq!(ctx.require::<Foo>().await.unwrap().count(), 1);
+            let all: Vec<_> = (ctx.resolve_all::<Foo>().await.unwrap())
+                .iter()
+                .map(|f| f.count())
+                .collect();
+            assert_eq!(all, [1, 100]);
+        }
+    })
+}
+
+/// Injected with the first `Foo`.
+struct FooUser(Arc<Foo>);
+
+#[handler]
+impl FooUser {
+    #[constructor]
+    fn new(foo: Arc<Foo>) -> Self {
+        FooUser(foo)
+    }
+}
+
+#[test]
+fn injection_takes_the_most_specific_provider() {
+    block_on(async {
+        let ctx = Setup::new()
+            .handler::<open_foo>()
+            .handler::<FooUser>()
+            .handler::<exact_foo>()
+            .build();
+        assert_eq!(ctx.require::<FooUser>().await.unwrap().0.count(), 1);
+    })
+}

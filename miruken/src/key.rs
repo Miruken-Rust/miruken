@@ -56,6 +56,15 @@ impl Key {
             _ => self == requested,
         }
     }
+
+    /// How many parts of the key are [`Key::Any`].
+    pub(crate) fn wildcards(&self) -> u8 {
+        match self {
+            Key::Any => 1,
+            Key::Pair(source, target) => source.wildcards().saturating_add(target.wildcards()),
+            _ => 0,
+        }
+    }
 }
 
 /// A string key: `"total".into()` is `Key::name("total")`.

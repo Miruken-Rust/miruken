@@ -176,10 +176,15 @@ fn handles_everything_and_broadcasts() {
             .handler::<EverythingHandler>()
             .handler::<CounterHandler>()
             .build();
+        // CounterHandler's `Foo` comes before `any`, though registered after it.
         let foo = Foo::default();
         ctx.command(&foo).await.unwrap();
         assert_eq!(foo.count(), 1);
-        // Greedy: both handlers run. CounterHandler sees 3 and fails.
+        // Greedy: both handlers run. CounterHandler sees 2 and declines.
+        ctx.command_all(&foo).await.unwrap();
+        assert_eq!(foo.count(), 3);
+        // CounterHandler sees 3 and fails, which stops the call.
+        let foo = Foo(Counted::new(2));
         assert!(matches!(
             ctx.command_all(&foo).await,
             Err(Error::Invalid(_))

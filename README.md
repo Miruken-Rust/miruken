@@ -52,7 +52,7 @@ assert_eq!(reply, "Hello World");
 | Filters (handler, method, global; ordering and stages, `required`, `skip_filters`; runtime `FilterSet`s; continuing with another composer) | Done |
 | What a handler can see: `&HandleContext` parameters, public callbacks and results, binding metadata (`#[meta]`) | Done |
 | Constraints: `Named`, `Metadata`, `Qualifier<Q>`, custom `Constraint`s on bindings and calls; contextual providers (`for_type`, `for_graph`); constraints on authorization | Done |
-| Variance (Go's assignability), declared once: `&dyn Trait` handlers receive declared messages, providers and stored or layered values answer for declared traits | Done, except that the most specific handler doesn't come first (M13) |
+| Variance (Go's assignability), declared once: `&dyn Trait` handlers receive declared messages, providers and stored or layered values answer for declared traits | Done |
 | Async (runtime-agnostic, `async fn` everywhere) | Done |
 | Lifestyles: transient, `single`, `scoped`, `rooted` and custom ones (`LifestyleProvider`); captive checks for `single` and `rooted` holders, `Lazy` included; child contexts, handlers added to a context; deterministic disposal (`Disposable`) and contextual objects (`Contextual`) | Done, except Go's order on the root context (M14) |
 | Graph traversal (Go's `Traversing`): 13 axes, pre-, post-, level- and reverse-level-order walks with early stop and cycle detection; contexts are traversing; dispatch along an axis (`ctx.axis(..)`, `handle_axis`) | Done |
@@ -63,7 +63,7 @@ assert_eq!(reply, "Hello World");
 | Batching, with completion results | Done |
 | Validation (`validates`), with self-validating types and outcomes kept on the source; adapters for the `validator` and `garde` crates, with translated messages | Done (`validator`, `garde` features) |
 | Role attributes on free functions (`#[handles]`, `#[provides]`, `#[maps]`, `#[validates]`, ..) | Done |
-| Inference for handler types (Go's `infer.go`): bindings indexed by policy and key, every resolved instance dispatched; `without_inference` | Done, except the order of bindings (M13) |
+| Inference for handler types (Go's `infer.go`): bindings indexed by policy and key, every resolved instance dispatched; `without_inference`; the most specific binding first | Done |
 | Link-time discovery (Go's `go:generate miruken`) | Done (`discover` feature) |
 | Setup (Go's `setup` package): features that can fail, depend on and replace each other, closures and sets as features, after-install hooks, `Bootstrap` startup and shutdown with timeouts, `exclude`, `observe` | Done |
 | `api`: messaging, stash, scheduling, routing | Done |
@@ -346,6 +346,31 @@ fn approve(&self, order: &Order) -> HandleResult {
 The stop passes through filters (as `Outcome::Stop`), inference, handlers added to a context and batchers
 that are handlers.
 
+**Which binding comes first.** As in Go, the binding closest to the callback's key is offered it first:
+the exact type, then a [declared](#variance-declared-assignability) trait, then `any` (`&dyn Any`,
+`#[provides(any)]`, a `maps` pair with an `Any` part, after one with an `Any` part fewer). Registration order
+decides only between equals. So a catch-all registered early, by a feature say, doesn't hide a specific
+handler of a call that isn't greedy, and a greedy call reaches them from the most specific to the least:
+
+```rust
+#[handles] fn log(cb: &dyn Any) { .. }        // registered first
+#[handles] fn audit(event: &dyn Event) { .. }
+#[handles] fn ship(order: &Created) { .. }
+
+ctx.command(&created).await?;                 // ship
+ctx.command_all(&created).await?;             // ship, audit, log
+```
+
+- The same holds for the methods of one handler, whatever their order in the `impl`, and for providers:
+  `resolve::<Sq>()` asks a provider of `Sq` before an open one.
+- The registered handler types act as one handler (Go's inference handler): their bindings are sorted
+  together, where the first matching type was registered. A type's matching methods go together too, where its
+  first one stands, since its instances are resolved once per dispatch.
+- Instances (`Setup::instance`), raw handlers and handlers added to a context keep their place between them;
+  each instance offers the callback to its own methods most specific first.
+- Two traits are equals, even when one extends the other, and an `implements(dyn T)` binding counts as the
+  exact key for `dyn T` (see Differences).
+
 ### Dependency injection
 
 Any parameter after the input is injected. Its type decides how it is resolved:
@@ -422,8 +447,10 @@ ctx.resolve::<dyn Event>().await?;             // the stored value, as Arc<dyn E
 
 - **Contravariance.** A `&dyn Trait` first parameter of `#[handles]` (or of a `#[policy(P)]` with a
   contravariant `P`) is keyed by the trait object and matches every callback whose type declares it; the
-  input is cast through the declared `Upcast`. Concrete and trait handlers are offered the message in
-  registration order, like any others.
+  input is cast through the declared `Upcast`. A concrete handler is offered the message before a trait
+  handler, and a trait handler before a `&dyn Any` one ([which binding comes first](#handlers-and-policies)).
+  For covariance a provider of the requested type comes first too: `resolve::<dyn Event>()` asks a
+  provider of `dyn Event` before one of `Created`.
 - **Covariance.** A provider method (`#[provides]`, `#[creates]`, a covariant `#[policy(P)]`) of a declared
   type answers requests for the trait, its values upcast to `Arc<dyn Trait>`. A `single` provider keeps
   one instance for both keys. Constructors answer for traits only through `#[handler(implements(..))]`.
@@ -852,6 +879,8 @@ fn settings(&self, key: &Key) -> Option<Instance> {
 - `single` and `scoped` cache one instance **per requested key**, which is Go's `singleCovar` behaviour.
 - If the returned instance has a different type from the one requested, the call fails with
   `Error::TypeMismatch` naming the method and both types.
+- A provider of the requested type, or of a declared upcast, is asked before an open provider, whatever
+  the order of registration.
 - Open providers never answer for their own handler type, and they are skipped while they are being
   constructed. A dependency loop that only appears because an open provider was being *tried* counts as
   "not handled". A genuine cycle is still reported.
@@ -1551,9 +1580,10 @@ client.publish(&routed).await?;                            // POST http://quotes
   `#[maps(to = "http:status-code")] fn status(e: &Error) -> Option<u16>` methods. The built-in
   `StatusCodeMapper` gives 404 for `NotHandled`, 400 for an unknown type id, a body that isn't the envelope
   and malformed json, and 422 for validation; anything no mapper answers is 500 (handler panics too).
-  Return `None` for errors a mapper doesn't know so the next one is asked. Mappers are asked in
+  Return `None` for errors a mapper doesn't know so the next one is asked. Mappers of `&Error` are asked in
   registration order, and the application's handlers come before a feature's: to override a built-in code,
-  register a mapper on the `Setup` (or add it to the context).
+  register a mapper on the `Setup` (or add it to the context). A mapper of `&dyn Any` is asked after the
+  `&Error` ones, the built-in one included.
 - **Client.** `HttpRouter` handles `Routed` messages whose scheme is `http` or `https`. A sent message is
   posted to `<route>/process`, a published one to `<route>/publish`; `HttpOptions` changes the paths and the
   timeout (default 30 s). They are [options](#per-call-builders): `ctx.with_options(..)` per call,
@@ -1857,8 +1887,9 @@ ctx.shutdown().await?;
 | `openapi.Config` is only used for Swagger UI's client id; `openapi.Handler` replaces the base document's `servers` | `Config` is also documented as security schemes, and its scopes and PKCE are given to Swagger UI; the base's `servers` follow the request's | the application wrote the schemes by hand from `ScopeMap` |
 | `ui.Handler` always serves the bundled Swagger UI | from a CDN unless the `swagger-ui` feature is on | 1.7 MB |
 | `logs.Feature(logr.Logger)`: a `logr.Logger` provided per handler, named after its type, with `verbosity` | `logs::Feature` installs a filter that opens a `tracing` span per handled callback; `logs::Logger` is a dependency whose events have the handler's type name as target; `Verbosity` maps to `INFO`/`DEBUG`/`TRACE`, per binding with `#[meta(logs::Verbosity(n))]`. Failures are logged whatever the verbosity; no `WithName`/`WithValues` (use spans) | `tracing` has a global subscriber, so there is no root logger to pass; spans are its contextual loggers |
-| The most specific binding answers first: exact type, interface, `any` | registration order (task M13 ports Go's) | not on purpose: a catch-all registered early hides specific handlers |
-| Instances (`Handlers(..)`) come before types (`Specs(..)`), and on a root context what `setup` registered comes before stored values and added handlers | registration order; a context's values and handlers come before everything registered (task M14 ports Go's) | not on purpose |
+| The most specific binding answers first: exact type, interface, `any` | the same, but two traits are equals, even when one extends the other; Go puts the sub-interface first | declared upcasts aren't transitive, so the port doesn't know one trait extends another |
+| A handler type answers for an interface through its constructor, after a provider of the interface itself | an `implements(dyn T)` binding is keyed `dyn T`, so it is an equal of a provider of `dyn T`: registration order decides | the binding exists so the type can answer for the trait |
+| Instances (`Handlers(..)`) come before types (`Specs(..)`), and on a root context what `setup` registered comes before stored values and added handlers | the types come together where the first matching one was registered, and instances keep their place around them; a context's values and handlers come before everything registered (task M14 ports Go's) | not on purpose |
 | A handler that returns a nil answer has handled the request | `None` means not handled, so the next handler is tried | an `Option` says which is meant; return a type of your own for "no answer" |
 | Dependencies and effects that fail without waiting return at once, and leave those already started running | those already started finish first, then the first failure in order is returned | nothing is left running, or cancelled halfway |
 | `next.Abort()` ends in a `RejectedError` | `next.abort()` means not handled | |
@@ -1942,8 +1973,8 @@ ctx.shutdown().await?;
 | `tests/handles.rs` (22) | commands, requests, `HandleResult`/`Option`/`Result`, greedy, `&dyn Any`, DI (required/optional/many/strict/keyed), custom resolver with metadata, composer injection, raw handlers; the rest of Go's handles test: several methods with a failing one, everything by type or from the callback, dependencies from the call (slice, optional, strict and optional strict), any response type, instance and inferred answers, an optional request without a handler (Go's Execute/BestEffort), functions, async handlers and dependencies |
 | `tests/constraints.rs` (17) | port of Go's constraint test (No Constraints Resolve/ResolveAll/Context, Named Resolve/ResolveAll/Inject, Metadata Resolve/ResolveAll/Inject, Qualifier); metadata must match every pair, qualifiers by type, constraints not reaching nested calls, stored and `with` values ignoring constrained calls, layered constraints combining; custom, required and implied constraints on commands; callback and binding constraint accessors |
 | `tests/provides_for.rs` (9) | port of Go's `provides.For` test (Default, Constructor, Method, Interface, Hierarchy); direct requests get the default; `for_type` on the immediate parent only and `for_graph` on any ancestor; `for_type` naming a trait the parent implements |
-| `tests/variance.rs` (22) | declared assignability: a `&dyn Trait` handler receiving two declared message types, undeclared types and setups not matching, several traits per type, `command_all` across concrete and trait handlers in registration order, a custom contravariant policy, layers and context handlers; covariant providers (`resolve`, `resolve_all`, a `single` shared with the exact key, `#[creates]`); `implements` on handlers; implied resolution of stored, layered and root values, injection, captive checks, registered instances, inference still explicit; discovery of derived upcasts; ports of Go's Contravariant, Contravariant Explicit, Covariant, ResolveAll Covariant and Build Covariant cases |
-| `tests/provides.rs` (19) | providers, constructors, `#[init]`, lifestyles, fallible constructors, `implements(dyn Trait)`, named, cycle detection (also between the dependencies of one method); the rest of Go's provides test: implied and layered values, keys in constructors and methods, a provider that skips and fails, constructor values from the call, strict lists, no constructor, functions, open singles and scoped by type and name, async constructors, inits and arguments |
+| `tests/variance.rs` (29) | declared assignability: a `&dyn Trait` handler receiving two declared message types, undeclared types and setups not matching, several traits per type; the most specific binding first (M13): concrete, trait and `any` handlers in both registration orders, greedy and not, equals in registration order, a concrete handler declining to the trait or `any` one, the three as methods of one type, instance, added and layered handler, a type inferred once where its first binding stands, groups and filters still applying, providers of `Sq`, `dyn Shape` and an open one; a custom contravariant policy, layers and context handlers; covariant providers (`resolve`, `resolve_all`, a `single` shared with the exact key, `#[creates]`); `implements` on handlers; implied resolution of stored, layered and root values, injection, captive checks, registered instances, inference still explicit; discovery of derived upcasts; ports of Go's Contravariant, Contravariant Explicit, Covariant, ResolveAll Covariant and Build Covariant cases |
+| `tests/provides.rs` (21) | providers, an exact provider before an open one (also for injection), constructors, `#[init]`, lifestyles, fallible constructors, `implements(dyn Trait)`, named, cycle detection (also between the dependencies of one method); the rest of Go's provides test: implied and layered values, keys in constructors and methods, a provider that skips and fails, constructor values from the call, strict lists, no constructor, functions, open singles and scoped by type and name, async constructors, inits and arguments |
 | `tests/handle_context.rs` (7) | `&HandleContext` parameters: `greedy()` under `command`, `command_all` and `broadcast`; callback, key and policy; a provider reading the requested key (typed and string keys); an open provider reading its binding; a constructor; a free function |
 | `tests/callbacks.rs` (18) | port of Go's callback test (`#Result` single and multiple, async results, `#ReceiveResult`): typed results, `receive` with `many`, `Unit` and `Stop`; `Callback::builder` (input, erased input, named, many, groups, attachment); not handled without an error; a hand-written handler responding; a greedy call through layers, contexts, raw, inferred and instance handlers keeping the order of results |
 | `tests/metadata.rs` (5) | binding metadata: `#[meta]` on a method and on the handler (every binding, constructor included), the method's first, a filter and a handler method reading it |
@@ -1958,7 +1989,7 @@ ctx.shutdown().await?;
 | `tests/graph.rs` (21) | port of Go's graph test (PreOrder, PostOrder, LevelOrder, ReverseLevelOrder; TraverseSelf, Root, Children, Siblings, ChildrenAndSelf, SiblingAndSelf, Ancestors, AncestorsAndSelf, Descendants, DescendantsReverse, DescendantsAndSelf, DescendantsAndSelfReverse, AncestorSiblingAndSelf) in exact order; a parentless node, `Break` ending every kind of walk, cycles detected by every walk, and `Context` as a traversing tree |
 | `tests/open.rs` (8) | open providers: keys, combining, per-key `single`/`scoped`, many trait objects, type check, recursion, real cycles |
 | `tests/policies.rs` (7) | `Maps` (types and formats), `Creates`, custom contravariant/covariant policies, isolation, variance misuse |
-| `tests/maps.rs` (19) | port of Go's maps test: `It` (Out, Into in place, IntoPtr as a returned value replacing the target, Open with an `Instance` result, ToMap, FromMap, Format with `to`/`from` and `map_into` under a `Format` constraint, All, Invalid as invalid formats), `Format` (StartsWith, EndsWith, Pattern with the `regex` feature); direction, formats vs plain maps, params, `*` on bindings and calls, parsing, `map_into` with nothing to map, `Format::to` panicking |
+| `tests/maps.rs` (20) | the most specific mapper first (exact, one `Any` part, two); port of Go's maps test: `It` (Out, Into in place, IntoPtr as a returned value replacing the target, Open with an `Instance` result, ToMap, FromMap, Format with `to`/`from` and `map_into` under a `Format` constraint, All, Invalid as invalid formats), `Format` (StartsWith, EndsWith, Pattern with the `regex` feature); direction, formats vs plain maps, params, `*` on bindings and calls, parsing, `map_into` with nothing to map, `Format::to` panicking |
 | `tests/request_all.rs` (6) | `request_all`: every response in order (several per handler, commands adding nothing), nothing handling, only commands (empty), a wrong response type, a failure (Go's `ExecuteAll` error case); `PolicyCall::request_all` for a custom policy and `Maps`, wrong variance |
 | `tests/creates.rs` (9) | port of Go's creates test (Invariant, Key, InferKey, MultipleKeys, MultipleKeyCallbacks); a keyed binding answering only its key, repeated keys on `#[provides]`, `Scheduler`'s api types (Go's `Scheduler.New`), a type that creates itself (Go's Infer and Returns Promise) |
 | `tests/effects.rs` (44) | ports of Go's cascade test (reservations, also through `send` and `post`) and effect test (single, multiple, errors); effects that don't wait run in order and a failure stops the next, started effects finish after a failure, a failed message stops its cascade; groups (concurrent, first failure after all finish), `ensure` mixing types; `Detached` (runs after the call, what it sees of it, `on_error`, services, no spawner); `Async` (finishes before the call, on another thread, fails it, a panic, dropped by its spawner, no spawner, stays in the batch, awaiting its own batch, dependency cycles); publish (with no handler, a failing one, next to commands, through another composer), custom effects, skipping, failures, provider cascades, `Cascade::with_handler`, `Cascade::with_constraint` (commands, greedy, events, no match, several, with `with_handler`, not in nested calls), a publish going on after an unhandled cascade |
@@ -1983,7 +2014,7 @@ ctx.shutdown().await?;
 | `tests/schema.rs` (2) | `openapi` feature: the `MessageSchema` metadata of `#[handles]` bindings (responses inside `Result`, `Option` and `Effects`, lists, commands, types without a schema), on methods and free functions |
 | `tests/discover.rs` (1) | link-time discovery |
 | `tests/setup.rs` (29) | port of Go's setup test (Specs, ExcludeSpecs, Installs once, Installs and Overrides Dependencies, Errors, Startup and Shutdown Timeout); breadth-first order, duplicates, closures, sets, direct registrations before features; after-install hooks; observed bindings; bootstraps: concurrent startup, reverse shutdown, partial failures, dependencies, ending the root with and without a spawner |
-| `tests/inference.rs` (13) | the binding index (registration order with exact, `any` and raw handlers mixed, greedy and not; groups, `named`, `maps` pairs with an `Any` part); inference (a transient built once for two matching methods, every instance of a type with two providers or an instance plus the type, a scoped handler, an unconstructible handler, free functions, `implements` with `resolve_all`); ports of Go's inference tests (`Command` Single/All, `Infer` Invariant/Open/Disable, `ResolveAll` Invariant/Covariant) and `without_inference` |
+| `tests/inference.rs` (13) | the binding index (types sorted by specificity where the first was registered, a type's methods together, exact, `any` and raw handlers mixed, greedy and not; groups, `named`, `maps` pairs with an `Any` part); inference (a transient built once for two matching methods, every instance of a type with two providers or an instance plus the type, a scoped handler, an unconstructible handler, free functions, `implements` with `resolve_all`); ports of Go's inference tests (`Command` Single/All, `Infer` Invariant/Open/Disable, `ResolveAll` Invariant/Covariant) and `without_inference` |
 | `miruken-http/tests/feature.rs` (3) | the feature installs json (its own, a given `json::Feature`, or one the application installs), the status mapper and the router |
 | `miruken-http/tests/server.rs` (18) | `/process` (response, `{}` for commands, `charset`, sub-paths, one handler), `/publish` (every handler, none), missing (400) and other (415) content types, 405; errors: unhandled (404), unknown type id (400), validation (422 with the outcome surrogate), malformed json, missing payload and a wrongly typed field (400), handler failure and panic (500), an application's own status mapper |
 | `miruken-http/tests/client.rs` (11) | against local axum servers: requests, commands, publish to `/publish`, custom paths, validation errors, remote errors, 415 as not handled, non-json failures as `HttpError`, timeouts, unreachable servers, other schemes, a batch sent as one `ConcurrentBatch` |
@@ -2087,7 +2118,7 @@ detail in the source before relying on it for something subtle.
 
 | To… | Look in |
 |---|---|
-| change how a callback reaches handlers | `composer.rs` (`Composer::handle`), `setup.rs` (`Registry::handle`, `candidates`, `dispatch_type`, `infer`), `binding.rs` (`HandlerDescriptor::dispatch_bindings`, `provides_guard`, `invoke`) |
+| change how a callback reaches handlers | `composer.rs` (`Composer::handle`), `setup.rs` (`Registry::handle`, `candidates`, `next_step`, `type_step`, `infer`), `binding.rs` (`HandlerDescriptor::dispatch_bindings`, `provides_guard`, `invoke`) |
 | add a dependency (parameter) type | `dependency.rs` (`Dependency`, `DepSpec`, `Lazy` as a model) |
 | add a lifestyle or change caching | `lifestyle.rs` (`LifestyleProvider`, `Create`) for a custom one; `binding.rs` (`Lifestyle`, invoke), `context.rs` (`Scope::cell`), `rt.rs` (`InstanceCell`), `waits.rs` (`WaitGraph`) |
 | change captive checks | `Composer::captive_holder`, `captive_in`, `handle_ancestors_checked` (`composer.rs`), `invoke` (`binding.rs`), `layer::walk` |
@@ -2126,13 +2157,16 @@ detail in the source before relying on it for something subtle.
      and added handlers come instead from the contexts on that axis, one context at a time
      (`Scope::provide_own`, `Scope::own_handlers`), in the axis's order;
    - then calls the registry.
-2. **`Registry::handle`** (`setup.rs`) visits the registered entries **in registration order**: instances
-   (`Setup::instance`/`shared`), types (`Setup::handler`) and raw `Handler`s (`Setup::raw`). It stops at the
+2. **`Registry::handle`** (`setup.rs`) visits the registered entries: instances (`Setup::instance`/`shared`)
+   and raw `Handler`s (`Setup::raw`) in registration order, and the bindings of the types (`Setup::handler`)
+   together, most specific first, where the first matching type was registered (Go's inference handler,
+   `policy.go`'s `Less`). It stops at the
    first handled result unless `greedy`, and always stops at a stopping result (Go's `result.stop ||
    (result.handled && !greedy)`, stop checked first): a failure, or a handler returning
    `HANDLED_AND_STOP`/`NOT_HANDLED_AND_STOP`. `layer::walk`, `Composer::handle_context`, `infer`,
-   `dispatch_type`, `dispatch_bindings` and the batcher and context-handler loops use the same rule, through one
-   macro, `offer_each!` (`callback.rs`).
+   `dispatch_bindings` and the batcher and context-handler loops use the same rule, through one
+   macro, `offer_each!` (`callback.rs`). `Registry::next_step` turns the candidates into the steps the loop
+   offers the callback to (`Step`: a raw handler, an instance's bindings, a constructor, an inference).
    - **Greedy calls fork the callback.** `offer_each!` gives each place it offers a greedy callback to a
      `Callback::fork`: the same callback without results, sharing the one-shot `map_into` target. The forks run through
      `rt::overlap` and are merged in dispatch order, so results keep it however the handlers finish. Forks nest: a
@@ -2140,14 +2174,18 @@ detail in the source before relying on it for something subtle.
    - A call that isn't greedy, or a loop with a single thing to offer the callback to, passes the caller's callback on
      and allocates nothing for this.
    - **The index.** `Setup::build` indexes every binding by policy and key (`PolicyIndex`): `exact` maps a
-     key to its `(entry, binding)` slots, and `wild` lists the bindings whose key holds `Key::Any` (`any`,
-     open providers, `maps` pairs with an `Any` part). `Registry::candidates` merges the callback key's
-     exact slots, the exact slots of the keys related to it by a declared upcast (`Upcasts::related`),
-     the policy's wild ones and every raw handler, sorted by position, so the order is the same as walking
-     everything. Slots are grouped by entry and passed to `dispatch_bindings`.
-   - **Inference** (Go's `infer.go`, `Registry::dispatch_type`). For a type entry, a matching
-     `Constructor` binding runs directly (`Source::Construct`). The first other matching binding triggers
-     `Registry::infer`, once per entry and dispatch (Go's `inferenceGuard`); the rest are skipped. For
+     key to its `(entry, binding)` positions, and `wild` lists the bindings whose key holds `Key::Any` (`any`,
+     open providers, `maps` pairs with an `Any` part) with their `Rank`. `Registry::candidates` merges the
+     callback key's exact positions (`Rank::Exact`), those of the keys related to it by a declared upcast
+     (`Upcasts::related`, `Rank::Upcast`), the policy's wild ones (`Rank::Wild(n)`, `n` the `Any` parts) and
+     every raw handler into `Slot`s. They sort by `(place, rank, entry, binding)`: `place` is the entry's own
+     position, except that every type slot takes that of the first matching type. So instances and raw handlers
+     keep registration order, and the types come together, most specific first. A single candidate isn't
+     sorted. Consecutive slots of an instance go to `dispatch_bindings` together.
+   - **Inference** (Go's `infer.go`, `Registry::type_step`). Each slot of a type is a step of its own. A
+     matching `Constructor` binding runs directly (`Source::Construct`). The first other matching binding
+     triggers `Registry::infer`, with all of the type's non-constructor candidates in rank order, once per
+     entry and dispatch (Go's `inferenceGuard`): `next_step` skips the type's later slots. For
      `Provides` it first applies `provides_guard` (open providers, reentry) and refuses the handler's own
      key. `infer` sends `Callback::provides(T).many().explicit()` through the composer, under the frame the
      binding would push for a `Provides` callback, so cycles through the handler's construction are still
@@ -2156,13 +2194,14 @@ detail in the source before relying on it for something subtle.
      (`Source::Instance`), stopping at the first handled one unless greedy. A failed resolution fails the
      callback; none means not handled. `without_inference` leaves type entries' non-constructor bindings
      out of the index.
-3. **`HandlerDescriptor::dispatch_bindings`** (`binding.rs`) tries the given bindings (all of them for
-   `dispatch`) **in declaration order**.
+3. **`HandlerDescriptor::dispatch_bindings`** (`binding.rs`) tries the given bindings in the order given.
+   `dispatch` (handlers added to a context or in a layer) gives those whose policy and key fit, sorted by
+   `Binding::rank`, then declaration order.
    - `Binding::matches` checks the same policy and `key.accepts(cb.key())` (or, for a method binding, a
      declared `Upcast` relating the keys by the policy's variance: `Upcasts::variant`), then the constraints
      (`constraint::check`, Go's `constraintFilter`) against a `HandleContext` over the caller's composer, so
      an implied constraint such as `For<P>` sees the frame of the binding that asked for the dependency.
-     `Registry::dispatch_type` uses the same check.
+     `Registry::type_step` uses the same check.
    - Each match is invoked. A **soft** error (`NotHandled`, `Unresolved`) means "this binding doesn't
      apply" and is swallowed; any other error fails the callback.
    - A covariant match through an upcast has its values cast to the requested trait object
@@ -4465,7 +4504,35 @@ reader).
   ported from Go, and are part of M18.
 - **Verification:** documentation only; no code changed. The five CI commands pass.
 
+### 88. M13: the most specific binding answers first
+
+- **Request.** TASKS.md M13: among the registered handlers, the binding closest to the callback's key comes first, as in
+  Go: the exact type, then traits, then `any`. Registration order only decides between equals.
+- **Ranks.** `Binding::rank` and `Rank` (`binding.rs`): `Exact`, `Upcast` (a declared upcast), `Wild(n)` for a key with
+  `n` `Any` parts (`Key::wildcards`), so a `maps` pair with one `Any` part comes before one with two, and two pairs with
+  one each (`(Made, *)` and `(*, String)`) are equals, as Go's partial order leaves them.
+- **The registry.** Candidates are `Slot`s sorted by `(place, rank, entry, binding)`. `Registry::handle` no longer nests a
+  loop per type entry: `next_step` yields one `Step` at a time, so a type whose exact and `any` methods are split by
+  another type's trait method is still inferred once, where its first binding stands, and offered the callback on all
+  its matching methods in rank order. `dispatch_type` is gone; `type_step` decides for one slot.
+- **Instances.** Go doesn't sort `Handlers(..)` between them, so instances and raw handlers keep their place, and each
+  offers the callback to its own methods most specific first (`HandlerDescriptor::dispatch` sorts by rank for handlers
+  added to a context or a layer). Where the types go relative to instances is M14's: here they come together where the
+  first matching type was registered, since Go's inference handler is one handler. A single candidate isn't sorted, and
+  no allocation was added for one: the per-entry index vector is gone, and the inference guard allocates only for a type
+  with more than one candidate.
+- **Equals.** Declared upcasts aren't transitive, so two traits are equals; Go puts a sub-interface first. An
+  `implements(dyn T)` binding is keyed `dyn T` and counts as exact, where Go's constructor matches by assignability. Both
+  are in Differences.
+- **Tests changed.** Three asserted the old order: `command_all_reaches_concrete_and_trait_handlers_in_registration_order`
+  (now `.._most_specific_first`), the index tests of `inference.rs`, and `handles_everything_and_broadcasts`, where
+  `CounterHandler`'s `Foo` now answers before `EverythingHandler`'s `any`.
+- **HTTP.** An application's `#[maps(to = "http:status-code")]` on `&Error` is an equal of the built-in one, so
+  registration order still lets it override; `applications_map_their_own_status_codes` passes unchanged.
+- **Verification.** The M13 rows of the "Found by M12" table, each in both registration orders, in `variance.rs`,
+  `provides.rs`, `maps.rs` and `inference.rs`; the five CI commands pass.
+
 ### Possible next steps
 
-Tasks M13 to M18 in [TASKS.md](TASKS.md) close what M12 found. Do M13 and M14 before optimizing: they change the order in
-which dispatch tries handlers. The rest needs a decision from the project owner first (its "Decisions needed" section).
+Tasks M14 to M18 in [TASKS.md](TASKS.md) close what M12 found. Do M14 before optimizing: it changes the order in which
+dispatch tries handlers and contexts. The rest needs a decision from the project owner first (its "Decisions needed" section).

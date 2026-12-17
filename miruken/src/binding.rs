@@ -48,6 +48,28 @@ pub enum Lifestyle {
     Custom,
 }
 
+/// How closely a binding's key fits a callback's: the lower, the sooner the binding is
+/// offered the callback (Go's `Policy.Less`). Equals keep their registration order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Rank {
+    /// The same key.
+    Exact,
+    /// Related by a declared [`Upcast`](crate::Upcast).
+    Upcast,
+    /// The binding's key has this many [`Key::Any`] parts.
+    Wild(u8),
+}
+
+impl Rank {
+    /// The rank of a binding whose `key` [accepts](Key::accepts) the callback's.
+    pub(crate) fn accepting(key: &Key) -> Self {
+        match key.wildcards() {
+            0 => Rank::Exact,
+            parts => Rank::Wild(parts),
+        }
+    }
+}
+
 type Invoker =
     Box<dyn for<'a> Fn(Invocation<'a>) -> BoxFuture<'a, Result<Outcome, Error>> + Send + Sync>;
 
@@ -309,9 +331,22 @@ impl Binding {
             .clone()
     }
 
-    /// Whether the binding can answer `cb`: same policy, an accepting key (or, for a
-    /// method, one related by a declared [`Upcast`](crate::Upcast)) and satisfied constraints
-    /// (checked against a [`HandleContext`] over `composer`).
+    /// How closely the binding fits `cb`, or `None` if its policy or key doesn't: the key
+    /// must accept the callback's or, for a method, be related to it by a declared
+    /// [`Upcast`](crate::Upcast).
+    fn rank(&self, cb: &Callback<'_>, composer: &Composer) -> Option<Rank> {
+        if self.policy != cb.policy() {
+            None
+        } else if self.key.accepts(cb.key()) {
+            Some(Rank::accepting(&self.key))
+        } else {
+            self.is_variant(cb, composer).then_some(Rank::Upcast)
+        }
+    }
+
+    /// Whether the binding can answer `cb`: its policy and key fit ([`rank`](Self::rank))
+    /// and the constraints are satisfied (checked against a [`HandleContext`] over
+    /// `composer`).
     pub(crate) fn matches(
         &self,
         cb: &Callback<'_>,
@@ -319,10 +354,7 @@ impl Binding {
         handler: &'static str,
         greedy: bool,
     ) -> bool {
-        if self.policy != cb.policy() {
-            return false;
-        }
-        if !self.key.accepts(cb.key()) && !self.is_variant(cb, composer) {
+        if self.rank(cb, composer).is_none() {
             return false;
         }
         if self.constraints.is_empty() && cb.constraints().is_empty() && cb.groups().is_empty() {
@@ -548,6 +580,7 @@ impl HandlerDescriptor {
         }
     }
 
+    /// Offers `cb` to the bindings that fit it, the most specific first.
     pub(crate) async fn dispatch(
         &self,
         source: &Source,
@@ -556,8 +589,15 @@ impl HandlerDescriptor {
         composer: &Composer,
         globals: &[FilterSpec],
     ) -> HandleResult {
+        let mut ranked: Vec<(Rank, usize)> = self
+            .bindings
+            .iter()
+            .enumerate()
+            .filter_map(|(index, binding)| Some((binding.rank(cb, composer)?, index)))
+            .collect();
+        ranked.sort_unstable();
         self.dispatch_bindings(
-            0..self.bindings.len(),
+            ranked.into_iter().map(|(_, index)| index),
             source,
             cb,
             greedy,
@@ -567,7 +607,7 @@ impl HandlerDescriptor {
         .await
     }
 
-    /// Offers `cb` to the bindings at `indices` (ascending), each checked with
+    /// Offers `cb` to the bindings at `indices`, in that order, each checked with
     /// [`Binding::matches`], stopping after a stopping result (a failure, or an
     /// [`Outcome::Stop`]) or, unless greedy, the first handled result.
     pub(crate) async fn dispatch_bindings(

@@ -91,8 +91,11 @@ impl ExactLast {
     }
 }
 
+/// The types come together, where the first matching one was registered, most specific
+/// binding first; a type's methods go together, where its first binding stands. Instances
+/// and raw handlers keep their place.
 #[test]
-fn index_keeps_registration_order() {
+fn index_orders_types_by_specificity() {
     block_on(async {
         let ctx = Setup::new()
             .handler::<ExactFirst>()
@@ -104,12 +107,12 @@ fn index_keeps_registration_order() {
         ctx.command_all(&trace).await.unwrap();
         assert_eq!(
             trace.take(),
-            ["exact-first", "any", "exact-after-any", "raw", "exact-last"]
+            ["exact-first", "exact-after-any", "any", "raw", "exact-last"]
         );
         ctx.command(&trace).await.unwrap();
         assert_eq!(trace.take(), ["exact-first"]);
 
-        // `any` bindings and raw handlers keep their place when they come first.
+        // A raw handler keeps its place when it comes first.
         let ctx = Setup::new()
             .raw(RawTrace)
             .handler::<AnyThenExact>()
@@ -118,14 +121,14 @@ fn index_keeps_registration_order() {
         ctx.command_all(&trace).await.unwrap();
         assert_eq!(
             trace.take(),
-            ["raw", "any", "exact-after-any", "exact-first"]
+            ["raw", "exact-after-any", "any", "exact-first"]
         );
         let ctx = Setup::new()
             .handler::<AnyThenExact>()
             .handler::<ExactFirst>()
             .build();
         ctx.command(&trace).await.unwrap();
-        assert_eq!(trace.take(), ["any"]);
+        assert_eq!(trace.take(), ["exact-after-any"]);
     })
 }
 
@@ -197,7 +200,7 @@ fn index_honors_groups_names_and_any_pairs() {
             .unwrap()
             .is_none());
 
-        // `maps` keys with an `Any` part match any source, in binding order.
+        // `maps` keys with an `Any` part match any source, after an exact one.
         assert_eq!(
             ctx.map_to::<String>(&Bar::default(), "debug")
                 .await
@@ -208,7 +211,7 @@ fn index_honors_groups_names_and_any_pairs() {
             ctx.map_to::<String>(&Foo::default(), "debug")
                 .await
                 .unwrap(),
-            "anything"
+            "foo 0"
         );
     })
 }

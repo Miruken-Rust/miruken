@@ -20,7 +20,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | `NotHandledError`, `RejectedError`, `CanceledError` | `Error::NotHandled`, `Error::Unresolved`, `Error::ContextEnded`, .. (one `Error` enum) | ✅ | errors are values of one enum, not separate types | [`error.rs`](miruken/src/error.rs#L8) |
 | `HandleResult` (`Handled`, `NotHandled`, `Stop`, `And`/`Or`/`Then`/`Otherwise` combinators) | `HandleResult` (`HANDLED`, `HANDLED_AND_STOP`, `NOT_HANDLED`, `NOT_HANDLED_AND_STOP`, `or`/`and`/`then`/`otherwise`..), `Outcome::Stop`, `Error::Multiple` | ✅ | Constants instead of package variables, closures for `HandleResultBlock`. Every dispatch loop stops on `is_stop() \|\| (is_handled() && !greedy)`. | [`error.rs`](miruken/src/error.rs#L308)<br>[`callback.rs`](miruken/src/callback.rs#L11) |
 | `Policy`, `PolicyDispatch`, `DispatchPolicy` | `Policy` trait, `#[policy(..)]`, `PolicyRef` | ✅ | | [`policy.rs`](miruken/src/policy.rs#L53)<br>[`macros`](miruken-macros/src/lib.rs#L616) |
-| `CovariantPolicy`, `ContravariantPolicy`, `BivariantPolicy` (`MatchesKey` by assignability) | `Variance::{Covariant, Contravariant, Bivariant}`; assignability through declared `Upcast`s (`#[derive(Implements)]`, `Setup::implements`, `Setup::assignable(upcast!(..))`) | ⚠️ | Rust can't test assignability at runtime, so each concrete type → trait object is declared once per `Setup`. `&dyn Trait` handlers receive declared messages; providers of declared types answer the trait. Not transitive; bivariant `maps` pairs match exactly. Go tries the most specific binding first (exact, interface, `any`); the port goes by registration order: M13. | [`upcast.rs`](miruken/src/upcast.rs)<br>[`binding.rs`](miruken/src/binding.rs) |
+| `CovariantPolicy`, `ContravariantPolicy`, `BivariantPolicy` (`MatchesKey` by assignability) | `Variance::{Covariant, Contravariant, Bivariant}`; assignability through declared `Upcast`s (`#[derive(Implements)]`, `Setup::implements`, `Setup::assignable(upcast!(..))`) | ✅ | Rust can't test assignability at runtime, so each concrete type → trait object is declared once per `Setup`. `&dyn Trait` handlers receive declared messages; providers of declared types answer the trait. Not transitive; bivariant `maps` pairs match exactly. The most specific binding comes first (exact, trait, `any`), as in Go; two traits are equals. | [`upcast.rs`](miruken/src/upcast.rs)<br>[`binding.rs`](miruken/src/binding.rs) |
 | `Callback`, `CallbackBase`, `CallbackBuilder`, results (`ReceiveResult`, `SetResult`, `AcceptResult`) | `Callback::builder(policy, key)` → `CallbackBuilder` (`input`, `many`, `named`, `group`, `attach`), `result::<T>()`, `results_of::<T>()`, `result_count()`, `respond`, `receive`; `Composer::handle(&mut cb, greedy)` | ✅ | One `Callback` type keyed by policy: custom policies stand in for custom callback types. Results are finished values, since async handlers are awaited during dispatch. | [`callback.rs`](miruken/src/callback.rs#L76)<br>[`callback.rs`](miruken/src/callback.rs#L492)<br>[`composer.rs`](miruken/src/composer.rs#L205) |
 | `CallbackGuard` (reentry) | the composer's frame stack (cycle detection, `Error::Cycle`) | ✅ | Cycles across tasks, between cached instances waiting for each other, are found too. | [`composer.rs`](miruken/src/composer.rs#L116) |
 | `Trampoline` | none | ➖ | internal Go plumbing | — |
@@ -42,7 +42,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | `provides.Explicit` | `Callback::explicit` (internal) | ✅ | Only inference uses it, as in Go; stored and layered values still answer for their declared traits. | [`callback.rs`](miruken/src/callback.rs#L87) |
 | Implied resolution (an instance answering for its own type and its interfaces) | registered instances through `implements`; stored (`Context::store`) and layered (`with`, `Setup::with`) values through declared upcasts | ✅ | Interfaces are declared (see variance). | [`context.rs`](miruken/src/context.rs)<br>[`layer.rs`](miruken/src/layer.rs) |
 | `creates.It`, `creates.New/Key/All`, several `creates.It` keys on one method | `#[creates]`, `#[creates(key = "a", key = "b")]` (one binding per key; the method reads the key from a `&HandleContext`), `composer.create::<T>()`, `composer.create_key::<T>("id")`, `policy::<Creates>().resolve_all` | ✅ | A method returning `Instance` answers with any type (Go's `any`). | [`policy.rs`](miruken/src/policy.rs#L91)<br>[`composer.rs`](miruken/src/composer.rs#L885) |
-| `maps.It`, `maps.Out[T]` | `#[maps]`, `composer.map::<R>(&v)` | ⚠️ | A mapper of `any` registered first hides a specific one: M13. | [`policy.rs`](miruken/src/policy.rs#L82)<br>[`composer.rs`](miruken/src/composer.rs#L759) |
+| `maps.It`, `maps.Out[T]` | `#[maps]`, `composer.map::<R>(&v)` | ✅ | A mapper of the source type comes before one of `any`. | [`policy.rs`](miruken/src/policy.rs#L82)<br>[`composer.rs`](miruken/src/composer.rs#L759) |
 | `maps.To(format, params)`, `maps.From(format)`, `maps.Format` (`Direction`, `FlipDirection`, rules Equals/StartsWith/EndsWith/Pattern/All) | `maps::Format` (a required `Constraint`), `#[maps(to = "..")]`/`#[maps(from = "..")]`, `composer.map_to::<R>(&v, "fmt")`/`map_from`, `Format::to("fmt").param(k, v)`, `Format::requested(ctx)` | ✅ | Pattern formats need the `regex` feature. Go records the binding's format on the callback (`Matched`) when a call uses a rule; the callback is read-only here. | [`maps.rs`](miruken/src/maps.rs#L98)<br>[`composer.rs`](miruken/src/composer.rs#L771) |
 | `maps.Into[T]` (map into an existing target) | `composer.map_into(&src, &mut target)`; a `#[maps]` method with a `&mut T` parameter fills it in place, otherwise a returned value replaces it | ✅ | The callback carries the target once: only the first binding that takes it can fill it. | [`composer.rs`](miruken/src/composer.rs#L836) |
 | `maps.All[T]` | `composer.map_all::<R, S>(&sources)` | ✅ | Results keep the order of the elements. Async mappings overlap; Go overlaps them too, but then panics. | [`composer.rs`](miruken/src/composer.rs#L859) |
@@ -143,7 +143,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 
 | Go | Rust | Status | Notes | Source |
 |---|---|---|---|---|
-| `inferenceHandler`: resolve the handler type (greedy, explicit) and dispatch to each instance | `Registry::infer`, bindings indexed by policy and key | ⚠️ | The order of the bindings differs: M13. | [`setup.rs`](miruken/src/setup.rs#L468)<br>[`setup.rs`](miruken/src/setup.rs#L553) |
+| `inferenceHandler`: resolve the handler type (greedy, explicit) and dispatch to each instance | `Registry::infer`, bindings indexed by policy and key, sorted by specificity | ✅ | Where the types go relative to instances differs: M14. | [`setup.rs`](miruken/src/setup.rs#L468)<br>[`setup.rs`](miruken/src/setup.rs#L553) |
 | Once per handler type per dispatch (`inferenceGuard`) | first matching binding infers; the rest are skipped | ✅ | | [`setup.rs`](miruken/src/setup.rs#L477) |
 | Constructors linked directly | `Source::Construct` | ✅ | | [`binding.rs`](miruken/src/binding.rs#L336) |
 
@@ -285,9 +285,9 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 
 ## Summary
 
-Task M12 checked the rows by running both libraries and exchanging messages between them over http. Nine are ⚠️: the
-order in which bindings and contexts are tried (M13, M14), json written by Go (M15, M16) and `MakeCaller` (M17). M18
-checks them again.
+Task M12 checked the rows by running both libraries and exchanging messages between them over http. M13 put the most
+specific binding first. Six are ⚠️: the order in which contexts are tried (M14), json written by Go (M15, M16) and
+`MakeCaller` (M17). M18 checks them again.
 
 Every case of miruken-go's tests has a Rust test, or a comment in the nearest Rust test file saying why it can't apply;
 the README's Tests section lists those.

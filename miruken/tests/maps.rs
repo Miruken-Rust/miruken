@@ -497,3 +497,85 @@ fn invalid_formats() {
 fn format_to_panics_on_an_invalid_format() {
     let _ = Format::to("");
 }
+
+// --- the most specific mapper first (Go's `Policy.Less`) ---------------------------
+
+#[derive(Default)]
+struct AnyToString;
+
+#[handler]
+impl AnyToString {
+    #[maps]
+    fn any(_source: &dyn Any) -> String {
+        "any".into()
+    }
+}
+
+#[derive(Default)]
+struct EntityToString;
+
+#[handler]
+impl EntityToString {
+    #[maps]
+    fn entity(entity: &PlayerEntity) -> String {
+        format!("entity {}", entity.name)
+    }
+}
+
+/// Maps entities to anything, and anything to a `String`.
+#[derive(Default)]
+struct HalfOpen;
+
+#[handler]
+impl HalfOpen {
+    #[maps]
+    fn to_anything(entity: &PlayerEntity) -> Instance {
+        Instance::new(format!("half {}", entity.name))
+    }
+
+    #[maps]
+    fn any_to_any(_source: &dyn Any, _ctx: &HandleContext<'_>) -> Option<Instance> {
+        None
+    }
+}
+
+#[test]
+fn the_most_specific_mapper_comes_first() {
+    block_on(async {
+        for ctx in [
+            Setup::new()
+                .handler::<AnyToString>()
+                .handler::<EntityToString>()
+                .build(),
+            Setup::new()
+                .handler::<EntityToString>()
+                .handler::<AnyToString>()
+                .build(),
+        ] {
+            let s: String = ctx.map(&entity(1, "Tim")).await.unwrap();
+            assert_eq!(s, "entity Tim");
+            let s: String = ctx.map(&data(1, "Tim")).await.unwrap();
+            assert_eq!(s, "any");
+            let all: Vec<String> = ctx
+                .policy::<miruken::Maps>()
+                .request_all(&entity(1, "Tim"))
+                .await
+                .unwrap();
+            assert_eq!(all, ["entity Tim", "any"]);
+        }
+        // A pair with one `Any` part comes after an exact pair, before one with two.
+        let ctx = Setup::new()
+            .handler::<HalfOpen>()
+            .handler::<AnyToString>()
+            .handler::<EntityToString>()
+            .build();
+        let s: String = ctx.map(&entity(1, "Tim")).await.unwrap();
+        assert_eq!(s, "entity Tim");
+        let all: Vec<String> = ctx
+            .policy::<miruken::Maps>()
+            .request_all(&entity(1, "Tim"))
+            .await
+            .unwrap();
+        assert_eq!(all, ["entity Tim", "half Tim", "any"]);
+    })
+}
