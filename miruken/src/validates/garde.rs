@@ -21,30 +21,57 @@
 //! assert_eq!(outcome.fields(), ["name"]);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+//!
+//! A [`Translator`] chooses the language or the wording of the messages.
 
 use std::any::Any;
 use std::fmt;
 use std::marker::PhantomData;
 
+use ::garde::i18n::{with_i18n, I18n};
 use ::garde::Validate;
 
 use super::ungrouped;
 use crate::{Callback, Composer, Feature, HandleResult, Handler, Setup};
 
+/// Words the messages of garde's rules (Go's `UseTranslator`): any
+/// [`garde::i18n::I18n`] that can be shared between threads.
+///
+/// [`GardeAdapter::translated_by`] sets one for a type. The other types use the
+/// `Translator` that the validating [`Composer`] resolves, if any: one for the
+/// application with [`Setup::with_shared`], or for one call with
+/// [`Composer::with_shared`], as in `ctx.with_shared::<Translator>(Arc::new(German))`.
+///
+/// garde doesn't ask it about the errors of `custom` rules: they keep their own message.
+pub type Translator = dyn I18n + Send + Sync;
+
 /// Validates `T` with [`garde::Validate`] (using the default context) under the
 /// [`Validates`](super::Validates) policy. Each entry of garde's `Report` becomes an
 /// [`Outcome`](super::Outcome) error at its path (`name`, `inner.field`,
-/// `items[0].name`; the struct itself for an empty path) with the error's message.
+/// `items[0].name`; the struct itself for an empty path) with the error's message,
+/// worded by a [`Translator`] if there is one.
 ///
 /// It has no group, so a validation that asks for groups skips it.
 ///
 /// Install it with [`register`] (or [`Setup::raw`]).
 #[must_use]
-pub struct GardeAdapter<T>(PhantomData<fn() -> T>);
+pub struct GardeAdapter<T> {
+    translator: Option<Box<Translator>>,
+    validates: PhantomData<fn() -> T>,
+}
 
 impl<T> GardeAdapter<T> {
     pub fn new() -> Self {
-        GardeAdapter(PhantomData)
+        GardeAdapter {
+            translator: None,
+            validates: PhantomData,
+        }
+    }
+
+    /// Words the messages for `T` with `translator`, ahead of one the composer resolves.
+    pub fn translated_by(mut self, translator: impl I18n + Send + Sync + 'static) -> Self {
+        self.translator = Some(Box::new(translator));
+        self
     }
 }
 
@@ -69,13 +96,29 @@ where
         &self,
         cb: &mut Callback<'_>,
         _greedy: bool,
-        _composer: &Composer,
+        composer: &Composer,
     ) -> HandleResult {
         let Some((source, validation)) = ungrouped::<T>(cb) else {
             return HandleResult::NOT_HANDLED;
         };
+        // garde words its errors while it validates, so the translator comes first.
+        let shared;
+        let translator = match &self.translator {
+            Some(own) => Some(&**own),
+            None => {
+                shared = match composer.resolve::<Translator>().await {
+                    Ok(shared) => shared,
+                    Err(e) => return HandleResult::NOT_HANDLED.with_error(e),
+                };
+                shared.as_deref()
+            }
+        };
+        let validated = match translator {
+            Some(translator) => with_i18n(translator, || source.validate()),
+            None => source.validate(),
+        };
         // Like Go's adapters, a failure stops the remaining validators.
-        match source.validate() {
+        match validated {
             Ok(()) => HandleResult::HANDLED,
             Err(report) => {
                 let mut outcome = validation.outcome();

@@ -201,8 +201,8 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | `validates.It`, `Outcome`, groups, `Required` filter, output validation | `#[validates]`, `Validation`, `Outcome`, `group = ".."`, `filter()`, `filter_output()` | ✅ | | [`validates.rs`](miruken/src/validates.rs#L65)<br>[`validates.rs`](miruken/src/validates.rs#L132)<br>[`validates.rs`](miruken/src/validates.rs#L483) |
 | `SetValidationOutcome` on the source | `ValidationAware::set_validation_outcome`, for types declaring `#[implements(dyn ValidationAware)]` | ✅ | Takes `&self`, since sources are shared references: store the outcome behind a `Mutex`. | [`validates.rs`](miruken/src/validates.rs#L349) |
 | `OpenValidator` finding `ValidateMe` by reflection | the `ValidateMe` trait with `Setup::validate_me::<T>()`, or a `#[validates]` method on `&dyn ValidateMe` for every type declaring it | ✅ | Registered or declared per type, since traits can't be detected at runtime. | [`validates.rs`](miruken/src/validates.rs#L381)<br>[`setup.rs`](miruken/src/setup.rs#L121) |
-| `validates/go` (govalidator) | `validates::validator` (the `validator` crate) | ✅ | registered per type | [`validates/validator.rs`](miruken/src/validates/validator.rs#L47) |
-| `validates/play` (play-validator, `WithRules`, `Validate1..9`) | `validates::garde` (the `garde` crate) | ⚠️ | `UseTranslator` is missing (TASKS M11). | [`validates/garde.rs`](miruken/src/validates/garde.rs#L43) |
+| `validates/go` (govalidator) | `validates::validator` (the `validator` crate) | ✅ | registered per type | [`validates/validator.rs`](miruken/src/validates/validator.rs#L96) |
+| `validates/play` (play-validator, `WithRules`, `Validate1..9`) | `validates::garde` (the `garde` crate) | ✅ | `UseTranslator` is `translated_by(t)` for a type, or a shared `Translator` the composer resolves, for both adapters. | [`validates/garde.rs`](miruken/src/validates/garde.rs#L58)<br>[`validates/garde.rs`](miruken/src/validates/garde.rs#L46)<br>[`validates/validator.rs`](miruken/src/validates/validator.rs#L77) |
 
 ## 15. `api`: messaging, stash, scheduling, routing, polymorphism, content
 
@@ -284,7 +284,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 
 ## Summary
 
-The ⚠️ rows above are the known gaps. Tasks M11 and M12 in `TASKS.md` close them. Every case of miruken-go's tests has a Rust test, or a
+No row above is ⚠️ any more. Task M12 in `TASKS.md` checks them once more by running both libraries. Every case of miruken-go's tests has a Rust test, or a
 comment in the nearest Rust test file saying why it can't apply; the README's Tests section lists those.
 
 Not ported, because Rust can't express it or makes it moot (➖):

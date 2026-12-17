@@ -4,8 +4,11 @@
 //! than Go's message texts.
 #![cfg(feature = "validator")]
 
+use std::sync::Arc;
+
+use miruken::validates::validator::Translator;
 use miruken::validates::{self, Validation};
-use miruken::{block_on, handler, Error, Setup};
+use miruken::{block_on, handler, provides, Error, Setup};
 use validator::{Validate, ValidateEmail, ValidationError, ValidationErrors};
 
 #[derive(Debug, Validate)]
@@ -160,6 +163,144 @@ fn filter_rejects_invalid_commands() {
         };
         assert_eq!(outcome.to_string(), "address: (city: city is required)");
     })
+}
+
+// --- Translated messages (Go's `UseTranslator`) ---------------------------------------
+
+/// Knows `length` only, and names the language and the path it was asked about.
+struct Lengths(&'static str);
+
+impl Translator for Lengths {
+    fn translate(&self, field: &str, error: &ValidationError) -> Option<String> {
+        let min = error.params.get("min")?;
+        (error.code == "length").then(|| format!("{}: {field} < {min}", self.0))
+    }
+}
+
+/// Translates everything.
+struct Codes;
+
+impl Translator for Codes {
+    fn translate(&self, field: &str, error: &ValidationError) -> Option<String> {
+        Some(format!("<{field}|{}>", error.code))
+    }
+}
+
+#[test]
+fn translates_field_nested_and_list_errors() {
+    let ctx = Setup::new()
+        .install(validates::validator::register::<Order>().translated_by(Codes))
+        .build();
+    let outcome = block_on(ctx.validate(&order("", "", &[1, 0]))).unwrap();
+    assert_eq!(outcome.field_errors("name"), ["<name|length>"]);
+    // Ahead of the message written on the rule.
+    assert_eq!(
+        outcome.field_errors("address.city"),
+        ["<address.city|length>"]
+    );
+    assert_eq!(
+        outcome.field_errors("lines[1].quantity"),
+        ["<lines[1].quantity|range>"]
+    );
+}
+
+#[test]
+fn untranslated_rules_keep_their_message_or_code() {
+    #[derive(Debug, Validate)]
+    struct Range {
+        #[validate(range(min = 1, message = "too low"))]
+        low: u32,
+        #[validate(range(min = 1))]
+        high: u32,
+        #[validate(length(min = 2))]
+        name: String,
+    }
+    let ctx = Setup::new()
+        .install(validates::validator::register::<Range>().translated_by(Lengths("de")))
+        .build();
+    let range = Range {
+        low: 0,
+        high: 0,
+        name: "".into(),
+    };
+    let outcome = block_on(ctx.validate(&range)).unwrap();
+    assert_eq!(
+        outcome.to_string(),
+        "high: range; low: too low; name: de: name < 2"
+    );
+}
+
+#[test]
+fn translates_struct_level_errors() {
+    fn never(_: &Pair) -> Result<(), ValidationError> {
+        Err(ValidationError::new("never"))
+    }
+    #[derive(Debug, Validate)]
+    #[validate(schema(function = never))]
+    struct Pair {}
+    let ctx = Setup::new()
+        .install(validates::validator::register::<Pair>().translated_by(Codes))
+        .build();
+    let outcome = block_on(ctx.validate(&Pair {})).unwrap();
+    assert_eq!(outcome.field_errors(""), ["<|never>"]);
+}
+
+/// One for the application, replaced for the calls through a layer, the filter's included.
+#[test]
+fn resolves_a_shared_translator() {
+    block_on(async {
+        let ctx = Setup::new()
+            .handler::<Orders>()
+            .install(validates::validator::register::<Order>())
+            .with_shared::<dyn Translator>(Arc::new(Lengths("en")))
+            .filter_spec(validates::filter())
+            .build();
+        let invalid = order("", "Austin", &[]);
+        let outcome = ctx.validate(&invalid).await.unwrap();
+        assert_eq!(outcome.to_string(), "name: en: name < 1");
+
+        let german = ctx.with_shared::<dyn Translator>(Arc::new(Lengths("de")));
+        let outcome = german.validate(&invalid).await.unwrap();
+        assert_eq!(outcome.to_string(), "name: de: name < 1");
+        let err = german.request::<String>(&invalid).await.unwrap_err();
+        let Error::Validation(outcome) = &err else {
+            panic!("expected a validation error, got {err:?}");
+        };
+        assert_eq!(outcome.to_string(), "name: de: name < 1");
+
+        // Only for that layer.
+        let outcome = ctx.validate(&invalid).await.unwrap();
+        assert_eq!(outcome.to_string(), "name: en: name < 1");
+    })
+}
+
+#[test]
+fn a_types_own_translator_comes_first() {
+    let ctx = Setup::new()
+        .install(validates::validator::register::<Order>().translated_by(Lengths("own")))
+        .with_shared::<dyn Translator>(Arc::new(Lengths("shared")))
+        .build();
+    let layered = ctx.with_shared::<dyn Translator>(Arc::new(Lengths("layer")));
+    let outcome = block_on(layered.validate(&order("", "Austin", &[]))).unwrap();
+    assert_eq!(outcome.to_string(), "name: own: name < 1");
+}
+
+#[provides]
+fn broken_translator() -> Result<Arc<dyn Translator>, Error> {
+    Err(Error::failed(std::io::Error::other("no catalog")))
+}
+
+#[test]
+fn a_failing_translator_provider_fails_the_validation() {
+    let ctx = Setup::new()
+        .handler::<broken_translator>()
+        .install(validates::validator::register::<Order>())
+        .build();
+    let err = block_on(ctx.validate(&order("", "", &[]))).unwrap_err();
+    assert!(err.to_string().contains("no catalog"), "{err}");
+    // It isn't asked for when there is nothing to translate.
+    let outcome = block_on(ctx.validate(&order("o-1", "Austin", &[]))).unwrap();
+    assert!(outcome.is_valid());
 }
 
 // --- Go's `play` test: rules on the type ("Tags") and apart from it ("No Tags") ------

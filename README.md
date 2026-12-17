@@ -61,7 +61,7 @@ assert_eq!(reply, "Hello World");
 | Custom policies; built-in `Maps` (formats with direction, params and rules; `map_into`, `map_all`) and `Creates` (by type or string keys); greedy `request_all` | Done (pattern formats: `regex` feature) |
 | Effects and cascades; spawned (`Async`), background (`Detached`) and concurrent (`Group`) effects | Done (`tokio` feature for the tokio spawner) |
 | Batching, with completion results | Done |
-| Validation (`validates`), with self-validating types and outcomes kept on the source; adapters for the `validator` and `garde` crates | Done (`validator`, `garde` features) |
+| Validation (`validates`), with self-validating types and outcomes kept on the source; adapters for the `validator` and `garde` crates, with translated messages | Done (`validator`, `garde` features) |
 | Role attributes on free functions (`#[handles]`, `#[provides]`, `#[maps]`, `#[validates]`, ..) | Done |
 | Inference for handler types (Go's `infer.go`): bindings indexed by policy and key, every resolved instance dispatched; `without_inference` | Done |
 | Link-time discovery (Go's `go:generate miruken`) | Done (`discover` feature) |
@@ -75,7 +75,7 @@ assert_eq!(reply, "Hello World");
 | `security/jwt` and `security/jwt/jwks`: JWT login module, JWKS documents over http(s) | Done (`jwt`, `jwks` features) |
 | `api/http` (`miruken-http` crate): server `/process` and `/publish` in any mapped format, multipart included, with mapped error status codes; `serve` with Go's timeouts; client router for `http(s)` routes with policies; request-scoped contexts; http handlers and middleware resolved through miruken; Basic/Bearer authentication and 401/403 for access denied; OpenAPI 3.1 document from the handlers, and Swagger UI | Done (`security`, `openapi`, `swagger-ui` features) |
 
-There are 964 integration tests: 828 in `miruken` (661 with the default features; one of them runs the compile-fail cases) and 136 in `miruken-http` (87 without its `security` and `openapi` features). There are 86 doctests: 70 in `miruken` (45 with the default features; 5 more are `ignore`d illustrations) and 16 in `miruken-http` (some of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 975 integration tests: 839 in `miruken` (661 with the default features; one of them runs the compile-fail cases) and 136 in `miruken-http` (87 without its `security` and `openapi` features). There are 87 doctests: 71 in `miruken` (45 with the default features; 5 more are `ignore`d illustrations) and 16 in `miruken-http` (some of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -1098,6 +1098,37 @@ Setup::new()
   recorded on the struct itself (`""` at the top level). `garde` errors use garde's message and path.
 - `garde` types are validated with `T::Context::default()`.
 
+**Translated messages.** Both adapters take a `Translator`, which chooses the language or the wording of their
+messages (Go's `UseTranslator`):
+
+```rust
+use miruken::validates::validator::{register, Translator};
+
+struct German;
+
+impl Translator for German {
+    fn translate(&self, field: &str, error: &ValidationError) -> Option<String> {
+        match &*error.code {
+            "length" => Some(format!("mindestens {} Zeichen", error.params.get("min")?)),
+            _ => None, // the error's own message, or its code
+        }
+    }
+}
+
+Setup::new().install(register::<Order>().translated_by(German))       // for one type
+Setup::new().with_shared::<dyn Translator>(Arc::new(German))          // for the application
+ctx.with_shared::<dyn Translator>(Arc::new(German)).send(&order)      // for one call
+```
+
+- A type's own translator comes first. Otherwise the adapter resolves one from the composer, so a layer can pick the
+  language of one request, and a `#[provides]` method can choose it. If that provider fails, so does the validation.
+- `validator`: `field` is the path the error lands at (`lines[1].quantity`, `""` for the struct itself). The
+  translator is asked about every error, also one with a `message`.
+- `garde`: `validates::garde::Translator` is garde's own trait, as `dyn garde::i18n::I18n + Send + Sync`. Register one
+  with `with_shared::<Translator>(Arc::new(German))`. `I18n` has a method per rule and no default bodies: call
+  `garde::i18n::DefaultI18n` for the rules to leave in English. It isn't told the field, and garde doesn't ask it
+  about `custom` rules, which keep their own message.
+
 ### Logging (`logs` feature)
 
 ```rust
@@ -1715,7 +1746,7 @@ ctx.shutdown().await?;
 | `promise.Promise[T]` | `async fn` / `Future`; `Deferred<T>` for batching | native async |
 | `effect.Async(ctx, e)` starts a goroutine, and the effect sees the whole `HandleContext` | `effect::Async` needs an `rt::Spawn` service, and its context has no input; `effect::Detached` (not in Go) isn't waited for | the core has no runtime to spawn on, and a spawned future can't borrow from the call |
 | `effect.Ensure(any)` fails at runtime | `effect::ensure(e)` for an `impl Effect`; anything else is a compile error | |
-| govalidator / play-validator adapters | `validates::validator` and `validates::garde` adapters (features), registered per type | Rust's validation crates are `validator` and `garde`; traits can't be detected at runtime |
+| govalidator / play-validator adapters; `UseTranslator(ut.Translator)` | `validates::validator` and `validates::garde` adapters (features), registered per type; `translated_by(t)`, or a shared `Translator` from the composer | Rust's validation crates are `validator` and `garde`; traits can't be detected at runtime. The translator is a trait of the adapter or of `garde`, so that the application chooses the translation library |
 | `Context.End(reason any)`, `Unwind(reason)`, `Children()` | `end_with(EndReason)`, `unwind()` (always `Unwound`), `children()` | a reason is an enum with a `Custom` case; children are held weakly, so a dropped child leaves the list (Go keeps them until they end); `NewChild` on an ended context starts the child ended instead of panicking |
 | `Context.Observe(observer) Disposable`, `EndingObserver` and the other observer interfaces | `observe(impl ContextObserver) -> Subscription` (drop to unsubscribe), one trait with four default-empty methods, and `on_ending(|ctx, r| ..)` and friends for closures | Go panics when observing a context that is not active; the port tells the observer `AlreadyEnded` at once. Observers are released when the context ends |
 | `Traversing`, `TraverseAxis(node, axis, visitor)`, `TraversePreOrder` and friends, `TraversalVisitor` returning `(stop, err)`, `TraversalCircularityError` | trait `Traversing` with `parent`/`children` and provided `traverse(axis, ..)`, `traverse_pre_order` and friends; the visitor returns `ControlFlow<()>`; `Error::TraversalCycle { node }` with the node's `Debug` text; `TraverseSelf` is `TraversingAxis::Itself` | `Self` is a keyword; a visitor can't fail (it can capture an error and break). Go ignores `stop` in some walks (children, ancestors, the sibling axes' ancestors) and in pre-order only prunes the stopped node's subtree; in the port `Break` always ends the whole walk. A node needs `Clone + Eq + Hash + Debug` for the cycle check |
@@ -1914,8 +1945,8 @@ ctx.shutdown().await?;
 | `tests/effects.rs` (44) | ports of Go's cascade test (reservations, also through `send` and `post`) and effect test (single, multiple, errors); effects that don't wait run in order and a failure stops the next, started effects finish after a failure, a failed message stops its cascade; groups (concurrent, first failure after all finish), `ensure` mixing types; `Detached` (runs after the call, what it sees of it, `on_error`, services, no spawner); `Async` (finishes before the call, on another thread, fails it, a panic, dropped by its spawner, no spawner, stays in the batch, awaiting its own batch, dependency cycles); publish (with no handler, a failing one, next to commands, through another composer), custom effects, skipping, failures, provider cascades, `Cascade::with_handler`, `Cascade::with_constraint` (commands, greedy, events, no match, several, with `with_handler`, not in nested calls), a publish going on after an unhandled cascade |
 | `tests/batch.rs` (17) | port of Go's batch test, completion results (order, tags, none when the batch fails), deferred results, failures, no batch after completion, await-inside guard, `no_batch`, batch tags, batchers that are also handlers |
 | `tests/validates.rs` (23) | port of Go's validates test: `Outcome` paths and formatting, groups (validators in one, another, several, `*` and none; a custom policy, also with `named`), the filter, output validation, the outcome set on the source, self-validating types (`validate_me`, skipped when groups are requested, an open validator on `&dyn ValidateMe`) |
-| `tests/validates_validator.rs` (8) | `validator` adapter (feature): field, nested and list paths, message/code, alongside `#[validates]`, a failure stops later validators, skipped when groups are requested, other types ignored, the filter; Go's `play` users, with attributes and with a hand-written `Validate` |
-| `tests/validates_garde.rs` (7) | `garde` adapter (feature): the same cases as `validates_validator.rs` |
+| `tests/validates_validator.rs` (14) | `validator` adapter (feature): field, nested and list paths, message/code, alongside `#[validates]`, a failure stops later validators, skipped when groups are requested, other types ignored, the filter; Go's `play` users, with attributes and with a hand-written `Validate`; translated messages: field, nested, list and struct-level paths, rules left untranslated, one for the application and one for a call (the filter included), a type's own first, a failing provider |
+| `tests/validates_garde.rs` (12) | `garde` adapter (feature): the same cases as `validates_validator.rs`, without Go's users and struct-level errors; a `custom` rule isn't translated |
 | `tests/api.rs` (33) | port of Go's api tests: post/send/publish (panics, publish to all), `send_optional` (an answer, none, a panic, a wrong type), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access; not created implicitly; the same by key, injected with `#[key]`), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes and their `RouteReply`s) |
 | `tests/json.rs` (36) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding, untyped arrays into `Vec<Instance>`), the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes), nested `json::Any`/`Poly<T>` fields (exact round trips, `$type`/`$values`, unknown ids, unregistered types, wrong ids, inside a message payload, outside the codec) and `Poly<dyn Trait>` fields (round trip with trait calls, a type without the cast, an unregistered concrete type); type ids from `#[creates]` `JsonType`s (several keys, `*id`, `[]id`, `$type`, nested, in messages, ids nothing creates); Go's primitive ids round-tripping; `Vec<json::Any>` as `[]interface {}` |
 | `tests/timespan.rs` (6) | Go's log format both ways, days, precision, shorter forms, rejected text, json |
@@ -4350,7 +4381,27 @@ reader).
 - **Verification:** the five CI commands pass, with 8 new tests and a doctest. Go's Execute/BestEffort is now ported in
   `tests/handles.rs`. The test totals in Status had not been updated since T3; they are recounted.
 
+### 86. M11: translated validation messages
+
+- **Request.** TASKS.md M11: an application chooses the language or wording of the adapters' messages, as with Go's
+  `UseTranslator`.
+- **Decisions.**
+  - `validator`: a new trait `Translator`, given the path and the `ValidationError`. `None` keeps the message or the code.
+    The path is the full one the error is recorded at, not only the field's name.
+  - `garde`: `Translator` is an alias of `dyn garde::i18n::I18n + Send + Sync`, not a new trait. The alias is there because
+    a shared value is found by its exact type, so `dyn I18n + Send` would not be found.
+  - `with_i18n` takes its `I18n` by value, but garde implements the trait for `&T`, unsized ones included. Each call
+    passes a reference, so nothing is cloned.
+  - `translated_by(t)` on the adapter comes first, then what the composer resolves. The `validator` adapter resolves it
+    only after a failure. The `garde` adapter has to before validating, since garde words its errors as it goes.
+  - Without a translator, `with_i18n` isn't called, so one the application installed around the call still applies.
+  - A provider of the translator that fails makes the validation fail, rather than falling back to the default messages.
+- **Not done.** `garde::i18n::I18n` can't be implemented for `Arc<T>` here, so `translated_by` doesn't take an `Arc`. To
+  share one translator between types, use `with_shared`.
+- **Verification:** the five CI commands pass, with 11 new tests and a doctest. Go's `play`
+  test declares an optional translator but never supplies one, so there was no case to port.
+
 ### Possible next steps
 
-Tasks M11 and M12 in [TASKS.md](TASKS.md) close the remaining behaviour differences from miruken-go. Do them before
+Task M12 in [TASKS.md](TASKS.md) checks the behaviour against miruken-go once more. Do it before
 optimizing. The rest needs a decision from the project owner first (its "Decisions needed" section).
