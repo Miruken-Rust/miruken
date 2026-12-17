@@ -197,7 +197,7 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] M12 | Reconcile the feature map again | M1 to M11 |
 | [x] M13 | The most specific binding answers first | — |
 | [x] M14 | Instances before types, and the root's own order | M13 |
-| [ ] M15 | Json from Go: `null`, nil payloads and html escaping | — |
+| [x] M15 | Json from Go: `null`, nil payloads and html escaping | — |
 | [ ] M16 | Typed elements of a `[]any` message | — |
 | [ ] M17 | Call a function with resolved arguments | — |
 | [ ] M18 | Reconcile the feature map a third time | M13 to M17 |

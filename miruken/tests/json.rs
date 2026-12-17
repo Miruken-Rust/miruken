@@ -284,6 +284,93 @@ fn to_json_typed_camel_case() {
     );
 }
 
+/// What Go writes for the same map, with `EscapeHTML` on.
+const ESCAPED: &str = r#"{"a\u0026b":"\u003cb\u003ex\u003c/b\u003e\u2028\u2029 \"q\" é\n"}"#;
+
+fn html() -> HashMap<String, String> {
+    HashMap::from([(
+        "a&b".to_string(),
+        "<b>x</b>\u{2028}\u{2029} \"q\" é\n".to_string(),
+    )])
+}
+
+#[test]
+fn to_json_escape_html() {
+    block_on(async {
+        let ctx = ctx();
+        let j = Json::new(&ctx);
+        let plain = j.to_string(&html()).await.unwrap();
+        assert_eq!(
+            plain,
+            "{\"a&b\":\"<b>x</b>\u{2028}\u{2029} \\\"q\\\" é\\n\"}"
+        );
+        let off = j.clone().escape_html(false).to_string(&html()).await;
+        assert_eq!(off.unwrap(), plain);
+
+        let escaped = j.clone().escape_html(true).to_string(&html()).await;
+        assert_eq!(escaped.unwrap(), ESCAPED);
+        for text in [plain.as_str(), ESCAPED] {
+            let back: HashMap<String, String> = j.decode_slice(text.as_bytes()).await.unwrap();
+            assert_eq!(back, html());
+        }
+    })
+}
+
+#[test]
+fn to_json_escape_html_with_indent_prefix_and_camel_case() {
+    block_on(async {
+        let ctx = ctx();
+        let j = Json::new(&ctx).escape_html(true);
+        assert_eq!(
+            j.clone().indent("  ").to_string(&html()).await.unwrap(),
+            ESCAPED
+                .replace('{', "{\n  ")
+                .replace("\":", "\": ")
+                .replace('}', "\n}")
+        );
+
+        let team = TeamData {
+            id: 1,
+            name: "R&D".into(),
+            players: vec![player(2, "<Tim>"), player(3, "Al")],
+        };
+        let j = j.camel_case();
+        assert_eq!(
+            j.to_string(&team).await.unwrap(),
+            r#"{"id":1,"name":"R\u0026D","players":[{"id":2,"name":"\u003cTim\u003e"},{"id":3,"name":"Al"}]}"#
+        );
+        // The layout is the one without escaping; the prefix isn't json, so it is kept.
+        let pretty = j.clone().indent(" ").prefix(">");
+        let unescaped = pretty.clone().escape_html(false).to_string(&team).await;
+        assert_eq!(
+            pretty.to_string(&team).await.unwrap(),
+            unescaped
+                .unwrap()
+                .replace("R&D", r"R\u0026D")
+                .replace("<Tim>", r"\u003cTim\u003e")
+        );
+    })
+}
+
+#[test]
+fn escape_html_applies_to_messages() {
+    block_on(async {
+        let ctx = ctx();
+        let j = Json::new(&ctx).escape_html(true);
+        let team = TeamData {
+            name: "R&D".into(),
+            ..Default::default()
+        };
+        let bytes = j.encode_message(&Message::new(team.clone())).await.unwrap();
+        assert_eq!(
+            s(bytes.clone()),
+            r#"{"payload":{"@type":"test.TeamData","Id":0,"Name":"R\u0026D","Players":[]}}"#
+        );
+        let message = j.decode_message(&bytes).await.unwrap();
+        assert_eq!(message.get::<TeamData>(), Some(&team));
+    })
+}
+
 #[test]
 fn to_json_override() {
     let ctx = ctx();
@@ -508,6 +595,50 @@ fn from_json_without_type_info() {
     assert_eq!(team.name, "Everton");
 }
 
+/// What a Go service fills: nil slices and maps are `null`.
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "PascalCase")]
+struct FromGo {
+    #[serde(default, deserialize_with = "json::null_default")]
+    players: Vec<PlayerData>,
+    #[serde(default, deserialize_with = "json::null_default")]
+    tags: HashMap<String, String>,
+    #[serde(default, deserialize_with = "json::null_default")]
+    name: String,
+}
+
+#[test]
+fn null_default_reads_null_missing_and_values() {
+    let ctx = ctx();
+    let decode = |text: &str| block_on(json::from_slice::<FromGo>(&ctx, text.as_bytes()));
+    let empty = FromGo {
+        players: vec![],
+        tags: HashMap::new(),
+        name: String::new(),
+    };
+    assert_eq!(
+        decode(r#"{"Players":null,"Tags":null,"Name":null}"#).unwrap(),
+        empty
+    );
+    assert_eq!(decode("{}").unwrap(), empty);
+    assert_eq!(
+        decode(r#"{"Players":[{"Id":1,"Name":"Tim"}],"Tags":{"a":"b"},"Name":"Go"}"#).unwrap(),
+        FromGo {
+            players: vec![player(1, "Tim")],
+            tags: HashMap::from([("a".into(), "b".into())]),
+            name: "Go".into(),
+        }
+    );
+    // Only `null` is replaced: a value of the wrong type is still an error.
+    decode(r#"{"Players":"none"}"#).unwrap_err();
+    // Without the helper, `default` covers a missing field only.
+    block_on(json::from_slice::<TeamData>(
+        &ctx,
+        br#"{"Id":1,"Name":"Go","Players":null}"#,
+    ))
+    .unwrap_err();
+}
+
 #[test]
 fn from_json_unknown_type_id() {
     let ctx = ctx();
@@ -537,6 +668,18 @@ fn message_envelope_round_trip() {
         );
         let message = j.decode_message(&bytes).await.unwrap();
         assert_eq!(message.get::<TeamData>(), Some(&breakaway(9)));
+    })
+}
+
+#[test]
+fn a_message_without_a_value_is_a_null_payload() {
+    block_on(async {
+        let ctx = ctx();
+        let j = Json::new(&ctx);
+        let bytes = j.encode_message(&Message::new(())).await.unwrap();
+        assert_eq!(s(bytes.clone()), r#"{"payload":null}"#);
+        let message = j.decode_message(&bytes).await.unwrap();
+        assert!(message.instance().is::<()>());
     })
 }
 

@@ -3,8 +3,8 @@
 //!
 //! | Request | Response |
 //! |---|---|
-//! | `POST /process` `{"payload": {"@type": "x.Get", ..}}` | `200 {"payload": {"@type": "x.Got", ..}}`, or `200 {}` when the handler returns `()` |
-//! | `POST /publish` (same body) | `200 {}` once every handler ran; no handler is fine |
+//! | `POST /process` `{"payload": {"@type": "x.Get", ..}}` | `200 {"payload": {"@type": "x.Got", ..}}`, or `200 {"payload": null}` when the handler returns `()` |
+//! | `POST /publish` (same body) | `200 {"payload": null}` once every handler ran; no handler is fine |
 //! | no `Content-Type` | `400` |
 //! | a `Content-Type` nothing maps messages from | `415` |
 //! | an `Accept` nothing maps the response to | `406` |
@@ -285,12 +285,8 @@ async fn encode_result(
         return content_response(content_type, part.metadata(), body);
     }
 
-    let unit = result.is::<()>();
     let message = Message::from_instance(result).ok_or(Error::NoResponse)?;
     for format in accepted(headers) {
-        if unit && format.name() == APPLICATION_JSON {
-            return Ok(body_response(APPLICATION_JSON, b"{}".to_vec()));
-        }
         let matched = Arc::new(Mutex::new(None));
         let encoded = composer
             .use_filters([FilterSpec::instance(Matched(matched.clone()))])

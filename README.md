@@ -67,7 +67,7 @@ assert_eq!(reply, "Hello World");
 | Link-time discovery (Go's `go:generate miruken`) | Done (`discover` feature) |
 | Setup (Go's `setup` package): features that can fail, depend on and replace each other, closures and sets as features, after-install hooks, `Bootstrap` startup and shutdown with timeouts, `exclude`, `observe` | Done |
 | `api`: messaging, stash, scheduling, routing | Done |
-| `api/json` + `api/json/stdjson`: serde_json mapping, polymorphism (nested `json::Any`/`Poly<T>` fields included), Go-compatible surrogates | Done, except Go's `null` slices (M15) and typed `[]any` messages (M16) (`json` feature) |
+| `api/json` + `api/json/stdjson`: serde_json mapping, polymorphism (nested `json::Any`/`Poly<T>` fields included), Go-compatible surrogates | Done, except typed `[]any` messages (M16) (`json` feature) |
 | `api`: media types, parts, multipart writer and reader | Done (`content` feature) |
 | `logs`: `tracing` spans and events around handled callbacks | Done (`logs` feature) |
 | `config`: typed configuration as `Load<T>` dependencies; provider over the `config` crate | Done (`config`, `config-rs` features) |
@@ -78,7 +78,7 @@ assert_eq!(reply, "Hello World");
 M12 checked the port against miruken-go by running both. The tasks named above, and M17 (calling a function with resolved
 arguments), are what it found missing: see [TASKS.md](TASKS.md).
 
-There are 975 integration tests: 839 in `miruken` (661 with the default features; one of them runs the compile-fail cases) and 136 in `miruken-http` (87 without its `security` and `openapi` features). There are 87 doctests: 71 in `miruken` (45 with the default features; 5 more are `ignore`d illustrations) and 16 in `miruken-http` (some of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 999 integration tests: 862 in `miruken` (684 with the default features; one of them runs the compile-fail cases) and 137 in `miruken-http` (88 without its `security` and `openapi` features). There are 89 doctests: 73 in `miruken` (47 with the default features; 6 more are `ignore`d illustrations) and 16 in `miruken-http` (some of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -1430,6 +1430,9 @@ let items: Vec<Instance> = Json::new(&ctx).decode_slice_many_any(bytes).await?; 
 
 - This is a port of Go's `api/json` and `api/json/stdjson` on serde. Types derive `Serialize`/`Deserialize`;
   use serde attributes such as `rename_all = "PascalCase"` for Go-style field names.
+- **Html.** `Json::new(&ctx).escape_html(true)` writes `<`, `>`, `&`, U+2028 and U+2029 as `\u003c`, `\u003e`,
+  `\u0026`, `\u2028` and `\u2029`, for json that goes into an html page. Go does so unless told not to; both
+  forms decode alike.
 - **Miruken stays in the loop:**
   - a `#[maps(to = "application/json")]` method for a type overrides its serialization;
   - `#[maps(to = "type:info")]` methods, or ones for a custom format chosen with `type_info_format`,
@@ -1453,13 +1456,23 @@ let items: Vec<Instance> = Json::new(&ctx).decode_slice_many_any(bytes).await?; 
   entry point (`decode_slice`, `decode_slice_any`, `decode_slice_many_any`, messages, errors, nested
   `json::Any` fields); encoding writes registered ids only.
 - **Go wire format for the api types**, so Rust and Go services can exchange messages:
-  - `Message` ↔ `{"payload": ..}`;
+  - `Message` ↔ `{"payload": ..}`, with `null` for `()`;
   - `ConcurrentBatch` ↔ `json.Concurrent`, `SequentialBatch` ↔ `json.Sequential`,
     `Published` ↔ `api.Published`;
   - `ScheduledResult` ↔ `stdjson.ScheduledResult`, as `[{"left": bool, "value": ..}]`;
   - errors ↔ `json.Error {"Message"}`, validation outcomes ↔ `json.Outcome
     [{"PropertyName","Errors","Nested"}]`. Decoded errors come back as `Error::Validation` or a failed
     `JsonError`.
+- **`null` from Go.** Go writes a nil slice or map as `null`, which a `Vec` or a map refuses, and serde's `default`
+  covers a missing field only. Give the fields that a Go service fills both:
+
+  ```rust
+  #[serde(default, deserialize_with = "json::null_default")]
+  players: Vec<PlayerData>,       // missing, null or a list
+  ```
+
+  It works for any `T: Default`. It is chosen per field because `null` means something in others, such as an `Option`
+  or a `json::Any`.
 - **`Timespan(Duration)`** (Go's `miruken.Timespan`) is a json string such as `"00:01:30.250000"`, with days
   in front when there are any (`"1.02:00:00.000000"`). `Display` and `FromStr` use the same format and need
   no feature; `{:.0}` to `{:.9}` set the fraction digits. Json keeps microseconds.
@@ -1570,7 +1583,7 @@ client.publish(&routed).await?;                            // POST http://quotes
 - **Server.** `router(ctx)` is an axum `Router` with `POST /process` (send: request/response) and
   `POST /publish` (publish to every handler; none is fine), and the same under `/process/..` and
   `/publish/..`. In json, the body is Go's envelope `{"payload": {"@type": .., ..}}`. The answer is
-  `{"payload": <response with type info>}`, or `{}` for a `()` response and for publish. A missing
+  `{"payload": <response with type info>}`, with `null` for a `()` response and for publish. A missing
   `Content-Type` is 400, one nothing maps messages from is 415, and other methods are 405.
 - **Serving.** `serve(ctx, ServerConfig)` listens until `ctx` ends: `app(&ctx)`, which is `router(ctx)` behind
   the `Authentication` installed as a feature (if any) and a `request_scope`, in a `Server`. To add routes, pass
@@ -1828,7 +1841,7 @@ ctx.shutdown().await?;
 | `maps.Out[[]byte](h, v, api.ToJson)` / `BuildUp(h, Options)` | `json::to_vec(&h, &v)` / `Json::new(&h).polymorphic()...` | typed serde API; options per call |
 | Type ids from Go reflection (`test.TeamData`) | registered ids (`json::Feature::register`), else `std::any::type_name` | no runtime reflection |
 | `stdjson.CamelCase` (conjson transformers) | `Json::camel_case()` (also converts `snake_case` keys) | |
-| nil slices encode as `null` | empty `Vec`s encode as `[]` | |
+| nil slices encode as `null` | empty `Vec`s encode as `[]`; `json::null_default` reads the `null`s | |
 | decoding `[]any` into typed elements | `Json::decode_slice_many_any` returns `Vec<Instance>` | `decode_slice_any` still returns a `serde_json::Value` for an untyped array |
 | `any` fields of a struct, written with their type through the mapper | `json::Any` and `Poly<T>` fields, registry-driven | serde impls get no context: nested values use the registry's serde encoding, without `#[maps]` overrides |
 | interface-typed fields decoded through reflection | `Poly<dyn Trait>`, with `Feature::implements(cast)` at registration and `AsAny` as a supertrait | Rust can't turn an `Arc<Circle>` into an `Arc<dyn Shape>` at runtime without being told how |
@@ -1914,9 +1927,8 @@ ctx.shutdown().await?;
 | `ValidateMe` found on any source | the `ValidateMe` trait, with `Setup::validate_me::<T>()` | traits can't be detected at runtime |
 | Stash keys of any type | `Key`s: names and types | |
 | `Timespan.Format(layout)`; hours wrap at 24 | `Display` with the layout of `logs`, and days in front | Rust has no time layouts |
-| Decoding json ignores the case of field names, and leaves missing and `null` fields at their zero value | a missing, `null` or differently cased field is an error, unless serde attributes allow it (`default`, `alias`; task M15 adds `null`) | serde has no zero values |
-| Json escapes `<`, `>` and `&` (`EscapeHTML`) | written as they are; they decode alike (task M15 adds the option) | serde_json doesn't escape them |
-| An answer without a value is `{"payload":null}` | `{}` (task M15) | Go reads both |
+| Decoding json ignores the case of field names, and leaves missing and `null` fields at their zero value | a missing, `null` or differently cased field is an error, unless serde attributes allow it (`default`, `alias`, `json::null_default`) | serde has no zero values |
+| Json escapes `<`, `>` and `&` unless `EscapeHTML` is off, and U+2028 and U+2029 always | all five are written as they are unless `Json::escape_html(true)`; they decode alike | serde_json doesn't escape them, and few bodies end up in html |
 | Malformed json and unknown type ids are often a 500 | always a 400 | they are the client's mistakes |
 | A json string sent as a message fails to decode (500) | it is offered to handlers as a `serde_json::Value` (404 without one) | |
 
@@ -2013,7 +2025,7 @@ ctx.shutdown().await?;
 | `tests/validates_validator.rs` (14) | `validator` adapter (feature): field, nested and list paths, message/code, alongside `#[validates]` and after it, a failure stops later validators, skipped when groups are requested, other types ignored, the filter; Go's `play` users, with attributes and with a hand-written `Validate`; translated messages: field, nested, list and struct-level paths, rules left untranslated, one for the application and one for a call (the filter included), a type's own first, a failing provider |
 | `tests/validates_garde.rs` (12) | `garde` adapter (feature): the same cases as `validates_validator.rs`, without Go's users and struct-level errors; a `custom` rule isn't translated |
 | `tests/api.rs` (33) | port of Go's api tests: post/send/publish (panics, publish to all), `send_optional` (an answer, none, a panic, a wrong type), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access; not created implicitly; the same by key, injected with `#[key]`), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes and their `RouteReply`s) |
-| `tests/json.rs` (36) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding, untyped arrays into `Vec<Instance>`), the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes), nested `json::Any`/`Poly<T>` fields (exact round trips, `$type`/`$values`, unknown ids, unregistered types, wrong ids, inside a message payload, outside the codec) and `Poly<dyn Trait>` fields (round trip with trait calls, a type without the cast, an unregistered concrete type); type ids from `#[creates]` `JsonType`s (several keys, `*id`, `[]id`, `$type`, nested, in messages, ids nothing creates); Go's primitive ids round-tripping; `Vec<json::Any>` as `[]interface {}` |
+| `tests/json.rs` (41) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding, untyped arrays into `Vec<Instance>`), the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes), nested `json::Any`/`Poly<T>` fields (exact round trips, `$type`/`$values`, unknown ids, unregistered types, wrong ids, inside a message payload, outside the codec) and `Poly<dyn Trait>` fields (round trip with trait calls, a type without the cast, an unregistered concrete type); type ids from `#[creates]` `JsonType`s (several keys, `*id`, `[]id`, `$type`, nested, in messages, ids nothing creates); Go's primitive ids round-tripping; `Vec<json::Any>` as `[]interface {}`; `null_default` with `null`, a missing field and a value, for a `Vec`, a map and a `String`; html escaping against Go's output, with indentation, a prefix and camel case, and in a message; a `()` message as `{"payload":null}` |
 | `tests/timespan.rs` (6) | Go's log format both ways, days, precision, shorter forms, rejected text, json |
 | `tests/tokio.rs` (38) | tokio multi-threaded runtime: a `Detached` effect, and two `Async` effects that block at the same time, on `TokioSpawn` (`tokio` feature); handlers awaiting tokio timers, a `single` built once across 32 spawned tasks, batch `Deferred`s awaited after the batch, the await-inside-batch guard after the task may have moved threads, overlapping `concurrent` requests, effects and cascaded commands; `single`, `scoped` and `rooted` instances built by two tasks that need each other are a cycle (nested constructions and sibling contexts too), a diamond isn't, a cancelled wait can be retried; overlapping dependencies of a method, a constructor and an `#[init]`, next to a `#[resolver]`, the first failure in parameter order, two that need each other; overlapping handlers of `command_all`, `publish` and `broadcast`, in one type, two contexts, layers and inferred instances, providers of `resolve_all` and elements of `map_all`; a stop or failure before and after waiting, failures combined in order, calls that aren't greedy staying one at a time |
 | `tests/functions.rs` (8) | role attributes on free functions: handles with injection, provides with `single`, async, `#[maps]`, `#[validates]`, `#[filter]` stacking, calling the function through its type, discovery |
@@ -2031,7 +2043,7 @@ ctx.shutdown().await?;
 | `tests/setup.rs` (29) | port of Go's setup test (Specs, ExcludeSpecs, Installs once, Installs and Overrides Dependencies, Errors, Startup and Shutdown Timeout); breadth-first order, duplicates, closures, sets, direct registrations before features; after-install hooks; observed bindings; bootstraps: concurrent startup, reverse shutdown, partial failures, dependencies, ending the root with and without a spawner |
 | `tests/inference.rs` (13) | the binding index (instances and raw handlers first, then types sorted by specificity, a type's methods together, exact, `any` and raw handlers mixed, greedy and not; groups, `named`, `maps` pairs with an `Any` part); inference (a transient built once for two matching methods, every instance of a type with two providers or an instance plus the type, a scoped handler, an unconstructible handler, free functions, `implements` with `resolve_all`); ports of Go's inference tests (`Command` Single/All, `Infer` Invariant/Open/Disable, `ResolveAll` Invariant/Covariant) and `without_inference` |
 | `miruken-http/tests/feature.rs` (3) | the feature installs json (its own, a given `json::Feature`, or one the application installs), the status mapper and the router |
-| `miruken-http/tests/server.rs` (18) | `/process` (response, `{}` for commands, `charset`, sub-paths, one handler), `/publish` (every handler, none), missing (400) and other (415) content types, 405; errors: unhandled (404), unknown type id (400), validation (422 with the outcome surrogate), malformed json, missing payload and a wrongly typed field (400), handler failure and panic (500), an application's own status mapper |
+| `miruken-http/tests/server.rs` (19) | `/process` (response, `{"payload":null}` for commands, a body written by Go with a nil slice and map, `charset`, sub-paths, one handler), `/publish` (every handler, none), missing (400) and other (415) content types, 405; errors: unhandled (404), unknown type id (400), validation (422 with the outcome surrogate), malformed json, missing payload and a wrongly typed field (400), handler failure and panic (500), an application's own status mapper |
 | `miruken-http/tests/client.rs` (11) | against local axum servers: requests, commands, publish to `/publish`, custom paths, validation errors, remote errors, 415 as not handled, non-json failures as `HttpError`, timeouts, unreachable servers, other schemes, a batch sent as one `ConcurrentBatch` |
 | `miruken-http/tests/policies.rs` (8) | client policies: a header added (also per call with `with_options`), per-call policies before stored ones, none, basic auth reaching the server, pipeline order, answering without sending, `WithClient` |
 | `miruken-http/tests/scope.rs` (5) | request contexts: scoped instances per request, `Parts` (method, path, headers) in handlers, the context ended after the response, the extractor rejected without the layer, `router` sending through the request context |
@@ -4577,6 +4589,27 @@ reader).
 - **Verification.** The M14 rows of the "Found by M12" table, and `InsertHandlers` at 0 and 1, were run against miruken-go
   at `6e291ae`, with the same order. 8 new tests and a doctest; the five CI commands pass.
 
+### 90. M15: json from Go
+
+- **Request.** TASKS.md M15: a Go client's messages decode without surprises (`null`, nil payloads), and the port can write
+  what Go writes (html escaping).
+- **`null`.** `json::null_default` is a `deserialize_with` function that reads `null` as `T::default()`. It is opt-in per
+  field: dropping every `null` would lose those of `Option<Option<T>>` and `json::Any`.
+- **Answers without a value.** `Json::encode_message` already wrote `{"payload":null}`; the `{}` was a special case of the
+  http server. It is gone, so a `()` answer is mapped like any other, as in Go, and an application's own
+  `#[maps(to = "application/json")]` on `&Message` now sees those too. **This changes the body** of commands and
+  of `/publish`; clients of this port read both.
+- **OpenAPI.** The document described the empty answer as an object without properties, so it would have been wrong. `NoResponse`
+  is now a required `payload` of type `null`. The `payload` of `Response` is required, and may be `null` when a message has
+  no response.
+- **Escaping.** `Json::escape_html(bool)`, also `Options::escape_html`, wraps the compact or the pretty `Formatter` in
+  `EscapeHtml`, which rewrites string fragments, keys included. The prefix isn't json and is left alone.
+- **Found in Go.** With `EscapeHTML` off, `encoding/json` still escapes U+2028 and U+2029. Here all five go together, as the
+  task asks; it is in Differences. Go's option also has no effect when mapping to `[]byte`, only to a writer.
+- **Verification.** The body with nil fields, `{"payload":null}` and the escaped text in the tests were written by miruken-go
+  at `6e291ae`. No messages were exchanged with a running Go process; that is part of M18. 6 new tests and a doctest; the
+  five CI commands pass. The test totals in Status were out of date and have been counted again.
+
 ### Possible next steps
 
-Tasks M15 to M18 in [TASKS.md](TASKS.md) close what M12 found. The rest needs a decision from the project owner first (its "Decisions needed" section).
+Tasks M16 to M18 in [TASKS.md](TASKS.md) close what M12 found. The rest needs a decision from the project owner first (its "Decisions needed" section).

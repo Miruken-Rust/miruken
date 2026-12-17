@@ -239,8 +239,7 @@ async fn the_response_is_one_of_the_responses() {
     .await;
     let schema =
         &doc["components"]["responses"]["Response"]["content"]["application/json"]["schema"];
-    // No `required`: a message without a response answers `{}`.
-    assert!(schema.get("required").is_none());
+    assert_eq!(schema["required"], json!(["payload"]));
     assert_eq!(
         schema["properties"]["payload"]["oneOf"],
         json!([
@@ -264,6 +263,8 @@ async fn the_response_is_one_of_the_responses() {
                     },
                 ],
             },
+            // `test.SellStock` has no response.
+            {"type": "null"},
         ])
     );
 }
@@ -294,7 +295,11 @@ async fn commands_only_answer_no_response() {
     assert!(doc["components"]["responses"].get("Response").is_none());
     assert_eq!(
         doc["components"]["responses"]["NoResponse"]["content"]["application/json"]["schema"],
-        json!({"type": "object", "maxProperties": 0})
+        json!({
+            "type": "object",
+            "required": ["payload"],
+            "properties": {"payload": {"type": "null"}},
+        })
     );
 }
 

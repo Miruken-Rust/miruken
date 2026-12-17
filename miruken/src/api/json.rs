@@ -79,6 +79,9 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! Go writes a nil slice or map as `null`: see [`null_default`] for fields that a Go
+//! service fills.
+//!
 //! Serde gives `Serialize`/`Deserialize` impls no context, so [`Json`] (and the api
 //! codec) make the registry current on the thread for the span of each synchronous
 //! serde call. Outside that span these fields fail with [`JsonError::NoRegistry`].
@@ -89,12 +92,13 @@ use std::any::{type_name, Any as StdAny, TypeId};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::ops::Deref;
 use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::ser::{CompactFormatter, Formatter, PrettyFormatter};
 use serde_json::{Map, Value};
 
 use super::{ConcurrentBatch, Message, Published, ScheduledResult, SequentialBatch};
@@ -771,6 +775,37 @@ fn camel_key(key: &str) -> String {
     out
 }
 
+// ===================================================================== Go's null
+
+/// Decodes `null` as `T::default()`, for a field that a Go service writes: Go encodes a
+/// nil slice or map as `null`, which a `Vec` or a map refuses. Serde's `default` covers
+/// a missing field only, so use both:
+///
+/// ```
+/// use miruken::api::json;
+/// use serde::Deserialize;
+///
+/// #[derive(Deserialize)]
+/// struct Team {
+///     #[serde(default, deserialize_with = "json::null_default")]
+///     players: Vec<String>,
+/// }
+///
+/// let team: Team = serde_json::from_str(r#"{"players":null}"#)?;
+/// assert!(team.players.is_empty());
+/// # Ok::<(), serde_json::Error>(())
+/// ```
+///
+/// It is chosen per field because `null` has a meaning of its own in others, such as
+/// an `Option` or an [`Any`].
+pub fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 // ===================================================================== nested fields
 
 thread_local! {
@@ -1109,6 +1144,9 @@ pub struct Options {
     pub polymorphic: bool,
     /// The [`TypeFieldInfo`] mapping format (default [`TYPE_INFO`]).
     pub type_info_format: Option<String>,
+    /// Write `<`, `>`, `&`, U+2028 and U+2029 as `\u` escapes (Go's `EscapeHTML`, which
+    /// is on by default there).
+    pub escape_html: bool,
 }
 
 /// Json encoding and decoding through a composer.
@@ -1160,6 +1198,16 @@ impl<'c> Json<'c> {
 
     pub fn type_info_format(mut self, format: impl Into<String>) -> Self {
         self.options.type_info_format = Some(format.into());
+        self
+    }
+
+    /// Writes `<`, `>`, `&`, U+2028 and U+2029 in strings and keys as `\u003c`,
+    /// `\u003e`, `\u0026`, `\u2028` and `\u2029`, so the json can be put in an html page,
+    /// as Go does unless told not to (`Options.EscapeHTML`). Off by default; both forms
+    /// decode alike. What a `#[maps(to = "application/json")]` method writes, and the
+    /// [`prefix`](Json::prefix), are left as they are.
+    pub fn escape_html(mut self, escape: bool) -> Self {
+        self.options.escape_html = escape;
         self
     }
 
@@ -1336,7 +1384,8 @@ impl<'c> Json<'c> {
         self.write(&json)
     }
 
-    /// `{"payload": ..}` (Go's `stdjson.MessageSurrogate`), payload with type info.
+    /// `{"payload": ..}` (Go's `stdjson.MessageSurrogate`), payload with type info. A
+    /// `()` payload is `null`.
     pub async fn encode_message(&self, message: &Message) -> Result<Vec<u8>, Error> {
         let registry = self.require_registry().await?;
         let payload = Codec {
@@ -1406,25 +1455,101 @@ impl<'c> Json<'c> {
     }
 
     fn write(&self, json: &Value) -> Result<Vec<u8>, Error> {
-        let Some(indent) = &self.options.indent else {
-            if self.options.prefix.is_some() {
-                return self.indented(json, "");
-            }
-            return serde_json::to_vec(json).map_err(serde_err);
-        };
-        self.indented(json, indent)
-    }
-
-    fn indented(&self, json: &Value, indent: &str) -> Result<Vec<u8>, Error> {
-        let mut out = Vec::new();
-        let formatter = serde_json::ser::PrettyFormatter::with_indent(indent.as_bytes());
-        let mut ser = serde_json::Serializer::with_formatter(&mut out, formatter);
-        json.serialize(&mut ser).map_err(serde_err)?;
-        if let Some(prefix) = self.options.prefix.as_deref().filter(|p| !p.is_empty()) {
+        let Options { indent, prefix, .. } = &self.options;
+        if indent.is_none() && prefix.is_none() {
+            return self.write_with(json, CompactFormatter);
+        }
+        let indent = indent.as_deref().unwrap_or_default();
+        let out = self.write_with(json, PrettyFormatter::with_indent(indent.as_bytes()))?;
+        if let Some(prefix) = prefix.as_deref().filter(|p| !p.is_empty()) {
             let text = String::from_utf8(out).map_err(Error::failed)?;
             return Ok(text.replace('\n', &format!("\n{prefix}")).into_bytes());
         }
         Ok(out)
+    }
+
+    fn write_with(&self, json: &Value, formatter: impl Formatter) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        if self.options.escape_html {
+            let formatter = EscapeHtml(formatter);
+            json.serialize(&mut serde_json::Serializer::with_formatter(
+                &mut out, formatter,
+            ))
+        } else {
+            json.serialize(&mut serde_json::Serializer::with_formatter(
+                &mut out, formatter,
+            ))
+        }
+        .map_err(serde_err)?;
+        Ok(out)
+    }
+}
+
+/// Escapes what Go's `EscapeHTML` does in strings and keys; `F` lays out the rest.
+struct EscapeHtml<F>(F);
+
+impl<F: Formatter> Formatter for EscapeHtml<F> {
+    fn write_string_fragment<W: ?Sized + Write>(
+        &mut self,
+        writer: &mut W,
+        fragment: &str,
+    ) -> io::Result<()> {
+        let mut rest = fragment;
+        while let Some((at, c)) = rest
+            .char_indices()
+            .find(|(_, c)| matches!(c, '<' | '>' | '&' | '\u{2028}' | '\u{2029}'))
+        {
+            self.0.write_string_fragment(writer, &rest[..at])?;
+            write!(writer, "\\u{:04x}", u32::from(c))?;
+            rest = &rest[at + c.len_utf8()..];
+        }
+        self.0.write_string_fragment(writer, rest)
+    }
+
+    // What `PrettyFormatter` overrides.
+
+    fn begin_array<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        self.0.begin_array(writer)
+    }
+
+    fn end_array<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        self.0.end_array(writer)
+    }
+
+    fn begin_array_value<W: ?Sized + Write>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
+        self.0.begin_array_value(writer, first)
+    }
+
+    fn end_array_value<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        self.0.end_array_value(writer)
+    }
+
+    fn begin_object<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        self.0.begin_object(writer)
+    }
+
+    fn end_object<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        self.0.end_object(writer)
+    }
+
+    fn begin_object_key<W: ?Sized + Write>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
+        self.0.begin_object_key(writer, first)
+    }
+
+    fn begin_object_value<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        self.0.begin_object_value(writer)
+    }
+
+    fn end_object_value<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
+        self.0.end_object_value(writer)
     }
 }
 

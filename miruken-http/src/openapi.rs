@@ -507,7 +507,8 @@ impl ApiSchema {
     /// - Each message also has its own operation, `/process/<name>`, with the last part of
     ///   its id in lower case as the name (numbered if taken).
     /// - `/process` answers `200 {"payload": <response>}`, one of the registered
-    ///   responses, or `{}` for messages without one. `/publish` answers `200 {}`.
+    ///   responses, or `null` for messages without one. `/publish` answers
+    ///   `200 {"payload": null}`.
     /// - Failures are `{"payload": <error surrogate>}` with the status codes of
     ///   [`default_status_code`](crate::server::default_status_code): `json.Error` for
     ///   400, 404 (`/process` only) and 500, and `json.Outcome` for 422. 415 is plain
@@ -598,6 +599,9 @@ impl ApiSchema {
             }),
         );
         request_bodies.extend(operations.request_bodies);
+        if self.messages.iter().any(|m| m.response.is_none()) && !responses.is_empty() {
+            responses.push(json!({ "type": "null" }));
+        }
         let mut responses = response_components(responses);
         responses.extend(operations.responses);
         let mut document = json!({
@@ -848,11 +852,12 @@ fn response_components(responses: Vec<Value>) -> Map<String, Value> {
         add(
             "Response",
             json!({
-                "description": "The handler's response; `{}` when the message has none.",
+                "description": "The handler's response; `null` when the message has none.",
                 "content": {
                     "application/json": {
                         "schema": {
                             "type": "object",
+                            "required": ["payload"],
                             "properties": { "payload": { "oneOf": responses } },
                         },
                     },
@@ -865,7 +870,13 @@ fn response_components(responses: Vec<Value>) -> Map<String, Value> {
         json!({
             "description": "Empty response",
             "content": {
-                "application/json": { "schema": { "type": "object", "maxProperties": 0 } },
+                "application/json": {
+                    "schema": {
+                        "type": "object",
+                        "required": ["payload"],
+                        "properties": { "payload": { "type": "null" } },
+                    },
+                },
             },
         }),
     );

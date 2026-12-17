@@ -1,9 +1,13 @@
 //! H2–H3: `POST /process` and `/publish`, content types, error payloads and status codes.
 
+use std::collections::HashMap;
+
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use axum::Router;
+use miruken::api::json::null_default;
 use miruken::{handler, Error};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -66,7 +70,7 @@ async fn process_returns_the_response() {
 }
 
 #[tokio::test]
-async fn process_command_returns_empty_object() {
+async fn process_command_returns_a_null_payload() {
     let (status, body) = post_json(
         app(),
         "/process",
@@ -74,7 +78,52 @@ async fn process_command_returns_empty_object() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, json!({}));
+    assert_eq!(body, json!({"payload": null}));
+}
+
+/// A message a Go client sends, with its nil slice and map.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct CreateTeam {
+    name: String,
+    #[serde(default, deserialize_with = "null_default")]
+    players: Vec<String>,
+    #[serde(default, deserialize_with = "null_default")]
+    tags: HashMap<String, String>,
+}
+
+#[derive(Default)]
+struct TeamHandler;
+
+#[handler]
+impl TeamHandler {
+    #[handles]
+    fn create(team: &CreateTeam) -> Result<(), Error> {
+        if team.name == "Breakaway" && team.players.is_empty() && team.tags.is_empty() {
+            return Ok(());
+        }
+        Err(Error::Invalid(format!("unexpected {team:?}")))
+    }
+}
+
+#[tokio::test]
+async fn a_body_written_by_go_with_nil_fields() {
+    let ctx = miruken::Setup::new()
+        .install(miruken_http::Feature::new().register::<CreateTeam>("main.CreateTeam"))
+        .handler::<TeamHandler>()
+        .build();
+    // Copied from the output of Go's stdjson mapper, as is the answer.
+    let (status, _, body) = call(
+        miruken_http::router(ctx),
+        "/process",
+        Some("application/json"),
+        r#"{"payload":{"@type":"main.CreateTeam","Name":"Breakaway","Players":null,"Tags":null}}"#,
+    )
+    .await;
+    assert_eq!(
+        (status, body.as_str()),
+        (StatusCode::OK, r#"{"payload":null}"#)
+    );
 }
 
 #[tokio::test]
@@ -100,7 +149,7 @@ async fn publish_reaches_every_handler() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, json!({}));
+    assert_eq!(body, json!({"payload": null}));
     assert_eq!(sold.count(), 2);
 }
 
@@ -126,7 +175,7 @@ async fn publish_without_handlers_succeeds() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, json!({}));
+    assert_eq!(body, json!({"payload": null}));
 }
 
 #[tokio::test]
