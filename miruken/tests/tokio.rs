@@ -1120,12 +1120,12 @@ mod greedy {
     }
 }
 
-// --- async effects on `rt::TokioSpawn` -----------------------------------------------
+// --- async and detached effects on `rt::TokioSpawn` ----------------------------------
 
 #[cfg(feature = "tokio")]
 mod spawn {
     use super::*;
-    use miruken::effect::Async;
+    use miruken::effect::{Async, Detached};
     use miruken::{handles, rt, Effect, Effects, HandleContext};
     use tokio::sync::Notify;
 
@@ -1149,7 +1149,7 @@ mod spawn {
 
     #[handles]
     fn go(cmd: &Go) -> Effects {
-        Effects::none().effect(Async::new(Signal {
+        Effects::none().effect(Detached::new(Signal {
             start: cmd.0.clone(),
             done: cmd.1.clone(),
             count: cmd.2.clone(),
@@ -1157,7 +1157,7 @@ mod spawn {
     }
 
     #[tokio::test]
-    async fn async_effects_run_on_tokio() {
+    async fn detached_effects_run_on_tokio() {
         let ctx = Setup::new().install(rt::TokioSpawn).handler::<go>().build();
         let cmd = Go(Arc::default(), Arc::default(), Arc::default());
         // The effect waits for `start`, so this would hang if the call awaited it.
@@ -1166,6 +1166,39 @@ mod spawn {
         cmd.0.notify_one();
         cmd.1.notified().await;
         assert_eq!(cmd.2.load(Ordering::SeqCst), 1);
+    }
+
+    /// Blocks its thread until every effect sharing the barrier does, then counts.
+    struct Meet(Arc<std::sync::Barrier>, Arc<AtomicUsize>);
+
+    impl Effect for Meet {
+        async fn apply(&self, _ctx: &HandleContext<'_>) -> Result<(), Error> {
+            self.0.wait();
+            self.1.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct MeetUp(Arc<AtomicUsize>);
+
+    #[handles]
+    fn meet_up(cmd: &MeetUp) -> Effects {
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        Effects::none()
+            .effect(Async::new(Meet(barrier.clone(), cmd.0.clone())))
+            .effect(Async::new(Meet(barrier, cmd.0.clone())))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn async_effects_that_block_overlap_on_tokio() {
+        let ctx = Setup::new()
+            .install(rt::TokioSpawn)
+            .handler::<meet_up>()
+            .build();
+        let cmd = MeetUp(Arc::default());
+        // Without a thread for each, the first effect would block the second forever.
+        ctx.command(&cmd).await.unwrap();
+        assert_eq!(cmd.0.load(Ordering::SeqCst), 2);
     }
 }
 

@@ -65,9 +65,13 @@ pub enum Error {
     AwaitedInBatch,
     /// A batched route request got no response.
     MissingResponse,
-    /// An [`effect::Async`](crate::effect::Async) effect found no
+    /// An [`effect::Async`](crate::effect::Async) or
+    /// [`effect::Detached`](crate::effect::Detached) effect found no
     /// [`Spawn`](crate::rt::Spawn) service to run on.
     NoSpawner,
+    /// The [`Spawn`](crate::rt::Spawn) service dropped an
+    /// [`effect::Async`](crate::effect::Async) effect before it finished.
+    EffectDropped,
     /// Every [`Bootstrap`](crate::Bootstrap)'s startup or shutdown (`operation`) together
     /// took longer than allowed.
     Timeout {
@@ -231,6 +235,9 @@ impl fmt::Display for Error {
                 "no `rt::Spawn` service to run an async effect; install `rt::TokioSpawn` \
                  (`tokio` feature) or provide a `dyn Spawn`",
             ),
+            Error::EffectDropped => {
+                f.write_str("the `rt::Spawn` service dropped an async effect before it finished")
+            }
             Error::Timeout { operation, after } => {
                 write!(f, "{operation} timed out after {after:?}")
             }

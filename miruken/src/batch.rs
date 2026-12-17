@@ -156,9 +156,10 @@ fn is_configuring(id: u64) -> bool {
     CONFIGURING.with(|c| c.borrow().contains(&id))
 }
 
-/// Polls a batch's configure future with the batch marked as configuring.
+/// Polls a future with `ids` marked as configuring: a batch's configure future, or
+/// spawned work it waits for.
 struct Configuring<F> {
-    id: u64,
+    ids: Vec<u64>,
     future: Pin<Box<F>>,
 }
 
@@ -166,15 +167,29 @@ impl<F: Future> Future for Configuring<F> {
     type Output = F::Output;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
-        struct Pop;
-        impl Drop for Pop {
+        /// Unmarks them again, down to the number marked before.
+        struct Restore(usize);
+        impl Drop for Restore {
             fn drop(&mut self) {
-                CONFIGURING.with(|c| c.borrow_mut().pop());
+                CONFIGURING.with(|c| c.borrow_mut().truncate(self.0));
             }
         }
-        CONFIGURING.with(|c| c.borrow_mut().push(self.id));
-        let _pop = Pop;
+        let _restore = CONFIGURING.with(|c| {
+            let mut configuring = c.borrow_mut();
+            let before = configuring.len();
+            configuring.extend_from_slice(&self.ids);
+            Restore(before)
+        });
         self.future.as_mut().poll(cx)
+    }
+}
+
+/// `future` for another thread, while a batch being configured here waits for it: a
+/// [`Deferred`] of that batch awaited in it is still reported instead of hanging.
+pub(crate) fn in_current_batches<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    Configuring {
+        ids: CONFIGURING.with(|c| c.borrow().clone()),
+        future: Box::pin(future),
     }
 }
 
@@ -309,7 +324,7 @@ impl Composer {
     {
         let state = BatchState::new(tags.into_iter().collect());
         let output = Configuring {
-            id: state.id,
+            ids: vec![state.id],
             future: Box::pin(configure(self.with_batch(Some(state.clone())))),
         }
         .await;

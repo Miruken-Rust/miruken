@@ -114,8 +114,9 @@ pub(crate) async fn timeout<F: Future>(
 }
 
 /// Runs futures in the background. The crate doesn't depend on an async runtime, so
-/// [`effect::Async`](crate::effect::Async) resolves a `dyn Spawn` through the composer:
-/// install `TokioSpawn` (`tokio` feature), or provide your own.
+/// [`effect::Async`](crate::effect::Async) and [`effect::Detached`](crate::effect::Detached)
+/// resolve a `dyn Spawn` through the composer: install `TokioSpawn` (`tokio` feature), or
+/// provide your own.
 ///
 /// ```
 /// use std::sync::Arc;

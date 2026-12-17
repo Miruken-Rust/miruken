@@ -59,7 +59,7 @@ assert_eq!(reply, "Hello World");
 | Per-call builders (Go's `BuildUp`): `with`, `with_handler(s)`, mutable handler lists, call semantics (`broadcast`, `best_effort`, `notify`), options (`#[derive(Options)]`, `with_options`, `FromOptions`), per-call filters and interceptors | Done |
 | Open providers (`#[provides(any)]`) | Done |
 | Custom policies; built-in `Maps` (formats with direction, params and rules; `map_into`, `map_all`) and `Creates` (by type or string keys); greedy `request_all` | Done (pattern formats: `regex` feature) |
-| Effects and cascades; background (`Async`) and concurrent (`Group`) effects | Done (`tokio` feature for the tokio spawner) |
+| Effects and cascades; spawned (`Async`), background (`Detached`) and concurrent (`Group`) effects | Done (`tokio` feature for the tokio spawner) |
 | Batching, with completion results | Done |
 | Validation (`validates`), with self-validating types and outcomes kept on the source; adapters for the `validator` and `garde` crates | Done (`validator`, `garde` features) |
 | Role attributes on free functions (`#[handles]`, `#[provides]`, `#[maps]`, `#[validates]`, ..) | Done |
@@ -100,7 +100,7 @@ miruken-rs/
 │   │   ├── setup.rs        Setup builder, Registry
 │   │   ├── feature.rs      Feature (closures, tuples and Vecs included), DynFeature
 │   │   ├── bootstrap.rs    Bootstrap, BootstrapOptions, Setup::start, Context::shutdown
-│   │   ├── effect.rs       Effect, Effects<T>, Cascade, Async, Group, ensure
+│   │   ├── effect.rs       Effect, Effects<T>, Cascade, Async, Detached, Group, ensure
 │   │   ├── batch.rs        Composer::batch, batch_with_results, Batcher, Deferred/Fulfill
 │   │   ├── validates.rs    Go's validates package: Validates policy, Validation, Outcome, filter
 │   │   ├── validates/
@@ -945,12 +945,18 @@ fn reserve(&self, cmd: &ReserveSeats) -> Effects<Reservation> {
   collection. Unlike effects added one by one, a group starts all of its effects even if one fails at once. It waits
   for all of them, then fails with the first failure. `effect::ensure(e)` erases an effect's type, so a collection
   can mix them.
-- **In the background** (Go's `effect.Async`): `.effect(Async::new(SendEmail { .. }).on_error(|e| ..))` lets
-  the call finish without waiting. It needs an `rt::Spawn` service: `Setup::install(rt::TokioSpawn)` (`tokio`
-  feature), or your own `#[provides]` returning `Arc<dyn Spawn>`; without one the call fails with
-  `Error::NoSpawner`. The effect outlives the call, so its `HandleContext` has no input and is outside any
-  batch. Its failure can't fail the call: it goes to `on_error`, else to a `tracing` error (`logs` feature),
-  else nowhere.
+- **On another thread** (Go's `effect.Async`): `.effect(Async::new(WriteReport { .. }))` runs the effect on an
+  `rt::Spawn` service. The call waits for it and fails if it does. Effects that wait overlap anyway; use `Async` for
+  one that blocks its thread or computes for long, so it doesn't hold up the others.
+- **In the background:** `.effect(Detached::new(SendEmail { .. }).on_error(|e| ..))` lets the call finish without
+  waiting. Its failure can't fail the call: it goes to `on_error`, else to a `tracing` error (`logs` feature), else
+  nowhere.
+- `Async` and `Detached` need an `rt::Spawn` service: `Setup::install(rt::TokioSpawn)` (`tokio` feature), or your own
+  `#[provides]` returning `Arc<dyn Spawn>`. Without one the call fails with `Error::NoSpawner`. Their `HandleContext`
+  has no input, because a spawned effect can't borrow from the call, so put what it needs in the effect.
+- An `Async` effect that panics fails the call with `api::Panicked`, and one its spawner drops with
+  `Error::EffectDropped`. It stays in the call's batch, while a `Detached` one is outside any batch. Cancelling the
+  call doesn't stop an effect that was already spawned.
 
 ### Batching
 
@@ -1691,7 +1697,7 @@ ctx.shutdown().await?;
 | A handler returning a promise counts as handled at once, so a call that isn't greedy never tries the next handler, even if the promise is rejected as not handled | Handlers are tried one at a time: the next one is tried when the first turns out, after waiting, not to handle the callback | the port knows the answer before it goes on; only greedy calls overlap |
 | `maps.All` with a mapper returning a promise overlaps the elements, then panics (`index out of range`) | `map_all` overlaps them and returns the results in order | looks like a Go bug |
 | `promise.Promise[T]` | `async fn` / `Future`; `Deferred<T>` for batching | native async |
-| `effect.Async(ctx, e)` returns a promise the callback still waits for | `effect::Async` on an `rt::Spawn` service; the call doesn't wait, failures go to `on_error` | awaited effects are already async; the core has no runtime to spawn on |
+| `effect.Async(ctx, e)` starts a goroutine, and the effect sees the whole `HandleContext` | `effect::Async` needs an `rt::Spawn` service, and its context has no input; `effect::Detached` (not in Go) isn't waited for | the core has no runtime to spawn on, and a spawned future can't borrow from the call |
 | `effect.Ensure(any)` fails at runtime | `effect::ensure(e)` for an `impl Effect`; anything else is a compile error | |
 | govalidator / play-validator adapters | `validates::validator` and `validates::garde` adapters (features), registered per type | Rust's validation crates are `validator` and `garde`; traits can't be detected at runtime |
 | `Context.End(reason any)`, `Unwind(reason)`, `Children()` | `end_with(EndReason)`, `unwind()` (always `Unwound`), `children()` | a reason is an enum with a `Custom` case; children are held weakly, so a dropped child leaves the list (Go keeps them until they end); `NewChild` on an ended context starts the child ended instead of panicking |
@@ -1856,7 +1862,7 @@ ctx.shutdown().await?;
   id, and those of raw handlers, trait object parameters and handlers added to a context later. Register them
   on the `ApiSchema`. It describes json bodies only.
 - `Server` drops a handler that runs past `write_timeout` (2 seconds by default) where it awaits, as axum does
-  when the client leaves, so work that must finish belongs in an `effect::Async`. It serves http/1.1 only.
+  when the client leaves, so work that must finish belongs in an `effect::Detached`. It serves http/1.1 only.
 - `read_multipart` takes the whole body in memory (`multer` streams, but the port feeds it one chunk), and a
   media type with backslash-escaped quotes in a parameter can't be parsed (the `mime` crate rejects them;
   `format_media_type` writes them correctly).
@@ -1890,7 +1896,7 @@ ctx.shutdown().await?;
 | `tests/maps.rs` (19) | port of Go's maps test: `It` (Out, Into in place, IntoPtr as a returned value replacing the target, Open with an `Instance` result, ToMap, FromMap, Format with `to`/`from` and `map_into` under a `Format` constraint, All, Invalid as invalid formats), `Format` (StartsWith, EndsWith, Pattern with the `regex` feature); direction, formats vs plain maps, params, `*` on bindings and calls, parsing, `map_into` with nothing to map, `Format::to` panicking |
 | `tests/request_all.rs` (6) | `request_all`: every response in order (several per handler, commands adding nothing), nothing handling, only commands (empty), a wrong response type, a failure (Go's `ExecuteAll` error case); `PolicyCall::request_all` for a custom policy and `Maps`, wrong variance |
 | `tests/creates.rs` (9) | port of Go's creates test (Invariant, Key, InferKey, MultipleKeys, MultipleKeyCallbacks); a keyed binding answering only its key, repeated keys on `#[provides]`, `Scheduler`'s api types (Go's `Scheduler.New`), a type that creates itself (Go's Infer and Returns Promise) |
-| `tests/effects.rs` (35) | ports of Go's cascade test (reservations, also through `send` and `post`) and effect test (single, multiple, errors); effects that don't wait run in order and a failure stops the next, started effects finish after a failure, a failed message stops its cascade; groups (concurrent, first failure after all finish), `ensure` mixing types; `Async` (runs after the call, what it sees of it, `on_error`, services, no spawner); publish (with no handler, a failing one, next to commands, through another composer), custom effects, skipping, failures, provider cascades, `Cascade::with_handler`, `Cascade::with_constraint` (commands, greedy, events, no match, several, with `with_handler`, not in nested calls), a publish going on after an unhandled cascade |
+| `tests/effects.rs` (44) | ports of Go's cascade test (reservations, also through `send` and `post`) and effect test (single, multiple, errors); effects that don't wait run in order and a failure stops the next, started effects finish after a failure, a failed message stops its cascade; groups (concurrent, first failure after all finish), `ensure` mixing types; `Detached` (runs after the call, what it sees of it, `on_error`, services, no spawner); `Async` (finishes before the call, on another thread, fails it, a panic, dropped by its spawner, no spawner, stays in the batch, awaiting its own batch, dependency cycles); publish (with no handler, a failing one, next to commands, through another composer), custom effects, skipping, failures, provider cascades, `Cascade::with_handler`, `Cascade::with_constraint` (commands, greedy, events, no match, several, with `with_handler`, not in nested calls), a publish going on after an unhandled cascade |
 | `tests/batch.rs` (17) | port of Go's batch test, completion results (order, tags, none when the batch fails), deferred results, failures, no batch after completion, await-inside guard, `no_batch`, batch tags, batchers that are also handlers |
 | `tests/validates.rs` (20) | port of Go's validates test: `Outcome` paths and formatting, groups, the filter, output validation, the outcome set on the source, self-validating types (`validate_me`, an open validator on `&dyn ValidateMe`) |
 | `tests/validates_validator.rs` (7) | `validator` adapter (feature): field, nested and list paths, message/code, alongside `#[validates]`, a failure stops later validators, other types ignored, the filter; Go's `play` users, with attributes and with a hand-written `Validate` |
@@ -1898,7 +1904,7 @@ ctx.shutdown().await?;
 | `tests/api.rs` (31) | port of Go's api tests: post/send/publish (panics, publish to all), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access; not created implicitly; the same by key, injected with `#[key]`), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes and their `RouteReply`s) |
 | `tests/json.rs` (36) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding, untyped arrays into `Vec<Instance>`), the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes), nested `json::Any`/`Poly<T>` fields (exact round trips, `$type`/`$values`, unknown ids, unregistered types, wrong ids, inside a message payload, outside the codec) and `Poly<dyn Trait>` fields (round trip with trait calls, a type without the cast, an unregistered concrete type); type ids from `#[creates]` `JsonType`s (several keys, `*id`, `[]id`, `$type`, nested, in messages, ids nothing creates); Go's primitive ids round-tripping; `Vec<json::Any>` as `[]interface {}` |
 | `tests/timespan.rs` (6) | Go's log format both ways, days, precision, shorter forms, rejected text, json |
-| `tests/tokio.rs` (37) | tokio multi-threaded runtime: an `Async` effect on `TokioSpawn` (`tokio` feature); handlers awaiting tokio timers, a `single` built once across 32 spawned tasks, batch `Deferred`s awaited after the batch, the await-inside-batch guard after the task may have moved threads, overlapping `concurrent` requests, effects and cascaded commands; `single`, `scoped` and `rooted` instances built by two tasks that need each other are a cycle (nested constructions and sibling contexts too), a diamond isn't, a cancelled wait can be retried; overlapping dependencies of a method, a constructor and an `#[init]`, next to a `#[resolver]`, the first failure in parameter order, two that need each other; overlapping handlers of `command_all`, `publish` and `broadcast`, in one type, two contexts, layers and inferred instances, providers of `resolve_all` and elements of `map_all`; a stop or failure before and after waiting, failures combined in order, calls that aren't greedy staying one at a time |
+| `tests/tokio.rs` (38) | tokio multi-threaded runtime: a `Detached` effect, and two `Async` effects that block at the same time, on `TokioSpawn` (`tokio` feature); handlers awaiting tokio timers, a `single` built once across 32 spawned tasks, batch `Deferred`s awaited after the batch, the await-inside-batch guard after the task may have moved threads, overlapping `concurrent` requests, effects and cascaded commands; `single`, `scoped` and `rooted` instances built by two tasks that need each other are a cycle (nested constructions and sibling contexts too), a diamond isn't, a cancelled wait can be retried; overlapping dependencies of a method, a constructor and an `#[init]`, next to a `#[resolver]`, the first failure in parameter order, two that need each other; overlapping handlers of `command_all`, `publish` and `broadcast`, in one type, two contexts, layers and inferred instances, providers of `resolve_all` and elements of `map_all`; a stop or failure before and after waiting, failures combined in order, calls that aren't greedy staying one at a time |
 | `tests/functions.rs` (8) | role attributes on free functions: handles with injection, provides with `single`, async, `#[maps]`, `#[validates]`, `#[filter]` stacking, calling the function through its type, discovery |
 | `tests/stateless.rs` (6) | methods without `&self`: handles, provides, `#[maps]` and `#[creates]`, async, and the same construction and `single` lifestyle behaviour as with `&self` |
 | `tests/logs.rs` (19) | `logs` feature: "handling"/"completed" inside a `miruken.handle` span with the handler and callback fields, "failed" with the error, handler events nested in the span, no span for `provides`, configurable span level, nothing without the feature installed; port of the rest of Go's log test (`Logger` in constructors, methods, async methods and functions; Suppressed), nested handlers' own loggers, verbosity levels, errors, logger spans, `Verbosity` metadata over the handler's over the feature's, failures always logged |
@@ -2287,6 +2293,8 @@ The macro is in `miruken-macros/src/lib.rs`:
   locks are recovered with `PoisonError::into_inner`.
 - **Batches:** a `Deferred` awaited inside its own batch returns `Error::AwaitedInBatch` (a thread-local
   guard). `Deferred` is `IntoFuture`, so returning one from an async block doesn't trip clippy.
+  Wrap a future that is spawned while the call waits for it in `batch::in_current_batches`, so the guard still
+  works on its thread.
 - `pub(crate)` APIs (`dispatch_callback`, `HandlerDescriptor::dispatch`, the json `Codec`, `Scope`) are
   **not** available to other crates such as `miruken-http`. If a task there needs one, add a small public
   wrapper in `miruken`.
@@ -4271,7 +4279,29 @@ reader).
   `Barrier` of 2, so they finish only if the handlers overlap. One checks that two handlers of a call whose singles
   need each other fail with `Error::Cycle` (M4) and don't hang.
 
+### 83. M8: `effect::Async` is waited for, as in Go
+
+- **Request.** TASKS.md M8: a call waits for its `Async` effects and fails when they do; running an effect in the
+  background gets a name of its own.
+- **Decisions.**
+  - The old `Async` is now `effect::Detached`, unchanged: `on_error`, its detached context, `Error::NoSpawner`.
+  - The new `Async` spawns its effect and awaits a oneshot channel. A panic becomes `api::Panicked` (operation
+    `effect`), as in `post` and `send`. A spawner that drops the effect is the new `Error::EffectDropped`.
+  - Its context has no input or attachment, like `Detached`'s: what is spawned must be `'static`. Go passes the whole
+    context. Recorded in Differences.
+  - The call waits, so the effect stays part of it. Its composer keeps the batch and the resolution chain, unlike
+    `Detached`'s.
+- **Problems.** Two checks that report a hang had to follow the effect to its thread. Dependency cycles are found
+  on the composer's resolution chain, so keeping it was enough. `Error::AwaitedInBatch` relies on a thread-local, so
+  `batch::in_current_batches` marks the same batches while the spawned effect is polled.
+  The expected output of `tests/ui/effect_not_an_effect.rs` changed: with a fifth `Effect` type, rustc lists them in a
+  shorter form.
+- **This is a breaking change:** uses of `Async` become `Detached`. An `Async` without `on_error` still compiles, but
+  the call now waits for it.
+- **Verification:** the five CI commands pass, with 10 new tests. The tokio one runs two effects that block on
+  a `Barrier` of 2, so it finishes only if each has a thread.
+
 ### Possible next steps
 
-Tasks M8 to M12 in [TASKS.md](TASKS.md) close the remaining behaviour differences from miruken-go. Do them before
+Tasks M9 to M12 in [TASKS.md](TASKS.md) close the remaining behaviour differences from miruken-go. Do them before
 optimizing. The rest needs a decision from the project owner first (its "Decisions needed" section).

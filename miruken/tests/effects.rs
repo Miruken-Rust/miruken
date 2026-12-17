@@ -10,12 +10,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use common::*;
+use miruken::api::Panicked;
 use miruken::constraint::{Metadata, Named};
-use miruken::effect::{ensure, Async, Group};
+use miruken::effect::{ensure, AnyEffect, Async, Detached, Group};
 use miruken::rt::Spawn;
 use miruken::{
-    block_on, handler, handles, provides, BoxFuture, Cascade, Composer, Effect, Effects, Error,
-    HandleContext, Setup,
+    block_on, handler, handles, provides, Batcher, BoxFuture, Cascade, Composer, Deferred, Effect,
+    Effects, Error, Fulfill, HandleContext, Setup,
 };
 
 // --- the Go cascade test: reservations and seat inventory --------------------------------
@@ -1196,7 +1197,7 @@ fn ensure_mixes_effect_types() {
     assert!(err.to_string().contains("not handled"), "{err}");
 }
 
-// --- async effects ---------------------------------------------------------------------------
+// --- detached effects ------------------------------------------------------------------------
 
 /// Holds spawned futures until the test runs them.
 #[derive(Default)]
@@ -1229,7 +1230,7 @@ impl SpawnQueue {
 
 struct Audit(&'static str);
 
-/// Records what an async effect sees of its call.
+/// Records what a detached effect sees of its call.
 struct Snapshot(Log);
 
 impl Effect for Snapshot {
@@ -1249,11 +1250,11 @@ struct Background(Log);
 #[handles]
 #[meta(Audit("audited"))]
 fn background(cmd: &Background) -> Effects<&'static str> {
-    Effects::new("done").effect(Async::new(Snapshot(cmd.0.clone())))
+    Effects::new("done").effect(Detached::new(Snapshot(cmd.0.clone())))
 }
 
 #[test]
-fn async_effects_run_after_the_call() {
+fn detached_effects_run_after_the_call() {
     let queue = Arc::new(Queue::default());
     let ctx = Setup::new()
         .handler::<background>()
@@ -1283,14 +1284,14 @@ fn fail_later(cmd: &FailLater) -> Effects {
     let errors = cmd.0.clone();
     Effects::none()
         .effect(
-            Async::new(Step("step", Log::default(), true))
+            Detached::new(Step("step", Log::default(), true))
                 .on_error(move |e| errors.lock().unwrap().push(e.to_string())),
         )
-        .effect(Async::new(Step("unobserved", Log::default(), true)))
+        .effect(Detached::new(Step("unobserved", Log::default(), true)))
 }
 
 #[test]
-fn async_effects_report_failures_to_on_error() {
+fn detached_effects_report_failures_to_on_error() {
     let queue = Arc::new(Queue::default());
     let ctx = Setup::new()
         .handler::<fail_later>()
@@ -1303,17 +1304,17 @@ fn async_effects_report_failures_to_on_error() {
 }
 
 #[test]
-fn async_effects_need_a_spawner() {
+fn detached_effects_need_a_spawner() {
     let ctx = Setup::new().handler::<background>().build();
     let err = block_on(ctx.request::<&str>(&Background(Log::default()))).unwrap_err();
     assert!(matches!(err, Error::NoSpawner), "{err:?}");
     assert!(err.to_string().contains("TokioSpawn"), "{err}");
 }
 
-/// An async effect can use services through its composer.
+/// A detached effect can use services through its composer.
 #[handles]
 fn confirm_later(confirm: &ConfirmAccount) -> Effects {
-    Effects::none().effect(Async::new(SendMail {
+    Effects::none().effect(Detached::new(SendMail {
         to: confirm.1.into(),
         msg: confirm.0.into(),
     }))
@@ -1331,7 +1332,7 @@ fn thread_spawner() -> Arc<dyn Spawn> {
 }
 
 #[test]
-fn async_effects_resolve_services() {
+fn detached_effects_resolve_services() {
     let ctx = Setup::new()
         .handler::<confirm_later>()
         .handler::<thread_spawner>()
@@ -1341,4 +1342,200 @@ fn async_effects_resolve_services() {
     block_on(composer.command(&ConfirmAccount("hi", "a@b.c"))).unwrap();
     let mailer = block_on(ctx.require::<Mailer>()).unwrap();
     assert_eq!(mailer.0.lock().unwrap()["a@b.c"], "hi");
+}
+
+// --- async effects ---------------------------------------------------------------------------
+
+/// Runs each future on a thread of its own, without waiting for it.
+#[provides(single)]
+fn threads() -> Arc<dyn Spawn> {
+    struct Threads;
+    impl Spawn for Threads {
+        fn spawn(&self, future: BoxFuture<'static, ()>) {
+            std::thread::spawn(|| block_on(future));
+        }
+    }
+    Arc::new(Threads)
+}
+
+/// Returns `0` with the effect `1`, run as [`Async`].
+struct Await(&'static str, AnyEffect);
+
+#[handles]
+#[meta(Audit("awaited"))]
+fn await_effect(cmd: &Await) -> Effects<&'static str> {
+    Effects::new(cmd.0).effect(Async::new(cmd.1.clone()))
+}
+
+/// Runs `effect` as [`Async`], on threads.
+fn run_async(effect: impl Effect) -> Result<&'static str, Error> {
+    let ctx = Setup::new()
+        .handler::<await_effect>()
+        .handler::<threads>()
+        .build();
+    block_on(ctx.request(&Await("done", ensure(effect))))
+}
+
+/// Blocks its thread for a while, then logs the thread's id.
+struct Block(Log);
+
+impl Effect for Block {
+    async fn apply(&self, _ctx: &HandleContext<'_>) -> Result<(), Error> {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let id = format!("{:?}", std::thread::current().id());
+        self.0.lock().unwrap().push(id);
+        Ok(())
+    }
+}
+
+#[test]
+fn async_effects_finish_before_the_call() {
+    let log = Log::default();
+    assert_eq!(run_async(Block(log.clone())).unwrap(), "done");
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 1);
+    assert_ne!(log[0], format!("{:?}", std::thread::current().id()));
+}
+
+#[test]
+fn async_effects_fail_the_call() {
+    let err = run_async(Step("step", Log::default(), true)).unwrap_err();
+    assert_eq!(err.to_string(), "step failed");
+}
+
+#[test]
+fn async_effects_fail_the_call_hard() {
+    // Nothing handles the cascaded command, but the handler still matched.
+    let err = run_async(Cascade::new().command(Baz)).unwrap_err();
+    assert!(matches!(err, Error::Failed(_)), "{err:?}");
+    assert!(err.to_string().contains("not handled"), "{err}");
+}
+
+struct Panics;
+
+impl Effect for Panics {
+    async fn apply(&self, _ctx: &HandleContext<'_>) -> Result<(), Error> {
+        panic!("boom")
+    }
+}
+
+#[test]
+fn async_effects_report_a_panic() {
+    let err = run_async(Panics).unwrap_err();
+    let Error::Failed(cause) = &err else {
+        panic!("{err:?}");
+    };
+    let panicked = cause.downcast_ref::<Panicked>().unwrap();
+    assert_eq!((panicked.operation, &*panicked.message), ("effect", "boom"));
+}
+
+#[provides(single)]
+fn dropping_spawner() -> Arc<dyn Spawn> {
+    struct Drops;
+    impl Spawn for Drops {
+        fn spawn(&self, _future: BoxFuture<'static, ()>) {}
+    }
+    Arc::new(Drops)
+}
+
+#[test]
+fn async_effects_dropped_by_the_spawner_fail_the_call() {
+    let ctx = Setup::new()
+        .handler::<await_effect>()
+        .handler::<dropping_spawner>()
+        .build();
+    let cmd = Await("done", ensure(Block(Log::default())));
+    let err = block_on(ctx.request::<&str>(&cmd)).unwrap_err();
+    assert!(matches!(err, Error::EffectDropped), "{err:?}");
+}
+
+#[test]
+fn async_effects_need_a_spawner() {
+    let ctx = Setup::new().handler::<await_effect>().build();
+    let cmd = Await("done", ensure(Block(Log::default())));
+    let err = block_on(ctx.request::<&str>(&cmd)).unwrap_err();
+    assert!(matches!(err, Error::NoSpawner), "{err:?}");
+}
+
+#[test]
+fn async_effects_stay_in_the_batch_of_the_call() {
+    let ctx = Setup::new()
+        .handler::<await_effect>()
+        .handler::<threads>()
+        .build();
+    let log = Log::default();
+    let cmd = Await("done", ensure(Snapshot(log.clone())));
+    let cmd = &cmd;
+    block_on(ctx.batch(|batch| async move { batch.request::<&str>(cmd).await }))
+        .unwrap()
+        .unwrap();
+    let log = log.lock().unwrap();
+    assert_eq!(log[0], "await_effect");
+    assert_eq!(log[2..], ["awaited", "input=false", "batching=true"]);
+}
+
+/// Holds what settles at the end of the batch.
+#[derive(Default)]
+struct Pending(Mutex<Vec<Fulfill<()>>>);
+
+impl Batcher for Pending {
+    type Output = ();
+
+    async fn complete(&self, _composer: &Composer) -> Result<(), Error> {
+        let pending = std::mem::take(&mut *self.0.lock().unwrap());
+        pending.into_iter().for_each(|fulfill| fulfill.resolve(()));
+        Ok(())
+    }
+}
+
+/// Awaits a result of the batch the call is in.
+struct AwaitBatched;
+
+impl Effect for AwaitBatched {
+    async fn apply(&self, ctx: &HandleContext<'_>) -> Result<(), Error> {
+        let (fulfill, deferred) = Deferred::new();
+        let pending = ctx.composer().batcher::<Pending>().unwrap();
+        pending.0.lock().unwrap().push(fulfill);
+        deferred.await
+    }
+}
+
+#[test]
+fn async_effects_cannot_await_their_own_batch() {
+    let ctx = Setup::new()
+        .handler::<await_effect>()
+        .handler::<threads>()
+        .build();
+    let cmd = Await("done", ensure(AwaitBatched));
+    let cmd = &cmd;
+    let result = block_on(ctx.batch(|batch| async move { batch.request::<&str>(cmd).await }));
+    let err = result.unwrap().unwrap_err();
+    assert!(matches!(err, Error::AwaitedInBatch), "{err:?}");
+}
+
+struct Selfish;
+
+/// Needs the `Selfish` whose provider returned it.
+struct NeedSelfish;
+
+impl Effect for NeedSelfish {
+    async fn apply(&self, ctx: &HandleContext<'_>) -> Result<(), Error> {
+        ctx.composer().require::<Selfish>().await.map(|_| ())
+    }
+}
+
+#[provides(single)]
+fn selfish() -> Effects<Selfish> {
+    Effects::new(Selfish).effect(Async::new(NeedSelfish))
+}
+
+#[test]
+fn async_effects_find_dependency_cycles() {
+    let ctx = Setup::new()
+        .handler::<selfish>()
+        .handler::<threads>()
+        .build();
+    let err = block_on(ctx.require::<Selfish>()).err().unwrap();
+    assert!(err.to_string().contains("Selfish"), "{err}");
+    assert!(err.to_string().contains("cycl"), "{err}");
 }

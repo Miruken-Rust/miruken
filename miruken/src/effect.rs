@@ -1,17 +1,22 @@
 //! Effects: what a handler asks to be done after it succeeds (Go's `effect.go` and
 //! `effect` package).
 //!
-//! Return them with [`Effects`]. [`Async`] runs one in the background, [`Group`] runs
-//! several at the same time, and [`ensure`] erases an effect's type.
+//! Return them with [`Effects`]. [`Async`] runs one on another thread, [`Detached`] runs
+//! one in the background, [`Group`] runs several at the same time, and [`ensure`] erases
+//! an effect's type.
 
 use std::any::Any;
 use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 
+use futures::channel::oneshot;
+
+use crate::api::guarded;
+use crate::batch::in_current_batches;
 use crate::layer::Layer;
 use crate::rt::{overlap, Spawn};
-use crate::{BoxFuture, Composer, Constraint, Error, HandleContext};
+use crate::{Binding, BoxFuture, Callback, Composer, Constraint, Error, HandleContext};
 
 /// An action performed after a handler method succeeds (Go's `miruken.Effect`):
 /// usually I/O such as saving, sending or publishing. Return effects with
@@ -422,10 +427,108 @@ impl fmt::Debug for Group {
     }
 }
 
+/// What a spawned effect sees of the call that returned it: a copy of its
+/// [`HandleContext`], without what the callback borrows.
+struct Spawned {
+    composer: Composer,
+    callback: Callback<'static>,
+    binding: Binding,
+    handler: &'static str,
+    greedy: bool,
+}
+
+impl Spawned {
+    fn new(ctx: &HandleContext<'_>, composer: Composer) -> Self {
+        Spawned {
+            composer,
+            callback: ctx.callback().detached(),
+            binding: ctx.binding().detached(),
+            handler: ctx.handler(),
+            greedy: ctx.greedy(),
+        }
+    }
+
+    async fn spawner(&self) -> Result<Arc<dyn Spawn>, Error> {
+        self.composer
+            .resolve::<dyn Spawn>()
+            .await?
+            .ok_or(Error::NoSpawner)
+    }
+
+    async fn apply(&self, effect: &AnyEffect) -> Result<(), Error> {
+        let Spawned {
+            composer,
+            callback,
+            binding,
+            handler,
+            greedy,
+        } = self;
+        let ctx = HandleContext::new(callback, binding, handler, composer, *greedy);
+        effect.apply(&ctx).await
+    }
+}
+
+/// Runs an effect on the [`Spawn`] service and waits for it: the callback finishes after
+/// it does, and fails if it fails (Go's `effect.Async`). For an effect the callback
+/// doesn't wait for, use [`Detached`].
+///
+/// Effects that wait overlap without it. What it adds is another thread, if the service
+/// has one, as Go's goroutine does: an effect that blocks its thread or computes for long
+/// doesn't hold up the effects next to it, or the rest of the caller's task.
+///
+/// It needs a [`Spawn`] service, such as `rt::TokioSpawn` (`tokio` feature); without
+/// one the callback fails with [`Error::NoSpawner`]. An effect that panics fails the
+/// callback with [`Panicked`](crate::api::Panicked), and one that the service drops before
+/// it finishes (a runtime shutting down, say) with [`Error::EffectDropped`].
+///
+/// The effect can't borrow from the call, so it gets a copy of the [`HandleContext`]
+/// whose callback has no input or attachment. Put what it needs in the effect itself.
+/// Once spawned, it runs to its end even if the call is cancelled.
+///
+/// ```ignore
+/// Effects::new(id).effect(Async::new(WriteReport { path }))
+/// ```
+#[derive(Clone)]
+#[must_use = "effects only run when returned from a handler method"]
+pub struct Async {
+    effect: AnyEffect,
+}
+
+impl Async {
+    pub fn new(effect: impl Effect) -> Self {
+        Async {
+            effect: ensure(effect),
+        }
+    }
+}
+
+impl Effect for Async {
+    async fn apply(&self, ctx: &HandleContext<'_>) -> Result<(), Error> {
+        // The call waits, so the effect stays part of it: its composer keeps the batch,
+        // and the resolution chain that finds dependency cycles.
+        let spawned = Spawned::new(ctx, ctx.composer().clone());
+        let spawner = spawned.spawner().await?;
+        let effect = self.effect.clone();
+        let (finished, result) = oneshot::channel();
+        spawner.spawn(Box::pin(in_current_batches(async move {
+            let result = guarded("effect", spawned.apply(&effect)).await;
+            // Nobody listens if the call was cancelled.
+            let _ = finished.send(result);
+        })));
+        result.await.unwrap_or(Err(Error::EffectDropped))
+    }
+}
+
+impl fmt::Debug for Async {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Async").finish_non_exhaustive()
+    }
+}
+
 type OnError = Arc<dyn Fn(Error) + Send + Sync>;
 
-/// Runs an effect in the background: the callback finishes without waiting for it
-/// (Go's `effect.Async`).
+/// Runs an effect in the background: the callback finishes without waiting for it. Go has
+/// no counterpart; its `effect.Async` is [`Async`], which the callback waits for.
 ///
 /// It needs a [`Spawn`] service, such as `rt::TokioSpawn` (`tokio` feature); without
 /// one the callback fails with [`Error::NoSpawner`].
@@ -433,22 +536,22 @@ type OnError = Arc<dyn Fn(Error) + Send + Sync>;
 /// The effect outlives the call, so it gets a copy of the [`HandleContext`] whose
 /// callback has no input or attachment, and whose composer is outside any batch. Put
 /// what it needs in the effect itself. It also can't fail the callback: handle its
-/// failure with [`on_error`](Async::on_error). Otherwise the `logs` feature logs it,
+/// failure with [`on_error`](Detached::on_error). Otherwise the `logs` feature logs it,
 /// and without that feature it is dropped.
 ///
 /// ```ignore
-/// Effects::new(id).effect(Async::new(SendEmail { to }).on_error(|e| eprintln!("{e}")))
+/// Effects::new(id).effect(Detached::new(SendEmail { to }).on_error(|e| eprintln!("{e}")))
 /// ```
 #[derive(Clone)]
 #[must_use = "effects only run when returned from a handler method"]
-pub struct Async {
+pub struct Detached {
     effect: AnyEffect,
     on_error: Option<OnError>,
 }
 
-impl Async {
+impl Detached {
     pub fn new(effect: impl Effect) -> Self {
-        Async {
+        Detached {
             effect: ensure(effect),
             on_error: None,
         }
@@ -465,24 +568,18 @@ impl Async {
             return handler(error);
         }
         #[cfg(feature = "logs")]
-        tracing::error!(error = %error, "async effect failed");
+        tracing::error!(error = %error, "detached effect failed");
     }
 }
 
-impl Effect for Async {
+impl Effect for Detached {
     async fn apply(&self, ctx: &HandleContext<'_>) -> Result<(), Error> {
         let composer = ctx.composer().detached().with_batch(None);
-        let spawner = composer
-            .resolve::<dyn Spawn>()
-            .await?
-            .ok_or(Error::NoSpawner)?;
+        let spawned = Spawned::new(ctx, composer);
+        let spawner = spawned.spawner().await?;
         let this = self.clone();
-        let callback = ctx.callback().detached();
-        let binding = ctx.binding().detached();
-        let (handler, greedy) = (ctx.handler(), ctx.greedy());
         spawner.spawn(Box::pin(async move {
-            let ctx = HandleContext::new(&callback, &binding, handler, &composer, greedy);
-            if let Err(e) = this.effect.apply(&ctx).await {
+            if let Err(e) = spawned.apply(&this.effect).await {
                 this.failed(e);
             }
         }));
@@ -490,9 +587,9 @@ impl Effect for Async {
     }
 }
 
-impl fmt::Debug for Async {
+impl fmt::Debug for Detached {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Async")
+        f.debug_struct("Detached")
             .field("on_error", &self.on_error.is_some())
             .finish_non_exhaustive()
     }

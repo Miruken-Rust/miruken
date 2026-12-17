@@ -12,20 +12,12 @@ help: the trait `Effect` is not implemented for `NotAnEffect`
 3 | struct NotAnEffect;
   | ^^^^^^^^^^^^^^^^^^
   = note: implement `miruken::Effect` for it, or send it as a command with `Effects::command`
-help: the following other types implement trait `Effect`
- --> src/effect.rs
-  |
-  | impl Effect for AnyEffect {
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^ `AnyEffect`
-...
-  | impl Effect for Cascade {
-  | ^^^^^^^^^^^^^^^^^^^^^^^ `Cascade`
-...
-  | impl Effect for Group {
-  | ^^^^^^^^^^^^^^^^^^^^^ `miruken::effect::Group`
-...
-  | impl Effect for Async {
-  | ^^^^^^^^^^^^^^^^^^^^^ `Async`
+  = help: the following other types implement trait `Effect`:
+            AnyEffect
+            Async
+            Cascade
+            Detached
+            miruken::effect::Group
 note: required by a bound in `ensure`
  --> src/effect.rs
   |

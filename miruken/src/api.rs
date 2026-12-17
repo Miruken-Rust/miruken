@@ -113,7 +113,8 @@ impl fmt::Debug for Message {
     }
 }
 
-/// A handler panicked while processing a message (Go recovers these too).
+/// A handler panicked while processing a message (Go recovers these too), or an
+/// [`effect::Async`](crate::effect::Async) effect panicked.
 #[derive(Debug)]
 pub struct Panicked {
     pub operation: &'static str,
@@ -128,7 +129,8 @@ impl fmt::Display for Panicked {
 
 impl std::error::Error for Panicked {}
 
-async fn guarded<T>(
+/// `future`, with a panic as a [`Panicked`] error naming `operation`.
+pub(crate) async fn guarded<T>(
     operation: &'static str,
     future: impl Future<Output = Result<T, Error>>,
 ) -> Result<T, Error> {

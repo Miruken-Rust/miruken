@@ -18,7 +18,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 | `Handler` interface, `ToHandler` | `Handler` trait (raw), `#[handler]` types (`Describe`) | ✅ | | [`composer.rs`](miruken/src/composer.rs#L60)<br>[`binding.rs`](miruken/src/binding.rs#L904) |
 | `HandleContext` (a handler sees the callback, greedy, composer) | `&HandleContext<'_>` parameter (`callback()`, `key()`, `policy()`, `greedy()`, `binding()`, `handler()`, `composer()`), the same type filters get | ✅ | Accessor methods instead of public fields. The http router reads `greedy()` from it. | [`filter.rs`](miruken/src/filter.rs#L134)<br>[`binding.rs`](miruken/src/binding.rs#L377)<br>[`macros`](miruken-macros/src/lib.rs#L1102) |
 | `NotHandledError`, `RejectedError`, `CanceledError` | `Error::NotHandled`, `Error::Unresolved`, `Error::ContextEnded`, .. (one `Error` enum) | ✅ | errors are values of one enum, not separate types | [`error.rs`](miruken/src/error.rs#L8) |
-| `HandleResult` (`Handled`, `NotHandled`, `Stop`, `And`/`Or`/`Then`/`Otherwise` combinators) | `HandleResult` (`HANDLED`, `HANDLED_AND_STOP`, `NOT_HANDLED`, `NOT_HANDLED_AND_STOP`, `or`/`and`/`then`/`otherwise`..), `Outcome::Stop`, `Error::Multiple` | ✅ | Constants instead of package variables, closures for `HandleResultBlock`. Every dispatch loop stops on `is_stop() \|\| (is_handled() && !greedy)`. | [`error.rs`](miruken/src/error.rs#L301)<br>[`callback.rs`](miruken/src/callback.rs#L11) |
+| `HandleResult` (`Handled`, `NotHandled`, `Stop`, `And`/`Or`/`Then`/`Otherwise` combinators) | `HandleResult` (`HANDLED`, `HANDLED_AND_STOP`, `NOT_HANDLED`, `NOT_HANDLED_AND_STOP`, `or`/`and`/`then`/`otherwise`..), `Outcome::Stop`, `Error::Multiple` | ✅ | Constants instead of package variables, closures for `HandleResultBlock`. Every dispatch loop stops on `is_stop() \|\| (is_handled() && !greedy)`. | [`error.rs`](miruken/src/error.rs#L308)<br>[`callback.rs`](miruken/src/callback.rs#L11) |
 | `Policy`, `PolicyDispatch`, `DispatchPolicy` | `Policy` trait, `#[policy(..)]`, `PolicyRef` | ✅ | | [`policy.rs`](miruken/src/policy.rs#L53)<br>[`macros`](miruken-macros/src/lib.rs#L616) |
 | `CovariantPolicy`, `ContravariantPolicy`, `BivariantPolicy` (`MatchesKey` by assignability) | `Variance::{Covariant, Contravariant, Bivariant}`; assignability through declared `Upcast`s (`#[derive(Implements)]`, `Setup::implements`, `Setup::assignable(upcast!(..))`) | ✅ | Rust can't test assignability at runtime, so each concrete type → trait object is declared once per `Setup`. `&dyn Trait` handlers receive declared messages; providers of declared types answer the trait. Not transitive; bivariant `maps` pairs match exactly. | [`upcast.rs`](miruken/src/upcast.rs)<br>[`binding.rs`](miruken/src/binding.rs) |
 | `Callback`, `CallbackBase`, `CallbackBuilder`, results (`ReceiveResult`, `SetResult`, `AcceptResult`) | `Callback::builder(policy, key)` → `CallbackBuilder` (`input`, `many`, `named`, `group`, `attach`), `result::<T>()`, `results_of::<T>()`, `result_count()`, `respond`, `receive`; `Composer::handle(&mut cb, greedy)` | ✅ | One `Callback` type keyed by policy: custom policies stand in for custom callback types. Results are finished values, since async handlers are awaited during dispatch. | [`callback.rs`](miruken/src/callback.rs#L76)<br>[`callback.rs`](miruken/src/callback.rs#L492)<br>[`composer.rs`](miruken/src/composer.rs#L205) |
@@ -175,22 +175,22 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 
 | Go | Rust | Status | Notes | Source |
 |---|---|---|---|---|
-| Multiple returns `(T, *cascade.Messages)`; `Effect`, `MakeEffect` | `Effects<T>` (`.command`, `.publish`, `.commands`, `.effect`) | ✅ | Effects that wait overlap, as in Go. Those already started finish before a failure is returned. | [`effect.rs`](miruken/src/effect.rs#L114)<br>[`effect.rs`](miruken/src/effect.rs#L48) |
-| `cascade.Post/Publish`, `Messages`, `WithHandler`, `WithConstraints`, `Greedy` | `Cascade::new().command(..)`, `.publish(..)`, `.greedy()`, `.with_handler(..)`, `.with_constraint(..)` | ✅ | `with_constraint` adds one constraint per call, and covers events too. | [`effect.rs`](miruken/src/effect.rs#L252) |
-| `effect.Async`, `effect.Group`, `effect.Ensure` | `effect::Async` on an `rt::Spawn` service (`rt::TokioSpawn`, `tokio` feature), `effect::Group` / `Effects::group`, `effect::ensure` | ⚠️ | `Async` isn't awaited; its failure goes to `on_error`. `ensure` is checked at compile time. Go's call waits for an `Async` effect and fails with it (TASKS M8). | [`effect.rs`](miruken/src/effect.rs#L444)<br>[`effect.rs`](miruken/src/effect.rs#L391)<br>[`rt.rs`](miruken/src/rt.rs#L141) |
+| Multiple returns `(T, *cascade.Messages)`; `Effect`, `MakeEffect` | `Effects<T>` (`.command`, `.publish`, `.commands`, `.effect`) | ✅ | Effects that wait overlap, as in Go. Those already started finish before a failure is returned. | [`effect.rs`](miruken/src/effect.rs#L119)<br>[`effect.rs`](miruken/src/effect.rs#L53) |
+| `cascade.Post/Publish`, `Messages`, `WithHandler`, `WithConstraints`, `Greedy` | `Cascade::new().command(..)`, `.publish(..)`, `.greedy()`, `.with_handler(..)`, `.with_constraint(..)` | ✅ | `with_constraint` adds one constraint per call, and covers events too. | [`effect.rs`](miruken/src/effect.rs#L257) |
+| `effect.Async`, `effect.Group`, `effect.Ensure` | `effect::Async` on an `rt::Spawn` service (`rt::TokioSpawn`, `tokio` feature), `effect::Group` / `Effects::group`, `effect::ensure` | ✅ | The call waits for an `Async` effect and fails with it, as in Go. The effect's context has no input. `ensure` is checked at compile time. `effect::Detached`, which the call doesn't wait for, is an addition. | [`effect.rs`](miruken/src/effect.rs#L493)<br>[`effect.rs`](miruken/src/effect.rs#L547)<br>[`effect.rs`](miruken/src/effect.rs#L396)<br>[`rt.rs`](miruken/src/rt.rs#L142) |
 
 ## 12. Batching (`batch.go`)
 
 | Go | Rust | Status | Notes | Source |
 |---|---|---|---|---|
-| `Batch`, `BatchAsync`, `BatchTag`, `GetBatch`, `CompleteBatch`, `NoBatch`, `CanBatch` | `batch`, tags, batchers that are also handlers, `Deferred<T>` | ✅ | | [`batch.rs`](miruken/src/batch.rs#L225)<br>[`batch.rs`](miruken/src/batch.rs#L389) |
-| `Batch` returning batcher completion results (`RouteReply` lists) | `batch_with_results`, `batch_tagged_with_results`; `Batcher::Output` | ✅ | One `Instance` per batcher, next to the closure's value. | [`batch.rs`](miruken/src/batch.rs#L288) |
+| `Batch`, `BatchAsync`, `BatchTag`, `GetBatch`, `CompleteBatch`, `NoBatch`, `CanBatch` | `batch`, tags, batchers that are also handlers, `Deferred<T>` | ✅ | | [`batch.rs`](miruken/src/batch.rs#L240)<br>[`batch.rs`](miruken/src/batch.rs#L404) |
+| `Batch` returning batcher completion results (`RouteReply` lists) | `batch_with_results`, `batch_tagged_with_results`; `Batcher::Output` | ✅ | One `Instance` per batcher, next to the closure's value. | [`batch.rs`](miruken/src/batch.rs#L303) |
 
 ## 13. Async (`promise`, `either`)
 
 | Go | Rust | Status | Notes | Source |
 |---|---|---|---|---|
-| `promise.Promise[T]` (`Then`, `Catch`, `All`, `Race`, `Delay`, `Defer`, ..) | `async fn` / `Future`; `Deferred<T>` for batching | ➖ | native async | [`rt.rs`](miruken/src/rt.rs)<br>[`batch.rs`](miruken/src/batch.rs#L389) |
+| `promise.Promise[T]` (`Then`, `Catch`, `All`, `Race`, `Delay`, `Defer`, ..) | `async fn` / `Future`; `Deferred<T>` for batching | ➖ | native async | [`rt.rs`](miruken/src/rt.rs)<br>[`batch.rs`](miruken/src/batch.rs#L404) |
 | Transparent value-or-promise results | always `async` | ➖ | | — |
 | `either.Monad`, `Left`/`Right`, `Fold`, .. | `Result<T, Error>` | ➖ | | [`api.rs`](miruken/src/api.rs#L63) |
 
@@ -208,7 +208,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 
 | Go | Rust | Status | Notes | Source |
 |---|---|---|---|---|
-| `api.Post/Send/Publish(h, m)` | `ctx.post/send/publish(&m)`, `*_message` variants | ✅ | Methods instead of free functions. | [`api.rs`](miruken/src/api.rs#L162) |
+| `api.Post/Send/Publish(h, m)` | `ctx.post/send/publish(&m)`, `*_message` variants | ✅ | Methods instead of free functions. | [`api.rs`](miruken/src/api.rs#L164) |
 | `Message`, `Published`, `Late` | `Message`, `Published`, `json` `Late` | ✅ | | [`api.rs`](miruken/src/api.rs#L68)<br>[`api/schedule.rs`](miruken/src/api/schedule.rs#L20)<br>[`api/json.rs`](miruken/src/api/json.rs#L24) |
 | Stash: `StashPut/Get/Drop/GetOrPut[Func]`, keyed variants | `ctx.stash().put/get/hide/remove/get_or_put/get_or_put_with`, and `put_key/get_key/hide_key/remove_key/get_or_put_key/get_or_put_key_with` | ✅ | Keys are `Key`s: names or types, not any Go value. | [`api/stash.rs`](miruken/src/api/stash.rs#L129) |
 | `Scheduler`, `ConcurrentBatch`, `SequentialBatch`, `ScheduledResult` | `Scheduler`, concurrent/sequential scheduling, `ScheduledResult` | ✅ | | [`api/schedule.rs`](miruken/src/api/schedule.rs#L31)<br>[`api/schedule.rs`](miruken/src/api/schedule.rs#L24) |
@@ -284,7 +284,7 @@ Paths in the Rust column are relative to `miruken/src/` unless they name the `mi
 
 ## Summary
 
-The ⚠️ rows above are the known gaps. Tasks M8 to M12 in `TASKS.md` close them. Every case of miruken-go's tests has a Rust test, or a
+The ⚠️ rows above are the known gaps. Tasks M9 to M12 in `TASKS.md` close them. Every case of miruken-go's tests has a Rust test, or a
 comment in the nearest Rust test file saying why it can't apply; the README's Tests section lists those.
 
 Not ported, because Rust can't express it or makes it moot (➖):

@@ -32,7 +32,7 @@ jwt = ["security", "dep:jsonwebtoken"]
 openapi = ["json", "dep:schemars"]
 # Pattern map formats (`#[maps(to = "/regex/")]`, Go's `maps.FormatRulePattern`), on `regex`.
 regex = ["dep:regex"]
-# Runs `effect::Async` effects on the current tokio runtime (`rt::TokioSpawn`).
+# Runs `effect::Async` and `effect::Detached` effects on the current tokio runtime (`rt::TokioSpawn`).
 tokio = ["dep:tokio"]
 # Fetches and caches JWKS key sets over http(s) for the JWT module (Go's `security/jwt/jwks`).
 jwks = ["jwt", "dep:reqwest"]

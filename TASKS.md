@@ -190,7 +190,7 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] M5 | Dependencies of a method overlap | M3, M4 |
 | [x] M6 | Greedy dispatch: results apart from the callback | — |
 | [x] M7 | Greedy calls and `map_all` overlap | M3, M4, M6 |
-| [ ] M8 | `effect::Async` is waited for, as in Go | M3 |
+| [x] M8 | `effect::Async` is waited for, as in Go | M3 |
 | [ ] M9 | Validation groups exclude validators without a group | — |
 | [ ] M10 | Best-effort requests without an answer | — |
 | [ ] M11 | Translated validation messages | — |
