@@ -56,7 +56,7 @@ assert_eq!(reply, "Hello World");
 | Async (runtime-agnostic, `async fn` everywhere) | Done |
 | Lifestyles: transient, `single`, `scoped`, `rooted` and custom ones (`LifestyleProvider`); captive checks for `single` and `rooted` holders, `Lazy` included; child contexts, handlers added to a context; deterministic disposal (`Disposable`) and contextual objects (`Contextual`) | Done |
 | Graph traversal (Go's `Traversing`): 13 axes, pre-, post-, level- and reverse-level-order walks with early stop and cycle detection; contexts are traversing; dispatch along an axis (`ctx.axis(..)`, `handle_axis`) | Done |
-| Per-call builders (Go's `BuildUp`): `with`, `with_handler(s)`, mutable handler lists, call semantics (`broadcast`, `best_effort`, `notify`), options (`#[derive(Options)]`, `with_options`, `FromOptions`), per-call filters and interceptors | Done |
+| Per-call builders (Go's `BuildUp`): `with`, `with_handler(s)`, mutable handler lists, call semantics (`broadcast`, `best_effort`, `notify`), requests without an answer (`request_optional`), options (`#[derive(Options)]`, `with_options`, `FromOptions`), per-call filters and interceptors | Done |
 | Open providers (`#[provides(any)]`) | Done |
 | Custom policies; built-in `Maps` (formats with direction, params and rules; `map_into`, `map_all`) and `Creates` (by type or string keys); greedy `request_all` | Done (pattern formats: `regex` feature) |
 | Effects and cascades; spawned (`Async`), background (`Detached`) and concurrent (`Group`) effects | Done (`tokio` feature for the tokio spawner) |
@@ -75,7 +75,7 @@ assert_eq!(reply, "Hello World");
 | `security/jwt` and `security/jwt/jwks`: JWT login module, JWKS documents over http(s) | Done (`jwt`, `jwks` features) |
 | `api/http` (`miruken-http` crate): server `/process` and `/publish` in any mapped format, multipart included, with mapped error status codes; `serve` with Go's timeouts; client router for `http(s)` routes with policies; request-scoped contexts; http handlers and middleware resolved through miruken; Basic/Bearer authentication and 401/403 for access denied; OpenAPI 3.1 document from the handlers, and Swagger UI | Done (`security`, `openapi`, `swagger-ui` features) |
 
-There are 894 integration tests: 758 in `miruken` (594 with the default features; one of them runs the compile-fail cases) and 136 in `miruken-http` (87 without its `security` and `openapi` features). There are 84 doctests: 68 in `miruken` (43 with the default features; 5 more are `ignore`d illustrations) and 16 in `miruken-http` (some of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
+There are 964 integration tests: 828 in `miruken` (661 with the default features; one of them runs the compile-fail cases) and 136 in `miruken-http` (87 without its `security` and `openapi` features). There are 86 doctests: 70 in `miruken` (45 with the default features; 5 more are `ignore`d illustrations) and 16 in `miruken-http` (some of them compile only). Clippy (`--all-targets`) and rustdoc report no warnings.
 
 ## Layout
 
@@ -780,12 +780,22 @@ ctx.with(TenantId(7))                                // a value for this call (G
   a layer, and changes show on the next call. A context's own added handlers are one too
   (`ctx.handlers()`).
 - **Semantics** (Go's `CallWith`). `broadcast()` makes every call greedy, `best_effort()` makes a call
-  nothing handles succeed (other failures are kept; a request with no answer still fails with
-  `Error::NoResponse`, since there is no value to return), and `notify()` is both, which is what `publish`
+  nothing handles succeed (other failures are kept; a `request` with no answer still fails with
+  `Error::NoResponse`, since there is no value to return: see the next point), and `notify()` is both, which is what `publish`
   uses. A best-effort call skips a handler that fails because nothing handled a message it sent in turn, and goes on.
   `call_with(Semantics::NONE.with_broadcast(false))` sets one explicitly; the most recently added
   layer's setting wins, and `semantics()` reports the result. Semantics apply to the whole call wherever
   the layer sits, and never to the nested calls its handlers make.
+- **Requests without an answer.** `request_optional` sends a best-effort request and returns an `Option` (Go's
+  `BestEffort` request returns a zero value). It needs no `best_effort()` layer, and `send_optional` is the same for
+  `send`:
+
+  ```rust
+  let discount: Option<Discount> = ctx.request_optional(&GetDiscount(customer)).await?;
+  ```
+
+  It is `None` when nothing handles the request, or when a handler accepts it without a value. A handler that fails, or
+  answers with another type, is still an error.
 - **Options** (Go's `options.go`). A type implementing `Options` merges: `#[derive(Options)]` fills an
   `Option<T>` field that is `None`, appends a `Vec`, merges an `#[options(nested)]` field with its own
   `Options`, leaves an `#[options(skip)]` field alone, and fills any other field that equals its `Default`
@@ -1288,6 +1298,7 @@ let balance: Money = request.request(&TransferFunds { amount: 20_000 }).await?;
 let ctx = Setup::new().install(api::Feature).handler::<Quotes>().build();
 
 let quote: Quote = ctx.send(&GetQuote("MSFT")).await?;  // Go's api.Send
+let quote: Option<Quote> = ctx.send_optional(&GetQuote("?")).await?;  // None without an answer
 ctx.post(&Launch { .. }).await?;                         // api.Post
 ctx.publish(&MissileTracked { .. }).await?;              // api.Publish (nobody listening is fine)
 
@@ -1301,8 +1312,8 @@ ctx.stash().put_key("old", Order::new(2));                // by name: #[key("old
 let reply = ctx.send_routed(&Routed::new(GetQuote("A"), "pass-through")).await?.await?;
 ```
 
-- These are methods on `Composer` (and so on `Context`). Unlike the core `command`/`request`, `post`, `send`
-  and `publish` give each call a fresh **stash** and turn handler panics into errors such as
+- These are methods on `Composer` (and so on `Context`). Unlike the core `command`/`request`, `post`, `send`,
+  `send_optional` and `publish` give each call a fresh **stash** and turn handler panics into errors such as
   `send: panic: launch misfire`. `Setup::install(api::Feature)` registers the scheduler and the
   pass-through router; `Feature` is a small trait for reusable setup bundles.
 - **Stash:** `ctx.stash()` returns a handle with `put/put_shared/get/get_or_put/get_or_put_with/hide/remove`.
@@ -1718,7 +1729,7 @@ ctx.shutdown().await?;
 | `With(values...)`, `AddHandlers(h, handlers...)` per call | `ctx.with(v)` / `with_shared(arc)`, `with_handler(h)` / `with_handlers([HandlerInstance, ..])` | |
 | `MutableHandlers` (`Append`/`Insert`/`Remove`/`ResetHandlers`) | `HandlerList`, shared, as a layer (`with_handler_list`) or a context's own | |
 | `CallWith(SemanticBroadcast ...)`, `GetSemantics` | `broadcast()`, `best_effort()`, `notify()`, `call_with(Semantics)`, `semantics()` | semantics apply to the whole call wherever the layer is (Go applies them where the decorator sits); the most recently added layer's explicit setting wins |
-| `BestEffort` on a request that nothing answers returns a zero value | `Error::NoResponse` | Rust has no zero value for every `R` |
+| `BestEffort` on a request that nothing answers returns a zero value | `request_optional` and `send_optional` return `None`; `request` and `send` under `best_effort()` fail with `Error::NoResponse` | Rust has no zero value for every `R` |
 | `Options(o)` / `GetOptions[T]` / `GetOptionsInto(h, &t)` merged with mergo; `Option[T]` | `with_options(o)` / `options::<T>()` / `options_into(&mut t)`; `#[derive(Options)]`; `Option<T>` | a derive instead of reflection; nil or non-struct options are compile errors |
 | `args.FromOptions` | `FromOptions<T>` parameter | |
 | `FilterFunc(callback, greedy, composer, proceed)`, `Reentrant` | `Interceptor` trait with `Proceed`, `ctx.intercept(i)`, `ctx.reentrant(i)` | a closure can't return a future that borrows its arguments |
@@ -1876,9 +1887,9 @@ ctx.shutdown().await?;
 | File | Covers |
 |---|---|
 | `tests/results.rs` (27) | port of Go's result test (every `Or`/`And` table, combined errors), the `then`/`otherwise` blocks; stopping dispatch: `HANDLED_AND_STOP` ends a greedy call, `NOT_HANDLED_AND_STOP` vetoes, through instances, filters, context handlers and batcher handlers; Go's "NotHandled With Error" and `SingletonErrorHandler` Error/Panic |
-| `tests/builders.rs` (31) | per-call layers: `with` (overrides a stored value without leaking, before providers, trait objects), `with_handler`/`with_handlers` (before registered handlers, most recent first, greedy, raw handlers), nested calls see the layers, captive values from layers and layer handlers, `Setup::with`, ended contexts; semantics (Go's `CallSemantics` Broadcast and BestEffort, not reaching nested calls, best-effort requests and failures, `notify`, merging, `publish`); per-call filters (once per binding, Go's `Skip Pipeline` Implicit/Explicit/Override, skipping per-call filters); interceptors (Go's `Intercept` Default and Reentrant, short-circuit, one added by a handler); `HandlerList` (append, insert, remove, reset, clear) and context handler insert/remove seen by children |
+| `tests/builders.rs` (36) | per-call layers: `with` (overrides a stored value without leaking, before providers, trait objects), `with_handler`/`with_handlers` (before registered handlers, most recent first, greedy, raw handlers), nested calls see the layers, captive values from layers and layer handlers, `Setup::with`, ended contexts; semantics (Go's `CallSemantics` Broadcast and BestEffort, not reaching nested calls, best-effort requests and failures, `request_optional` (an answer, none, failures, a wrong type, a handler whose own request goes unanswered or unhandled), `notify`, merging, `publish`); per-call filters (once per binding, Go's `Skip Pipeline` Implicit/Explicit/Override, skipping per-call filters); interceptors (Go's `Intercept` Default and Reentrant, short-circuit, one added by a handler); `HandlerList` (append, insert, remove, reset, clear) and context handler insert/remove seen by children |
 | `tests/options.rs` (13) | port of Go's options test (Inline, Creates, MergesInline, MergesCreate, Combines, AppendsSlice, NoMatch, FromOptions); per-call `FromOptions`, optional `FromOptions`, per-call before root options, `nested`/`skip` fields, tuple structs |
-| `tests/handles.rs` (21) | commands, requests, `HandleResult`/`Option`/`Result`, greedy, `&dyn Any`, DI (required/optional/many/strict/keyed), custom resolver with metadata, composer injection, raw handlers; the rest of Go's handles test: several methods with a failing one, everything by type or from the callback, dependencies from the call (slice, optional, strict and optional strict), any response type, instance and inferred answers, functions, async handlers and dependencies |
+| `tests/handles.rs` (22) | commands, requests, `HandleResult`/`Option`/`Result`, greedy, `&dyn Any`, DI (required/optional/many/strict/keyed), custom resolver with metadata, composer injection, raw handlers; the rest of Go's handles test: several methods with a failing one, everything by type or from the callback, dependencies from the call (slice, optional, strict and optional strict), any response type, instance and inferred answers, an optional request without a handler (Go's Execute/BestEffort), functions, async handlers and dependencies |
 | `tests/constraints.rs` (17) | port of Go's constraint test (No Constraints Resolve/ResolveAll/Context, Named Resolve/ResolveAll/Inject, Metadata Resolve/ResolveAll/Inject, Qualifier); metadata must match every pair, qualifiers by type, constraints not reaching nested calls, stored and `with` values ignoring constrained calls, layered constraints combining; custom, required and implied constraints on commands; callback and binding constraint accessors |
 | `tests/provides_for.rs` (9) | port of Go's `provides.For` test (Default, Constructor, Method, Interface, Hierarchy); direct requests get the default; `for_type` on the immediate parent only and `for_graph` on any ancestor; `for_type` naming a trait the parent implements |
 | `tests/variance.rs` (22) | declared assignability: a `&dyn Trait` handler receiving two declared message types, undeclared types and setups not matching, several traits per type, `command_all` across concrete and trait handlers in registration order, a custom contravariant policy, layers and context handlers; covariant providers (`resolve`, `resolve_all`, a `single` shared with the exact key, `#[creates]`); `implements` on handlers; implied resolution of stored, layered and root values, injection, captive checks, registered instances, inference still explicit; discovery of derived upcasts; ports of Go's Contravariant, Contravariant Explicit, Covariant, ResolveAll Covariant and Build Covariant cases |
@@ -1905,7 +1916,7 @@ ctx.shutdown().await?;
 | `tests/validates.rs` (23) | port of Go's validates test: `Outcome` paths and formatting, groups (validators in one, another, several, `*` and none; a custom policy, also with `named`), the filter, output validation, the outcome set on the source, self-validating types (`validate_me`, skipped when groups are requested, an open validator on `&dyn ValidateMe`) |
 | `tests/validates_validator.rs` (8) | `validator` adapter (feature): field, nested and list paths, message/code, alongside `#[validates]`, a failure stops later validators, skipped when groups are requested, other types ignored, the filter; Go's `play` users, with attributes and with a hand-written `Validate` |
 | `tests/validates_garde.rs` (7) | `garde` adapter (feature): the same cases as `validates_validator.rs` |
-| `tests/api.rs` (31) | port of Go's api tests: post/send/publish (panics, publish to all), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access; not created implicitly; the same by key, injected with `#[key]`), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes and their `RouteReply`s) |
+| `tests/api.rs` (33) | port of Go's api tests: post/send/publish (panics, publish to all), `send_optional` (an answer, none, a panic, a wrong type), untyped messages, stash (put/get/drop/cascade/hide/provide/filter access; not created implicitly; the same by key, injected with `#[key]`), sequential and concurrent scheduling, routing (trash, pass-through, unrecognized, batched routes and their `RouteReply`s) |
 | `tests/json.rs` (36) | port of Go's stdjson mapper test (plain, indent/prefix, camelCase, typed objects/arrays/primitives, .NET type ids, overrides, writers/readers, typed/late/unknown decoding, untyped arrays into `Vec<Instance>`), the api surrogates (message envelope, batches, `ScheduledResult` with errors and validation outcomes), nested `json::Any`/`Poly<T>` fields (exact round trips, `$type`/`$values`, unknown ids, unregistered types, wrong ids, inside a message payload, outside the codec) and `Poly<dyn Trait>` fields (round trip with trait calls, a type without the cast, an unregistered concrete type); type ids from `#[creates]` `JsonType`s (several keys, `*id`, `[]id`, `$type`, nested, in messages, ids nothing creates); Go's primitive ids round-tripping; `Vec<json::Any>` as `[]interface {}` |
 | `tests/timespan.rs` (6) | Go's log format both ways, days, precision, shorter forms, rejected text, json |
 | `tests/tokio.rs` (38) | tokio multi-threaded runtime: a `Detached` effect, and two `Async` effects that block at the same time, on `TokioSpawn` (`tokio` feature); handlers awaiting tokio timers, a `single` built once across 32 spawned tasks, batch `Deferred`s awaited after the batch, the await-inside-batch guard after the task may have moved threads, overlapping `concurrent` requests, effects and cascaded commands; `single`, `scoped` and `rooted` instances built by two tasks that need each other are a cycle (nested constructions and sibling contexts too), a diamond isn't, a cancelled wait can be retried; overlapping dependencies of a method, a constructor and an `#[init]`, next to a `#[resolver]`, the first failure in parameter order, two that need each other; overlapping handlers of `command_all`, `publish` and `broadcast`, in one type, two contexts, layers and inferred instances, providers of `resolve_all` and elements of `map_all`; a stop or failure before and after waiting, failures combined in order, calls that aren't greedy staying one at a time |
@@ -2331,6 +2342,7 @@ The macro is in `miruken-macros/src/lib.rs`:
 | `context.AddHandlers` / `Store` | `Context::add_handler` / `Context::store` |
 | a handler of an interface, `Resolve[Interface]` | `fn f(e: &dyn Event)` / `resolve::<dyn Event>()`, with the implementors declared (`#[derive(Implements)]`, `upcast!`) |
 | `miruken.BuildUp(h, miruken.With(v), miruken.BestEffort)` | `ctx.with(v).best_effort()` |
+| `handles.Request[T](miruken.BuildUp(h, miruken.BestEffort), r)` | `ctx.request_optional::<T>(&r)` |
 | `miruken.GetOptions[T](h)` / `args.FromOptions` | `ctx.options::<T>()` / a `FromOptions<T>` parameter |
 | `api.Post/Send/Publish(h, m)` | `ctx.post/send/publish(&m)` |
 | `either.Monad[error, any]` | `Result<Instance, Error>` (`api::Response`) |
@@ -4323,7 +4335,22 @@ reader).
 - **Verification:** the five CI commands pass, with 5 new tests. `tests/inference.rs` and the module's doctest asserted the
   old rule and now expect the new one.
 
+### 85. M10: best-effort requests without an answer
+
+- **Request.** TASKS.md M10: a request that may go unanswered, without an error to match on. Go returns a zero value.
+- **Decisions.**
+  - `Composer::request_optional` and `send_optional` return `Result<Option<R>, Error>`. They add a `best_effort()`
+    layer themselves, so what counts as a failure is the same in both. `request` and `send` are unchanged.
+  - `None` comes from the call having no results, not from catching `Error::NoResponse`. A handler whose own nested
+    request gets no response fails with that same error, and it stays a failure.
+  - As in any best-effort call, a handler that fails because nothing handled a message it sent is skipped, and the next
+    one may answer.
+- **Not done.** `PolicyCall` has no optional form: the task asks for `request` and `send` only. `send_routed` needs
+  none, since a route always answers.
+- **Verification:** the five CI commands pass, with 8 new tests and a doctest. Go's Execute/BestEffort is now ported in
+  `tests/handles.rs`. The test totals in Status had not been updated since T3; they are recounted.
+
 ### Possible next steps
 
-Tasks M10 to M12 in [TASKS.md](TASKS.md) close the remaining behaviour differences from miruken-go. Do them before
+Tasks M11 and M12 in [TASKS.md](TASKS.md) close the remaining behaviour differences from miruken-go. Do them before
 optimizing. The rest needs a decision from the project owner first (its "Decisions needed" section).

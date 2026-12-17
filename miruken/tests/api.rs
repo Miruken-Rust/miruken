@@ -88,6 +88,49 @@ fn send_panic_becomes_an_error() {
 }
 
 #[test]
+fn send_optional() {
+    block_on(async {
+        let ctx = message_ctx();
+        let code = ctx
+            .send_optional::<String>(&Launch { missile: "Patriot" })
+            .await
+            .unwrap();
+        assert!(code.is_some());
+        // Nothing handles it.
+        assert_eq!(ctx.send_optional::<String>(&42u8).await.unwrap(), None);
+        // Handled without a value.
+        let tracked = MissileTracked::default();
+        assert_eq!(ctx.send_optional::<String>(&tracked).await.unwrap(), None);
+        assert_eq!(tracked.count.load(Ordering::SeqCst), 1);
+        // `send` still fails.
+        let err = ctx.send::<String>(&tracked).await.unwrap_err();
+        assert!(matches!(err, Error::NoResponse), "unexpected {err}");
+    })
+}
+
+#[test]
+fn send_optional_keeps_failures() {
+    block_on(async {
+        let ctx = message_ctx();
+        let panicked = ctx
+            .send_optional::<String>(&Launch {
+                missile: "Tomahawk",
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            panicked.to_string(),
+            "send: panic: launch misfire: Tomahawk"
+        );
+        let wrong = ctx
+            .send_optional::<u8>(&Launch { missile: "Patriot" })
+            .await
+            .unwrap_err();
+        assert!(matches!(wrong, Error::TypeMismatch { .. }), "{wrong}");
+    })
+}
+
+#[test]
 fn publish_reaches_every_handler() {
     block_on(async {
         let ctx = message_ctx();

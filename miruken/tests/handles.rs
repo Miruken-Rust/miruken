@@ -12,8 +12,8 @@
 //! - "Execute/Mixed": a method has one role, so nothing handles and maps at once.
 //! - "Invalid": handlers with a bad shape don't compile (`tests/ui`).
 //!
-//! "Execute/BestEffort" differs: Go returns a zero value, the port `Error::NoResponse`
-//! (`builders.rs`).
+//! "Execute/BestEffort" differs: Go returns a zero value, the port's `request_optional`
+//! `None`.
 
 #![allow(clippy::disallowed_names)]
 
@@ -78,6 +78,14 @@ impl CounterHandler {
             _ => HandleResult::HANDLED,
         }
     }
+}
+
+/// Go's Execute/BestEffort.
+#[test]
+fn best_effort_request_without_a_handler() {
+    let ctx = Setup::new().handler::<BarHandler>().build();
+    let foo = block_on(ctx.request_optional::<Arc<Foo>>(&Foo::default())).unwrap();
+    assert!(foo.is_none());
 }
 
 #[test]

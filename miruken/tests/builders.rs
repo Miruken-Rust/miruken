@@ -352,6 +352,117 @@ fn best_effort_requests_still_fail_without_a_response() {
     assert!(matches!(err, Error::NoResponse), "unexpected {err}");
 }
 
+/// Accepts `Foo` without a value, declines `Bar`, fails `Baz` with the failure it names.
+#[derive(Default)]
+struct Unanswered;
+
+#[handler]
+impl Unanswered {
+    #[handles]
+    fn foo(foo: &Foo) {
+        foo.inc();
+    }
+
+    #[handles]
+    fn bar(bar: &Bar) -> Option<String> {
+        bar.inc();
+        None
+    }
+
+    #[handles]
+    fn baz(_baz: &Baz) -> Result<String, Error> {
+        Err(Error::Invalid("no".into()))
+    }
+
+    /// Its own request goes unanswered: a failure, not a missing answer to `Bam`.
+    #[handles]
+    async fn bam(_bam: &Bam, composer: Composer) -> Result<String, Error> {
+        composer.request::<String>(&Foo::default()).await
+    }
+}
+
+#[test]
+fn request_optional_returns_the_answer() {
+    let ctx = Setup::new().handler::<Registered>().build();
+    let foo = Foo::default();
+    let answer = block_on(ctx.request_optional::<&'static str>(&foo)).unwrap();
+    assert_eq!(answer, Some("registered"));
+    assert_eq!(foo.count(), 1);
+}
+
+#[test]
+fn request_optional_is_none_without_an_answer() {
+    let ctx = Setup::new().handler::<Unanswered>().build();
+    block_on(async {
+        // Nothing handles it.
+        let none = ctx.request_optional::<String>(&Boo::default()).await;
+        assert_eq!(none.unwrap(), None);
+        // Handled without a value.
+        let foo = Foo::default();
+        assert_eq!(ctx.request_optional::<String>(&foo).await.unwrap(), None);
+        assert_eq!(foo.count(), 1);
+        // Declined by its only handler.
+        let bar = Bar::default();
+        assert_eq!(ctx.request_optional::<String>(&bar).await.unwrap(), None);
+        assert_eq!(bar.count(), 1);
+        // `request` still fails.
+        let err = ctx.request::<String>(&Boo::default()).await.unwrap_err();
+        assert!(matches!(err, Error::NotHandled { .. }), "unexpected {err}");
+        let err = ctx.request::<String>(&foo).await.unwrap_err();
+        assert!(matches!(err, Error::NoResponse), "unexpected {err}");
+    });
+}
+
+#[test]
+fn request_optional_keeps_failures() {
+    let ctx = Setup::new()
+        .handler::<Registered>()
+        .handler::<Unanswered>()
+        .build();
+    block_on(async {
+        let failed = ctx.request_optional::<String>(&Baz::default()).await;
+        assert!(matches!(failed, Err(Error::Invalid(_))), "{failed:?}");
+        // An answer of another type.
+        let wrong = ctx.request_optional::<i32>(&Foo::default()).await;
+        assert!(
+            matches!(wrong, Err(Error::TypeMismatch { .. })),
+            "{wrong:?}"
+        );
+    });
+}
+
+#[test]
+fn request_optional_keeps_a_handlers_own_missing_response() {
+    let ctx = Setup::new().handler::<Unanswered>().build();
+    let failed = block_on(ctx.request_optional::<String>(&Bam::default()));
+    assert!(matches!(failed, Err(Error::NoResponse)), "{failed:?}");
+}
+
+#[test]
+fn request_optional_skips_a_handler_whose_own_message_is_unhandled() {
+    #[derive(Default)]
+    struct Asks;
+
+    #[handler]
+    impl Asks {
+        #[handles]
+        async fn foo(_foo: &Foo, composer: Composer) -> Result<&'static str, Error> {
+            // Best effort doesn't reach this call.
+            composer.request(&Boo::default()).await
+        }
+    }
+
+    let alone = Setup::new().handler::<Asks>().build();
+    let none = block_on(alone.request_optional::<&'static str>(&Foo::default()));
+    assert_eq!(none.unwrap(), None);
+    let ctx = Setup::new()
+        .handler::<Asks>()
+        .handler::<Registered>()
+        .build();
+    let next = block_on(ctx.request_optional::<&'static str>(&Foo::default()));
+    assert_eq!(next.unwrap(), Some("registered"));
+}
+
 #[test]
 fn best_effort_keeps_other_failures() {
     #[derive(Default)]

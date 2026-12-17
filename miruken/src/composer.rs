@@ -626,7 +626,8 @@ impl Composer {
 
     /// A composer whose calls succeed when nothing handles them (Go's `BestEffort`).
     /// A command then returns `Ok`; a request still fails, with
-    /// [`Error::NoResponse`], as it has no value to return. Other failures are kept.
+    /// [`Error::NoResponse`], as it has no value to return: use
+    /// [`request_optional`](Self::request_optional) for one. Other failures are kept.
     ///
     /// A handler that fails because nothing handled a message it sent in turn, a
     /// cascaded command included, is skipped, and the call goes on to the next one.
@@ -693,6 +694,40 @@ impl Composer {
     ) -> Result<R, Error> {
         take(
             self.dispatch_callback(Callback::handles(req), false)
+                .await?,
+        )
+    }
+
+    /// Sends a request that may go without an answer (Go's `BestEffort` request, which
+    /// returns a zero value then). `None` when nothing handles it, or when a handler
+    /// accepts it without a value.
+    ///
+    /// It is sent with [`best_effort`](Self::best_effort) semantics, so a handler that fails
+    /// because nothing handled a message it sent in turn is skipped. Other failures, and an
+    /// answer that isn't an `R`, are errors.
+    ///
+    /// ```
+    /// use miruken::{block_on, handles, Setup};
+    ///
+    /// struct Discount(u32);
+    ///
+    /// #[handles]
+    /// fn discount(d: &Discount) -> Option<u32> {
+    ///     (d.0 > 100).then_some(d.0 / 10)
+    /// }
+    ///
+    /// let ctx = Setup::new().handler::<discount>().build();
+    /// assert_eq!(block_on(ctx.request_optional::<u32>(&Discount(200)))?, Some(20));
+    /// assert_eq!(block_on(ctx.request_optional::<u32>(&Discount(50)))?, None);
+    /// # Ok::<(), miruken::Error>(())
+    /// ```
+    pub async fn request_optional<R: Send + Sync + 'static>(
+        &self,
+        req: &(impl Any + Send + Sync),
+    ) -> Result<Option<R>, Error> {
+        take_optional(
+            self.best_effort()
+                .dispatch_callback(Callback::handles(req), false)
                 .await?,
         )
     }
@@ -1234,7 +1269,15 @@ fn cell_id(cell: &InstanceCell) -> usize {
 }
 
 fn take<R: Send + Sync + 'static>(instances: Vec<Instance>) -> Result<R, Error> {
-    let response = instances.into_iter().next().ok_or(Error::NoResponse)?;
+    take_optional(instances)?.ok_or(Error::NoResponse)
+}
+
+/// The first response, if there is one.
+fn take_optional<R: Send + Sync + 'static>(instances: Vec<Instance>) -> Result<Option<R>, Error> {
+    instances.into_iter().next().map(take_one).transpose()
+}
+
+fn take_one<R: Send + Sync + 'static>(response: Instance) -> Result<R, Error> {
     response.take::<R>().map_err(|other| Error::TypeMismatch {
         context: "response".into(),
         expected: type_name::<R>().into(),
@@ -1243,16 +1286,7 @@ fn take<R: Send + Sync + 'static>(instances: Vec<Instance>) -> Result<R, Error> 
 }
 
 fn take_all<R: Send + Sync + 'static>(instances: Vec<Instance>) -> Result<Vec<R>, Error> {
-    instances
-        .into_iter()
-        .map(|response| {
-            response.take::<R>().map_err(|other| Error::TypeMismatch {
-                context: "response".into(),
-                expected: type_name::<R>().into(),
-                found: other.type_name().into(),
-            })
-        })
-        .collect()
+    instances.into_iter().map(take_one).collect()
 }
 
 /// Callbacks under one policy: `composer.policy::<P>()`.

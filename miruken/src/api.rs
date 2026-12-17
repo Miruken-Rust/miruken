@@ -173,6 +173,16 @@ impl Composer {
         guarded("send", self.with_stash().request(request)).await
     }
 
+    /// Sends a request that may go without an answer: `None` when nothing handles it, or
+    /// when a handler accepts it without a value. Other failures are errors, as in
+    /// [`request_optional`](Composer::request_optional).
+    pub async fn send_optional<R: Send + Sync + 'static>(
+        &self,
+        request: &(impl Any + Send + Sync),
+    ) -> Result<Option<R>, Error> {
+        guarded("send", self.with_stash().request_optional(request)).await
+    }
+
     /// Sends a message to every handler that accepts it; none is fine (Go's
     /// `api.Publish`, which sends with [`notify`](Composer::notify) semantics).
     pub async fn publish<M: Any + Send + Sync>(&self, message: &M) -> Result<(), Error> {

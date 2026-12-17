@@ -192,7 +192,7 @@ Otherwise read them on GitHub: `https://github.com/miruken-go/miruken/tree/main/
 | [x] M7 | Greedy calls and `map_all` overlap | M3, M4, M6 |
 | [x] M8 | `effect::Async` is waited for, as in Go | M3 |
 | [x] M9 | Validation groups exclude validators without a group | — |
-| [ ] M10 | Best-effort requests without an answer | — |
+| [x] M10 | Best-effort requests without an answer | — |
 | [ ] M11 | Translated validation messages | — |
 | [ ] M12 | Reconcile the feature map again | M1 to M11 |
 
